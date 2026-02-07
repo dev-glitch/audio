@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+yamnet-env/
+.env
+.venv
+env/
+venv/
+
+# Rust
+target/
+**/*.rs.bk
+
+# Large Files & ML Models
+*.h5
+*.onnx
+*.tflite
+**/data/
+**/models/*.json
+!**/models/.gitkeep
+
+
+# OS & IDE
+.DS_Store
+.vscode/
+.idea/
+.gemini/

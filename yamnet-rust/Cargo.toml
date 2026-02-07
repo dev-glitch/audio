@@ -1,0 +1,34 @@
+[package]
+name = "yamnet-rust"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Audio capture
+cpal = "0.15"
+
+# DSP
+rustfft = "6.1"
+# Removed blas-src dep as it causes build issues on macOS ARM without Fortran
+# ndarray will use pure Rust fallback which is fast enough for this application size, or we can use "matrixmultiply-threading"
+
+# Inference (ONNX Runtime)
+ort = "2.0.0-rc.9"
+
+# Concurrency
+crossbeam = "0.8"
+ctrlc = "3.4"
+
+# Utilities
+csv = "1.2"
+clap = { version = "4.4", features = ["derive"] }
+anyhow = "1.0"
+console = "0.15"
+chrono = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
