@@ -1,5 +1,7 @@
 use anyhow::{Context, Result};
 use csv::ReaderBuilder;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::fs::File;
 use std::path::Path;
 
@@ -34,28 +36,25 @@ impl Classifier {
         if k == 0 {
             return Vec::new();
         }
-        let mut top: Vec<(usize, f32)> = Vec::with_capacity(k);
+        let mut heap = BinaryHeap::with_capacity(k);
 
         for (idx, &score) in predictions.iter().enumerate() {
-            if top.len() < k {
-                top.push((idx, score));
+            if !score.is_finite() {
                 continue;
             }
-
-            let mut min_idx = 0usize;
-            let mut min_score = top[0].1;
-            for (i, &(_, s)) in top.iter().enumerate().skip(1) {
-                if s < min_score {
-                    min_score = s;
-                    min_idx = i;
+            let item = TopKMinItem { idx, score };
+            if heap.len() < k {
+                heap.push(item);
+            } else if let Some(&min_item) = heap.peek() {
+                if score > min_item.score {
+                    let _ = heap.pop();
+                    heap.push(item);
                 }
-            }
-            if score > min_score {
-                top[min_idx] = (idx, score);
             }
         }
 
-        top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut top: Vec<(usize, f32)> = heap.into_iter().map(|x| (x.idx, x.score)).collect();
+        top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
         top
     }
 
@@ -109,3 +108,34 @@ impl Classifier {
 }
 
 const TARGET_CLASS_IDS: [usize; 5] = [418, 37, 448, 0, 494];
+
+#[derive(Clone, Copy, Debug)]
+struct TopKMinItem {
+    idx: usize,
+    score: f32,
+}
+
+impl PartialEq for TopKMinItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.idx == other.idx && self.score.to_bits() == other.score.to_bits()
+    }
+}
+
+impl Eq for TopKMinItem {}
+
+impl PartialOrd for TopKMinItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TopKMinItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse ordering so BinaryHeap behaves like a min-heap on score.
+        other
+            .score
+            .partial_cmp(&self.score)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| other.idx.cmp(&self.idx))
+    }
+}

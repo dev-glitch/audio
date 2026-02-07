@@ -2,7 +2,6 @@
 //! FFI bindings to RKNN Toolkit2 C API for hardware-accelerated inference.
 
 use anyhow::{Context, Result};
-use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::path::Path;
 
@@ -51,8 +50,9 @@ enum rknn_core_mask {
     RKNN_NPU_CORE_0 = 1,
     RKNN_NPU_CORE_1 = 2,
     RKNN_NPU_CORE_2 = 4,
-    RKNN_NPU_CORE_0_1 = RKNN_NPU_CORE_0 as isize | RKNN_NPU_CORE_1 as isize,
-    RKNN_NPU_CORE_0_1_2 = RKNN_NPU_CORE_0 as isize | RKNN_NPU_CORE_1 as isize | RKNN_NPU_CORE_2 as isize,
+    RKNN_NPU_CORE_0_1 = Self::RKNN_NPU_CORE_0 as isize | Self::RKNN_NPU_CORE_1 as isize,
+    RKNN_NPU_CORE_0_1_2 =
+        Self::RKNN_NPU_CORE_0 as isize | Self::RKNN_NPU_CORE_1 as isize | Self::RKNN_NPU_CORE_2 as isize,
 }
 
 #[repr(C)]
@@ -148,7 +148,7 @@ impl RKNNRuntime {
         self.input_buffer.copy_from_slice(spectrogram);
         
         // Set inputs
-        let mut input = rknn_input {
+        let input = rknn_input {
             index: 0,
             buf: self.input_buffer.as_mut_ptr() as *mut c_void,
             size: (self.input_buffer.len() * std::mem::size_of::<f32>()) as c_uint,

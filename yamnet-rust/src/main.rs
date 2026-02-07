@@ -1,7 +1,6 @@
 //! YAMNet real-time audio classifier - Orange Pi 5 Pro optimized
 //! Supports UMA-16 (16ch @ 48kHz) and other audio devices.
 
-use anyhow::Context;
 use clap::{ArgAction, Parser, ValueEnum};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -19,13 +18,23 @@ use yamnet_rust::{
     temporal::{Hysteresis, MovingAverage},
     CHUNK_DURATION_SEC, CHUNK_SAMPLES, SAMPLE_RATE,
 };
+#[cfg(feature = "rknn")]
+use yamnet_rust::rknn_runtime::RKNNRuntime;
 
 #[derive(Parser)]
 #[command(author, version, about = "YAMNet real-time audio classifier")]
 struct Args {
+    /// Inference backend (RKNN requires build with --features rknn)
+    #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
+    backend: BackendArg,
+
     /// Path to ONNX model
     #[arg(short, long, default_value = "../yamnet.onnx")]
     model: String,
+
+    /// Path to RKNN model (used for --backend rknn/auto when available)
+    #[arg(long, default_value = "../yamnet.rknn")]
+    rknn_model: String,
 
     /// Path to class map CSV  
     #[arg(short, long, default_value = "../yamnet_class_map.csv")]
@@ -119,6 +128,47 @@ fn resample_linear(input: &[f32], ratio: f32, output: &mut Vec<f32>) {
 enum ChannelArg {
     First,
     Average,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum BackendArg {
+    Auto,
+    Onnx,
+    Rknn,
+}
+
+enum ModelRuntime {
+    Onnx(YamnetModel),
+    #[cfg(feature = "rknn")]
+    Rknn(RKNNRuntime),
+}
+
+impl ModelRuntime {
+    fn backend_name(&self) -> &'static str {
+        match self {
+            ModelRuntime::Onnx(_) => "onnx",
+            #[cfg(feature = "rknn")]
+            ModelRuntime::Rknn(_) => "rknn",
+        }
+    }
+
+    fn has_embeddings(&self) -> bool {
+        match self {
+            ModelRuntime::Onnx(model) => model.has_embeddings(),
+            #[cfg(feature = "rknn")]
+            ModelRuntime::Rknn(_) => false,
+        }
+    }
+
+    fn describe_io(&self) -> String {
+        match self {
+            ModelRuntime::Onnx(model) => model.describe_io(),
+            #[cfg(feature = "rknn")]
+            ModelRuntime::Rknn(_) => {
+                "RKNN backend: spectrogram input [1,96,64], scores output [1,521]".to_string()
+            }
+        }
+    }
 }
 
 enum ResamplerMode {
@@ -310,7 +360,38 @@ fn main() -> anyhow::Result<()> {
             .unwrap_or(1)
             .min(4)
     });
-    let mut model = YamnetModel::new(&args.model, ort_threads)?;
+
+    let mut model = match args.backend {
+        BackendArg::Onnx => ModelRuntime::Onnx(YamnetModel::new(&args.model, ort_threads)?),
+        BackendArg::Auto => {
+            #[cfg(feature = "rknn")]
+            {
+                if std::path::Path::new(&args.rknn_model).exists() {
+                    println!("Backend auto-select: using RKNN model {}", args.rknn_model);
+                    ModelRuntime::Rknn(RKNNRuntime::new(&args.rknn_model)?)
+                } else {
+                    ModelRuntime::Onnx(YamnetModel::new(&args.model, ort_threads)?)
+                }
+            }
+            #[cfg(not(feature = "rknn"))]
+            {
+                ModelRuntime::Onnx(YamnetModel::new(&args.model, ort_threads)?)
+            }
+        }
+        BackendArg::Rknn => {
+            #[cfg(feature = "rknn")]
+            {
+                ModelRuntime::Rknn(RKNNRuntime::new(&args.rknn_model)?)
+            }
+            #[cfg(not(feature = "rknn"))]
+            {
+                anyhow::bail!(
+                    "RKNN backend requested, but this binary was built without RKNN support. \
+Rebuild with: cargo build --release --features rknn"
+                );
+            }
+        }
+    };
 
     if args.inspect_model {
         println!("{}", model.describe_io());
@@ -319,7 +400,10 @@ fn main() -> anyhow::Result<()> {
 
     let display = Display::new();
     display.print_welcome()?;
-    println!("ONNX Runtime threads: {}", ort_threads);
+    println!("Backend: {}", model.backend_name());
+    if matches!(&model, ModelRuntime::Onnx(_)) {
+        println!("ONNX Runtime threads: {}", ort_threads);
+    }
 
     if model.has_embeddings() {
         println!("Embeddings output detected: enabled for custom-head training/pipelines.");
@@ -337,20 +421,26 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         }
 
         for path in &args.custom_heads {
-            let head = CustomHead::from_json(path)
-                .with_context(|| format!("Failed to load custom head from {}", path))?;
-            println!(
-                "Custom head loaded: {} (feature dim: {}) from {}",
-                head.positive_label(),
-                head.feature_dim(),
-                path
-            );
-            custom_heads.push(CustomHeadRuntime {
-                head,
-                smoother: MovingAverage::new(args.smooth_window),
-                hysteresis: Hysteresis::new(args.custom_head_on, args.custom_head_off),
-                enabled: true,
-            });
+            match CustomHead::from_json(path) {
+                Ok(head) => {
+                    println!(
+                        "✓ Custom head loaded: {} (feature dim: {}) from {}",
+                        head.positive_label(),
+                        head.feature_dim(),
+                        path
+                    );
+                    custom_heads.push(CustomHeadRuntime {
+                        head,
+                        smoother: MovingAverage::new(args.smooth_window),
+                        hysteresis: Hysteresis::new(args.custom_head_on, args.custom_head_off),
+                        enabled: true,
+                    });
+                }
+                Err(e) => {
+                    eprintln!("⚠ Warning: Failed to load custom head from {}: {}", path, e);
+                    eprintln!("   Continuing without this head...");
+                }
+            }
         }
     }
 
@@ -389,6 +479,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     let mut latest_device_audio: Vec<f32> = Vec::with_capacity(device_chunk);
     let mut resampled_buf: Vec<f32> = Vec::with_capacity(CHUNK_SAMPLES);
     let mut fused_scores: Vec<f32> = Vec::with_capacity(521); // Pre-allocate max YAMNet classes
+    let mut fused_custom_probs: Vec<Option<f32>> = vec![None; custom_heads.len()];
 
     let hop_sec = args.hop_sec.clamp(0.05, CHUNK_DURATION_SEC);
     println!(
@@ -401,16 +492,24 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
 
     let chunk_duration = Duration::from_secs_f32(hop_sec);
     let mut next_process = Instant::now() + chunk_duration;
+    let mut frame_counter = 0u64;
 
     while running.load(Ordering::Relaxed) {
         // Drain audio queue.
         while let Some(chunk) = capture.buffer_queue.pop() {
             audio_ring.push_slice(&chunk);
         }
-
-        let dropped = capture.take_dropped_samples();
-        if dropped > 0 {
-            eprintln!("Warning: audio queue overflow, dropped {} samples", dropped);
+        // Periodically check for dropped audio samples (queue overflow)
+        frame_counter += 1;
+        if frame_counter % 100 == 0 {
+            let dropped = capture.take_dropped_samples();
+            if dropped > 0 {
+                eprintln!(
+                    "⚠ Warning: Dropped {} audio samples in last 100 frames",
+                    dropped
+                );
+                eprintln!("   Consider: reducing --hop-sec or increasing buffer size");
+            }
         }
 
         let now = Instant::now();
@@ -422,9 +521,16 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
             let audio = resampler.process(device_audio, &mut resampled_buf);
 
             let rms: f32 = (audio.iter().map(|x| x * x).sum::<f32>() / audio.len() as f32).sqrt();
+            
+            // Validate RMS is finite before processing
+            if !rms.is_finite() {
+                eprintln!("Warning: Invalid RMS value detected, skipping frame");
+                continue;
+            }
+            
             if rms > 0.001 {
                 fused_scores.clear();
-                let mut fused_custom_probs: Vec<Option<f32>> = vec![None; custom_heads.len()];
+                fused_custom_probs.fill(None);
                 let mut ok_beams = 0usize;
                 let mut missing_embeddings_once = false;
                 
@@ -432,64 +538,99 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 let mut total_inference_time = Duration::default();
 
                 spatial.process_mono(audio, |_beam_id, _doa_deg, beam_samples| {
-                    let t_fft_start = Instant::now();
-                    let spec = feature_extractor.compute_log_mel_spectrogram(beam_samples);
-                    total_fft_time += t_fft_start.elapsed();
-                    
-                    let t_inf_start = Instant::now();
-                    if let Ok(pred_view) = model.predict_with_embeddings(spec) {
-                        total_inference_time += t_inf_start.elapsed();
-                        if fused_scores.len() != pred_view.scores.len() {
-                            fused_scores.clear();
-                            fused_scores.resize(pred_view.scores.len(), 0.0);
-                        }
+                    let spec = if args.profile {
+                        let t_fft_start = Instant::now();
+                        let spec = feature_extractor.compute_log_mel_spectrogram(beam_samples);
+                        total_fft_time += t_fft_start.elapsed();
+                        spec
+                    } else {
+                        feature_extractor.compute_log_mel_spectrogram(beam_samples)
+                    };
 
-                        for (dst, src) in fused_scores.iter_mut().zip(pred_view.scores.iter()) {
-                            if *src > *dst {
-                                *dst = *src;
-                            }
-                        }
+                    let t_inf_start = if args.profile {
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
 
-                        if !custom_heads.is_empty() {
-                            match pred_view.embeddings {
-                                Some(embeddings) => {
-                                    for (idx, runtime) in custom_heads.iter_mut().enumerate() {
-                                        if !runtime.enabled {
-                                            continue;
-                                        }
-                                        match runtime.head.score_prob(embeddings) {
-                                            Ok(prob) => {
-                                                fused_custom_probs[idx] = Some(match fused_custom_probs[idx] {
-                                                    Some(prev) => prev.max(prob),
-                                                    None => prob,
-                                                });
+                    match &mut model {
+                        ModelRuntime::Onnx(onnx_model) => {
+                            if let Ok(pred_view) = onnx_model.predict_with_embeddings(spec) {
+                                if fused_scores.len() != pred_view.scores.len() {
+                                    fused_scores.clear();
+                                    fused_scores.resize(pred_view.scores.len(), 0.0);
+                                }
+
+                                for (dst, src) in fused_scores.iter_mut().zip(pred_view.scores.iter()) {
+                                    if *src > *dst {
+                                        *dst = *src;
+                                    }
+                                }
+
+                                if !custom_heads.is_empty() {
+                                    match pred_view.embeddings {
+                                        Some(embeddings) => {
+                                            for (idx, runtime) in custom_heads.iter_mut().enumerate() {
+                                                if !runtime.enabled {
+                                                    continue;
+                                                }
+                                                match runtime.head.score_prob(embeddings) {
+                                                    Ok(prob) => {
+                                                        fused_custom_probs[idx] = Some(
+                                                            match fused_custom_probs[idx] {
+                                                                Some(prev) => prev.max(prob),
+                                                                None => prob,
+                                                            },
+                                                        );
+                                                    }
+                                                    Err(err) => {
+                                                        eprintln!(
+                                                            "Disabling custom head '{}': {}",
+                                                            runtime.head.positive_label(),
+                                                            err
+                                                        );
+                                                        runtime.enabled = false;
+                                                    }
+                                                }
                                             }
-                                            Err(err) => {
+                                        }
+                                        None => {
+                                            if !missing_embeddings_once {
                                                 eprintln!(
-                                                    "Disabling custom head '{}': {}",
-                                                    runtime.head.positive_label(),
-                                                    err
+                                                    "Disabling all custom heads: model output missing embeddings"
                                                 );
+                                                missing_embeddings_once = true;
+                                            }
+                                            for runtime in &mut custom_heads {
                                                 runtime.enabled = false;
                                             }
                                         }
                                     }
                                 }
-                                None => {
-                                    if !missing_embeddings_once {
-                                        eprintln!(
-                                            "Disabling all custom heads: model output missing embeddings"
-                                        );
-                                        missing_embeddings_once = true;
-                                    }
-                                    for runtime in &mut custom_heads {
-                                        runtime.enabled = false;
-                                    }
-                                }
+
+                                ok_beams += 1;
                             }
                         }
+                        #[cfg(feature = "rknn")]
+                        ModelRuntime::Rknn(rknn_model) => {
+                            if let Ok(scores) = rknn_model.predict(spec) {
+                                if fused_scores.len() != scores.len() {
+                                    fused_scores.clear();
+                                    fused_scores.resize(scores.len(), 0.0);
+                                }
 
-                        ok_beams += 1;
+                                for (dst, src) in fused_scores.iter_mut().zip(scores.iter()) {
+                                    if *src > *dst {
+                                        *dst = *src;
+                                    }
+                                }
+                                ok_beams += 1;
+                            }
+                        }
+                    }
+
+                    if let Some(t0) = t_inf_start {
+                        total_inference_time += t0.elapsed();
                     }
                 });
 
@@ -512,7 +653,8 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                         *score >= args.threshold || active
                     });
 
-                    let mut custom_views: Vec<CustomHeadView<'_>> = Vec::new();
+                    let mut custom_views: Vec<CustomHeadView<'_>> =
+                        Vec::with_capacity(custom_heads.len());
                     for (idx, runtime) in custom_heads.iter_mut().enumerate() {
                         if !runtime.enabled {
                             continue;

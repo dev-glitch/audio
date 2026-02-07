@@ -3,6 +3,10 @@ name = "yamnet-rust"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = []
+rknn = []
+
 [dependencies]
 # Audio capture
 cpal = "0.15"

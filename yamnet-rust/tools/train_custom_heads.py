@@ -70,7 +70,7 @@ HEAD_DEFS = {
         "use_speech_data": True,
     },
     "knock_tap_door": {
-        "positive_labels": ["door_wood_knock", "door_wood_creaks", "keyboard_typing"],
+        "positive_labels": ["door_wood_knock", "door_wood_creaks"],
         "class_names": ["background", "knock_tap_door"],
         "use_speech_data": False,
     },
@@ -83,7 +83,6 @@ HEAD_DEFS = {
             "laughing",
             "door_wood_knock",
             "door_wood_creaks",
-            "keyboard_typing",
             "clapping",
             "footsteps",
         ],

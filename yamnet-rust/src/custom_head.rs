@@ -14,10 +14,8 @@ struct CustomHeadArtifact {
 pub struct CustomHead {
     feature_dim: usize,
     positive_label: String,
-    scaler_mean: Vec<f32>,
-    scaler_inv_std: Vec<f32>,
-    weights: Vec<f32>,
-    bias: f32,
+    raw_weights: Vec<f32>,
+    raw_bias: f32,
 }
 
 impl CustomHead {
@@ -47,15 +45,11 @@ impl CustomHead {
             );
         }
 
-        let mut z = self.bias;
-        for (((feature, mean), inv_std), weight) in features
-            .iter()
-            .zip(self.scaler_mean.iter())
-            .zip(self.scaler_inv_std.iter())
-            .zip(self.weights.iter())
-        {
-            let normalized = (*feature - *mean) * *inv_std;
-            z += normalized * *weight;
+        // Runtime uses precomputed raw linear form:
+        // z = dot(raw_weights, features) + raw_bias
+        let mut z = self.raw_bias;
+        for (&feature, &weight) in features.iter().zip(self.raw_weights.iter()) {
+            z += feature * weight;
         }
 
         // Stable sigmoid for large |z|.
@@ -103,11 +97,22 @@ impl CustomHead {
             );
         }
 
-        let scaler_inv_std = artifact
-            .scaler_std
-            .iter()
-            .map(|v| if v.abs() < 1e-6 { 1.0 } else { 1.0 / *v })
-            .collect();
+        // Convert standardized logistic model to raw-feature-space linear model:
+        // z = sum_j (((x_j - mean_j) / std_j) * w_j) + b
+        //   = sum_j (x_j * (w_j / std_j)) + (b - sum_j(mean_j * w_j / std_j))
+        let mut raw_weights = vec![0.0f32; artifact.feature_dim];
+        let mut raw_bias = artifact.bias;
+        for j in 0..artifact.feature_dim {
+            let std = if artifact.scaler_std[j].abs() < 1e-6 {
+                1.0
+            } else {
+                artifact.scaler_std[j]
+            };
+            let alpha = artifact.weights[j] / std;
+            raw_weights[j] = alpha;
+            raw_bias -= artifact.scaler_mean[j] * alpha;
+        }
+
         let positive_label = artifact
             .class_names
             .get(1)
@@ -117,10 +122,8 @@ impl CustomHead {
         Ok(Self {
             feature_dim: artifact.feature_dim,
             positive_label,
-            scaler_mean: artifact.scaler_mean,
-            scaler_inv_std,
-            weights: artifact.weights,
-            bias: artifact.bias,
+            raw_weights,
+            raw_bias,
         })
     }
 }

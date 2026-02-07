@@ -134,7 +134,9 @@ impl FeatureExtractor {
                 .iter_mut()
                 .zip(self.output_buffer.iter().take(fft_bins))
             {
-                *dst = src.norm();
+                let norm = src.norm();
+                // Guard against NaN/Inf from numerical instability
+                *dst = if norm.is_finite() { norm } else { 0.0 };
             }
         }
 
@@ -156,20 +158,24 @@ impl FeatureExtractor {
         }
 
         // Update running noise floor only on low-RMS chunks.
-        if waveform_rms <= self.noise_update_rms {
+        if waveform_rms <= self.noise_update_rms && waveform_rms.is_finite() {
             self.mel_band_means.fill(0.0);
             for frame_idx in 0..PATCH_FRAMES {
                 let mel_row =
                     &self.mel_linear[(frame_idx * MEL_BANDS)..((frame_idx + 1) * MEL_BANDS)];
                 for (band, val) in mel_row.iter().enumerate() {
-                    self.mel_band_means[band] += *val;
+                    if val.is_finite() {
+                        self.mel_band_means[band] += *val;
+                    }
                 }
             }
             let inv_frames = 1.0 / PATCH_FRAMES as f32;
             for band in 0..MEL_BANDS {
                 let mean_val = self.mel_band_means[band] * inv_frames;
-                self.noise_floor[band] =
-                    self.noise_alpha * self.noise_floor[band] + (1.0 - self.noise_alpha) * mean_val;
+                if mean_val.is_finite() {
+                    self.noise_floor[band] =
+                        self.noise_alpha * self.noise_floor[band] + (1.0 - self.noise_alpha) * mean_val;
+                }
             }
         }
 

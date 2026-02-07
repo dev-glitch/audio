@@ -4,6 +4,8 @@ pub mod custom_head;
 pub mod display;
 pub mod feature_extraction;
 pub mod inference;
+#[cfg(feature = "rknn")]
+pub mod rknn_runtime;
 pub mod spatial;
 pub mod temporal;
 

@@ -100,6 +100,8 @@ cd yamnet-rust && cargo run --release -- --model ../yamnet_with_embeddings.onnx 
 ## Key CLI Flags
 
 - `--inspect-model`: print ONNX I/O and exit.
+- `--backend auto|onnx|rknn`: select runtime backend (`rknn` requires build with feature flag).
+- `--rknn-model ../yamnet.rknn`: RKNN model path when using RKNN backend.
 - `--ort-threads N`: tune ONNX intra-op threads.
 - `--channel-mode first|average` and `--channel-index N`: channel selection.
 - `--hop-sec 0.48`: inference cadence (lower = more frequent updates, higher CPU).
@@ -108,6 +110,35 @@ cd yamnet-rust && cargo run --release -- --model ../yamnet_with_embeddings.onnx 
 - `--custom-head-on`, `--custom-head-off`: custom-head latching thresholds.
 - `--noise-alpha`, `--noise-reduction`, `--noise-update-rms`: preprocessing behavior.
 - `--num-beams`: scaffold parameter for future spatial expansion.
+
+## Latency Summaries
+
+Pipeline timing is dominated by a fixed model patch length (`0.96s`) and your hop size (`--hop-sec`).
+
+- Decision cadence: `1 / hop_sec` (how often new outputs are produced).
+- Cadence at common settings:
+  - `--hop-sec 0.48` -> `~2.08` updates/sec
+  - `--hop-sec 0.24` -> `~4.17` updates/sec
+  - `--hop-sec 0.12` -> `~8.33` updates/sec
+- First-detection latency budget (event onset -> first stable trigger):
+  - Base inference contribution: usually `~0.48s` to `~0.96s` at `hop=0.48`
+  - Add compute time per update: `FFT_ms + Inference_ms` from profiling
+  - Add temporal stabilization delay: up to `(smooth_window - 1) * hop_sec`
+  - Default example (`hop=0.48`, `smooth_window=4`): up to `~1.44s` extra smoothing delay
+
+For direct stage timings, run with `--profile`:
+```bash
+cd yamnet-rust
+cargo run --release -- --model ../yamnet_with_embeddings.onnx --class-map ../yamnet_class_map.csv --custom-head models/rescue_combined_head.json --hop-sec 0.48 --profile
+```
+
+Runtime prints:
+- `FFT: <ms> | Inference: <ms>`
+
+Use those values to tune for Orange Pi:
+- Increase `--hop-sec` to lower CPU load.
+- Reduce `--smooth-window` to reduce trigger lag.
+- Tune `--ort-threads` to the smallest value that keeps up without queue drops.
 
 ## Current Heads in `yamnet-rust/models/`
 
@@ -120,7 +151,7 @@ cd yamnet-rust && cargo run --release -- --model ../yamnet_with_embeddings.onnx 
 `rescue_combined_head.json` currently targets:
 - speech, mantra, chant
 - crying_baby, laughing
-- door_wood_knock, door_wood_creaks, keyboard_typing
+- door_wood_knock, door_wood_creaks
 - clapping, footsteps
 
 ## Re-Train Custom Heads
@@ -160,6 +191,9 @@ cd yamnet-rust
 ../yamnet-env/bin/python tools/merge_custom_heads.py --inputs models/human_vocalization_strict_head.json models/knock_tap_door_head.json models/distress_proxy_head.json --output models/rescue_combined_head.json --head-name rescue_combined --add-labels speech,mantra,chant,clapping,footsteps
 ```
 
+For deployment, prefer the retrained `rescue_combined_head.json` from step 3.
+The merge recipe is only a quick composition baseline and can broaden behavior.
+
 ## Latest Rescue Combined Training Snapshot
 
 Using:
@@ -185,6 +219,13 @@ sudo apt-get update
 sudo apt-get install -y libasound2-dev pkg-config
 cd yamnet-rust
 cargo run --release -- --model ../yamnet_with_embeddings.onnx --class-map ../yamnet_class_map.csv --custom-head models/rescue_combined_head.json --hop-sec 0.48
+```
+
+- RKNN build/run path (Orange Pi):
+```bash
+cd yamnet-rust
+cargo build --release --features rknn
+./target/release/yamnet-rust --backend rknn --rknn-model ../yamnet.rknn --class-map ../yamnet_class_map.csv --hop-sec 0.48
 ```
 
 - Start with:
