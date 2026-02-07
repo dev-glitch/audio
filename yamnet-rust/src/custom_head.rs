@@ -1,12 +1,8 @@
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
 use std::path::Path;
 
-#[derive(Deserialize)]
 struct CustomHeadArtifact {
-    #[serde(rename = "type", default)]
     artifact_type: String,
-    #[serde(default)]
     class_names: Vec<String>,
     feature_dim: usize,
     scaler_mean: Vec<f32>,
@@ -29,7 +25,7 @@ impl CustomHead {
         let path = path.as_ref();
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read custom head JSON at {}", path.display()))?;
-        let artifact: CustomHeadArtifact = serde_json::from_str(&raw)
+        let artifact = parse_artifact(&raw)
             .with_context(|| format!("Failed to parse custom head JSON at {}", path.display()))?;
         Self::from_artifact(artifact)
     }
@@ -52,9 +48,14 @@ impl CustomHead {
         }
 
         let mut z = self.bias;
-        for i in 0..self.feature_dim {
-            let normalized = (features[i] - self.scaler_mean[i]) * self.scaler_inv_std[i];
-            z += normalized * self.weights[i];
+        for (((feature, mean), inv_std), weight) in features
+            .iter()
+            .zip(self.scaler_mean.iter())
+            .zip(self.scaler_inv_std.iter())
+            .zip(self.weights.iter())
+        {
+            let normalized = (*feature - *mean) * *inv_std;
+            z += normalized * *weight;
         }
 
         // Stable sigmoid for large |z|.
@@ -124,23 +125,201 @@ impl CustomHead {
     }
 }
 
+fn parse_artifact(raw: &str) -> Result<CustomHeadArtifact> {
+    Ok(CustomHeadArtifact {
+        artifact_type: extract_string(raw, "type")?,
+        class_names: extract_string_array(raw, "class_names").unwrap_or_default(),
+        feature_dim: extract_usize(raw, "feature_dim")?,
+        scaler_mean: extract_f32_array(raw, "scaler_mean")?,
+        scaler_std: extract_f32_array(raw, "scaler_std")?,
+        weights: extract_f32_array(raw, "weights")?,
+        bias: extract_f32(raw, "bias")?,
+    })
+}
+
+fn extract_string(raw: &str, key: &str) -> Result<String> {
+    let start = find_value_start(raw, key)?;
+    let (value, _) = parse_json_string(raw, start)?;
+    Ok(value)
+}
+
+fn extract_usize(raw: &str, key: &str) -> Result<usize> {
+    let start = find_value_start(raw, key)?;
+    let (token, _) = parse_number_token(raw, start)?;
+    token
+        .parse::<usize>()
+        .with_context(|| format!("Failed to parse key '{}' as usize", key))
+}
+
+fn extract_f32(raw: &str, key: &str) -> Result<f32> {
+    let start = find_value_start(raw, key)?;
+    let (token, _) = parse_number_token(raw, start)?;
+    token
+        .parse::<f32>()
+        .with_context(|| format!("Failed to parse key '{}' as f32", key))
+}
+
+fn extract_f32_array(raw: &str, key: &str) -> Result<Vec<f32>> {
+    let (start, end) = find_array_body(raw, key)?;
+    let mut out = Vec::new();
+    let body = &raw[start..end];
+    for token in body.split(',') {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        out.push(
+            token.parse::<f32>().with_context(|| {
+                format!("Failed to parse key '{}' array value '{}'", key, token)
+            })?,
+        );
+    }
+    Ok(out)
+}
+
+fn extract_string_array(raw: &str, key: &str) -> Result<Vec<String>> {
+    let (start, end) = find_array_body(raw, key)?;
+    let mut out = Vec::new();
+    let mut idx = start;
+    while idx < end {
+        idx = skip_ws_commas(raw, idx, end);
+        if idx >= end {
+            break;
+        }
+        let (s, next) = parse_json_string(raw, idx)?;
+        out.push(s);
+        idx = next;
+    }
+    Ok(out)
+}
+
+fn find_value_start(raw: &str, key: &str) -> Result<usize> {
+    let key_pat = format!("\"{}\"", key);
+    let key_pos = raw
+        .find(&key_pat)
+        .with_context(|| format!("Missing key '{}'", key))?;
+    let after_key = key_pos + key_pat.len();
+    let colon_rel = raw[after_key..]
+        .find(':')
+        .with_context(|| format!("Missing ':' after key '{}'", key))?;
+    let mut idx = after_key + colon_rel + 1;
+    while idx < raw.len() && raw.as_bytes()[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    if idx >= raw.len() {
+        bail!("Missing value for key '{}'", key);
+    }
+    Ok(idx)
+}
+
+fn parse_number_token(raw: &str, start: usize) -> Result<(&str, usize)> {
+    let mut end = start;
+    while end < raw.len() {
+        let ch = raw.as_bytes()[end];
+        if matches!(ch, b'+' | b'-' | b'.' | b'0'..=b'9' | b'e' | b'E') {
+            end += 1;
+            continue;
+        }
+        break;
+    }
+    if end == start {
+        bail!("Expected number token");
+    }
+    Ok((&raw[start..end], end))
+}
+
+fn parse_json_string(raw: &str, start: usize) -> Result<(String, usize)> {
+    if raw.as_bytes().get(start).copied() != Some(b'"') {
+        bail!("Expected JSON string");
+    }
+
+    let mut out = String::new();
+    let mut i = start + 1;
+    let bytes = raw.as_bytes();
+    while i < raw.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 1;
+            if i >= raw.len() {
+                bail!("Invalid escape sequence in JSON string");
+            }
+            let esc = bytes[i];
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000C}'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                _ => bail!("Unsupported escape sequence in JSON string"),
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            return Ok((out, i + 1));
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    bail!("Unterminated JSON string")
+}
+
+fn find_array_body(raw: &str, key: &str) -> Result<(usize, usize)> {
+    let start = find_value_start(raw, key)?;
+    if raw.as_bytes().get(start).copied() != Some(b'[') {
+        bail!("Expected JSON array for key '{}'", key);
+    }
+
+    let mut depth = 0isize;
+    let mut idx = start;
+    while idx < raw.len() {
+        let b = raw.as_bytes()[idx];
+        if b == b'[' {
+            depth += 1;
+        } else if b == b']' {
+            depth -= 1;
+            if depth == 0 {
+                return Ok((start + 1, idx));
+            }
+        }
+        idx += 1;
+    }
+    bail!("Unterminated JSON array for key '{}'", key)
+}
+
+fn skip_ws_commas(raw: &str, mut idx: usize, end: usize) -> usize {
+    while idx < end {
+        let b = raw.as_bytes()[idx];
+        if b.is_ascii_whitespace() || b == b',' {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    idx
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{CustomHead, CustomHeadArtifact};
+    use super::{parse_artifact, CustomHead, CustomHeadArtifact};
 
     #[test]
-    fn custom_head_scores_high_for_positive_direction() {
-        let artifact = CustomHeadArtifact {
-            artifact_type: "binary_logreg".to_string(),
-            class_names: vec!["background".to_string(), "human_vocalization".to_string()],
-            feature_dim: 2,
-            scaler_mean: vec![0.0, 0.0],
-            scaler_std: vec![1.0, 1.0],
-            weights: vec![2.0, -2.0],
-            bias: 0.0,
-        };
+    fn artifact_parser_and_scorer_work() {
+        let raw = r#"{
+            "type": "binary_logreg",
+            "class_names": ["background", "human_vocalization"],
+            "feature_dim": 2,
+            "scaler_mean": [0.0, 0.0],
+            "scaler_std": [1.0, 1.0],
+            "weights": [2.0, -2.0],
+            "bias": 0.0
+        }"#;
 
-        let head = CustomHead::from_artifact(artifact).expect("head should parse");
+        let artifact: CustomHeadArtifact = parse_artifact(raw).expect("parse should succeed");
+        let head = CustomHead::from_artifact(artifact).expect("head should build");
         let positive = head.score_prob(&[1.0, -1.0]).expect("score should succeed");
         let negative = head.score_prob(&[-1.0, 1.0]).expect("score should succeed");
 

@@ -24,7 +24,7 @@ pub enum ChannelMode {
 pub struct AudioCapture {
     #[allow(dead_code)]
     stream: cpal::Stream,
-    pub buffer_queue: Arc<ArrayQueue<f32>>,
+    pub buffer_queue: Arc<ArrayQueue<Vec<f32>>>,
     dropped_samples: Arc<AtomicU64>,
     pub actual_sample_rate: u32,
     pub actual_channels: u16,
@@ -65,7 +65,7 @@ impl AudioCapture {
             buffer_size: cpal::BufferSize::Default,
         };
 
-        let queue = Arc::new(ArrayQueue::new(buffer_size));
+        let queue = Arc::new(ArrayQueue::new(buffer_size.max(4)));
         let dropped_samples = Arc::new(AtomicU64::new(0));
         let ch_count = channels as usize;
 
@@ -158,7 +158,7 @@ fn build_input_stream<T>(
     config: &cpal::StreamConfig,
     channel_mode: ChannelMode,
     channel_count: usize,
-    queue: Arc<ArrayQueue<f32>>,
+    queue: Arc<ArrayQueue<Vec<f32>>>,
     dropped_samples: Arc<AtomicU64>,
 ) -> Result<cpal::Stream>
 where
@@ -181,28 +181,34 @@ fn process_input_data<T>(
     data: &[T],
     channel_mode: ChannelMode,
     channel_count: usize,
-    queue: &ArrayQueue<f32>,
+    queue: &ArrayQueue<Vec<f32>>,
     dropped_samples: &AtomicU64,
 ) where
     T: Sample,
     f32: FromSample<T>,
 {
+    let frame_count = data.len() / channel_count.max(1);
+    if frame_count == 0 {
+        return;
+    }
+
+    let mut out = Vec::with_capacity(frame_count);
     match channel_mode {
         ChannelMode::First => {
             for chunk in data.chunks_exact(channel_count) {
-                push_sample(queue, dropped_samples, f32::from_sample(chunk[0]));
+                out.push(f32::from_sample(chunk[0]));
             }
         }
         ChannelMode::Select(idx) => {
             let idx = idx.min(channel_count.saturating_sub(1));
             for chunk in data.chunks_exact(channel_count) {
-                push_sample(queue, dropped_samples, f32::from_sample(chunk[idx]));
+                out.push(f32::from_sample(chunk[idx]));
             }
         }
         ChannelMode::Average => {
             if channel_count == 1 {
                 for &sample in data {
-                    push_sample(queue, dropped_samples, f32::from_sample(sample));
+                    out.push(f32::from_sample(sample));
                 }
             } else {
                 let inv_ch = 1.0 / channel_count as f32;
@@ -211,16 +217,18 @@ fn process_input_data<T>(
                     for &sample in chunk {
                         sum += f32::from_sample(sample);
                     }
-                    push_sample(queue, dropped_samples, sum * inv_ch);
+                    out.push(sum * inv_ch);
                 }
             }
         }
     }
+
+    push_chunk(queue, dropped_samples, out);
 }
 
 #[inline]
-fn push_sample(queue: &ArrayQueue<f32>, dropped_samples: &AtomicU64, sample: f32) {
-    if queue.force_push(sample).is_some() {
-        dropped_samples.fetch_add(1, Ordering::Relaxed);
+fn push_chunk(queue: &ArrayQueue<Vec<f32>>, dropped_samples: &AtomicU64, chunk: Vec<f32>) {
+    if let Some(evicted) = queue.force_push(chunk) {
+        dropped_samples.fetch_add(evicted.len() as u64, Ordering::Relaxed);
     }
 }

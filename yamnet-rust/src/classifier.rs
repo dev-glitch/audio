@@ -31,22 +31,31 @@ impl Classifier {
 
     pub fn get_top_k(&self, predictions: &[f32], k: usize) -> Vec<(usize, f32)> {
         let k = k.min(predictions.len());
+        if k == 0 {
+            return Vec::new();
+        }
         let mut top: Vec<(usize, f32)> = Vec::with_capacity(k);
 
         for (idx, &score) in predictions.iter().enumerate() {
             if top.len() < k {
                 top.push((idx, score));
-            } else if let Some((_, min_score)) = top.last().copied() {
-                if score <= min_score {
-                    continue;
-                }
-                top.pop();
-                top.push((idx, score));
+                continue;
             }
 
-            top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let mut min_idx = 0usize;
+            let mut min_score = top[0].1;
+            for (i, &(_, s)) in top.iter().enumerate().skip(1) {
+                if s < min_score {
+                    min_score = s;
+                    min_idx = i;
+                }
+            }
+            if score > min_score {
+                top[min_idx] = (idx, score);
+            }
         }
 
+        top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         top
     }
 

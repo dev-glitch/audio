@@ -1,0 +1,545 @@
+#!/usr/bin/env python3
+"""
+Train multiple binary custom heads from YAMNet features.
+
+Data sources:
+- ESC-50 (required)
+- Mini Speech Commands (optional) for speech/talking coverage
+
+Augmentations:
+- waveform gain + shift + noise
+- SpecAugment-style time/frequency masking
+- optional positive mix with crackling_fire backgrounds
+"""
+
+import argparse
+import csv
+import hashlib
+import json
+import random
+from pathlib import Path
+from typing import Dict, List, Sequence, Tuple
+
+import numpy as np
+import onnxruntime as ort
+import soundfile as sf
+from scipy import signal
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import classification_report
+from sklearn.preprocessing import StandardScaler
+
+SAMPLE_RATE = 16000
+PATCH_SAMPLES = int(0.96 * SAMPLE_RATE)  # 15360
+HOP_SAMPLES = int(0.48 * SAMPLE_RATE)  # 7680
+WIN_LENGTH = 400
+HOP_LENGTH = 160
+N_FFT = 512
+PATCH_FRAMES = 96
+MEL_BANDS = 64
+MEL_MIN_HZ = 125.0
+MEL_MAX_HZ = 7500.0
+LOG_OFFSET = 0.001
+
+HARD_NEGATIVE_LABELS = {
+    "crackling_fire",
+    "siren",
+    "engine",
+    "helicopter",
+    "chainsaw",
+    "hand_saw",
+    "vacuum_cleaner",
+    "thunderstorm",
+    "wind",
+    "rain",
+}
+
+HEAD_DEFS = {
+    "distress_proxy": {
+        "positive_labels": ["crying_baby"],
+        "class_names": ["background", "distress_proxy"],
+        "use_speech_data": False,
+    },
+    "human_vocalization_strict": {
+        "positive_labels": ["crying_baby", "laughing"],
+        "class_names": ["background", "human_vocalization"],
+        "use_speech_data": True,
+    },
+    "human_presence_nonresp": {
+        "positive_labels": ["crying_baby", "laughing", "clapping", "footsteps"],
+        "class_names": ["background", "human_presence_nonresp"],
+        "use_speech_data": True,
+    },
+    "knock_tap_door": {
+        "positive_labels": ["door_wood_knock", "door_wood_creaks", "keyboard_typing"],
+        "class_names": ["background", "knock_tap_door"],
+        "use_speech_data": False,
+    },
+    "rescue_combined": {
+        "positive_labels": [
+            "speech",
+            "mantra",
+            "chant",
+            "crying_baby",
+            "laughing",
+            "door_wood_knock",
+            "door_wood_creaks",
+            "keyboard_typing",
+            "clapping",
+            "footsteps",
+        ],
+        "class_names": ["background", "rescue_combined"],
+        "use_speech_data": True,
+    },
+}
+
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("--esc50-root", type=Path, required=True)
+    p.add_argument("--speech-root", type=Path, default=Path("../data/mini_speech_commands"))
+    p.add_argument("--model-onnx", type=Path, default=Path("../yamnet_with_embeddings.onnx"))
+    p.add_argument("--output-dir", type=Path, default=Path("models"))
+    p.add_argument(
+        "--heads",
+        type=str,
+        default="distress_proxy,human_vocalization_strict,human_presence_nonresp,knock_tap_door,rescue_combined",
+        help=f"Comma-separated head names. Available: {','.join(HEAD_DEFS.keys())}",
+    )
+    p.add_argument("--max-files-per-label", type=int, default=80)
+    p.add_argument("--max-speech-files", type=int, default=1800)
+    p.add_argument("--augment-copies", type=int, default=2)
+    p.add_argument("--negative-ratio", type=float, default=1.8)
+    p.add_argument("--hard-negative-boost", type=float, default=1.5)
+    p.add_argument("--speech-val-ratio", type=float, default=0.15)
+    p.add_argument("--mix-fire-aug", type=int, default=1)
+    p.add_argument("--seed", type=int, default=1337)
+    return p.parse_args()
+
+
+def hz_to_mel(hz):
+    return 2595.0 * np.log10(1.0 + hz / 700.0)
+
+
+def mel_to_hz(mel):
+    return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
+
+
+def make_mel_filterbank():
+    fft_bins = N_FFT // 2 + 1
+    mel_min = hz_to_mel(MEL_MIN_HZ)
+    mel_max = hz_to_mel(MEL_MAX_HZ)
+    mel_points = np.linspace(mel_min, mel_max, MEL_BANDS + 2)
+    hz_points = mel_to_hz(mel_points)
+    fft_freqs = np.linspace(0.0, SAMPLE_RATE / 2.0, fft_bins)
+
+    fb = np.zeros((MEL_BANDS, fft_bins), dtype=np.float32)
+    for i in range(MEL_BANDS):
+        low, center, high = hz_points[i], hz_points[i + 1], hz_points[i + 2]
+        left = (fft_freqs >= low) & (fft_freqs <= center)
+        right = (fft_freqs > center) & (fft_freqs <= high)
+        if center > low:
+            fb[i, left] = (fft_freqs[left] - low) / (center - low)
+        if high > center:
+            fb[i, right] = (high - fft_freqs[right]) / (high - center)
+    return fb
+
+
+MEL_FILTERBANK = make_mel_filterbank()
+WINDOW = np.hanning(WIN_LENGTH).astype(np.float32)
+
+
+def load_audio(path: Path) -> np.ndarray:
+    x, sr = sf.read(path, dtype="float32")
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    if sr != SAMPLE_RATE:
+        x = signal.resample_poly(x, SAMPLE_RATE, sr).astype(np.float32)
+    return x.astype(np.float32)
+
+
+def is_ignored_audio_path(path: Path) -> bool:
+    if path.name.startswith(".") or path.name.startswith("._"):
+        return True
+    return any(part == "__MACOSX" for part in path.parts)
+
+
+def patchify(x: np.ndarray) -> List[np.ndarray]:
+    if len(x) < PATCH_SAMPLES:
+        x = np.pad(x, (0, PATCH_SAMPLES - len(x)))
+    patches = []
+    for start in range(0, len(x) - PATCH_SAMPLES + 1, HOP_SAMPLES):
+        patches.append(x[start : start + PATCH_SAMPLES])
+    if not patches:
+        patches.append(x[:PATCH_SAMPLES])
+    return patches
+
+
+def augment_waveform(x: np.ndarray, rng: random.Random) -> np.ndarray:
+    y = x.copy()
+    y *= rng.uniform(0.7, 1.2)
+
+    shift = rng.randint(-1600, 1600)
+    if shift > 0:
+        y = np.pad(y, (shift, 0))[: len(x)]
+    elif shift < 0:
+        y = np.pad(y, (0, -shift))[-shift : -shift + len(x)]
+
+    rms = np.sqrt(np.mean(y**2) + 1e-10)
+    noise_std = rng.uniform(0.0, 0.06) * rms
+    if noise_std > 0:
+        y += np.random.normal(0.0, noise_std, size=y.shape).astype(np.float32)
+    return y.astype(np.float32)
+
+
+def to_log_mel(x: np.ndarray) -> np.ndarray:
+    x = x.astype(np.float32)
+    x = x - float(np.mean(x))
+
+    spec = np.zeros((PATCH_FRAMES, N_FFT // 2 + 1), dtype=np.float32)
+    for i in range(PATCH_FRAMES):
+        start = i * HOP_LENGTH
+        frame = x[start : start + WIN_LENGTH]
+        if len(frame) < WIN_LENGTH:
+            frame = np.pad(frame, (0, WIN_LENGTH - len(frame)))
+        frame = frame * WINDOW
+        fft_in = np.zeros(N_FFT, dtype=np.float32)
+        fft_in[:WIN_LENGTH] = frame
+        spec[i] = np.abs(np.fft.rfft(fft_in))
+
+    mel = np.dot(spec, MEL_FILTERBANK.T).astype(np.float32)
+    return np.log(mel + LOG_OFFSET).astype(np.float32)
+
+
+def augment_log_mel(mel: np.ndarray, rng: random.Random) -> np.ndarray:
+    out = mel.copy()
+
+    t_width = rng.randint(0, 16)
+    if t_width > 0:
+        t0 = rng.randint(0, max(0, PATCH_FRAMES - t_width))
+        out[t0 : t0 + t_width, :] = out.mean()
+
+    f_width = rng.randint(0, 8)
+    if f_width > 0:
+        f0 = rng.randint(0, max(0, MEL_BANDS - f_width))
+        out[:, f0 : f0 + f_width] = out.mean()
+
+    return out
+
+
+def discover_model_outputs(sess: ort.InferenceSession) -> Tuple[str, str, int]:
+    in_name = sess.get_inputs()[0].name
+    outputs = sess.get_outputs()
+
+    emb_name = None
+    emb_dim = None
+    score_name = outputs[0].name
+    score_dim = outputs[0].shape[-1]
+
+    for out in outputs:
+        last_dim = out.shape[-1] if isinstance(out.shape[-1], int) else None
+        if last_dim == 1024:
+            emb_name = out.name
+            emb_dim = 1024
+        if last_dim == 521:
+            score_name = out.name
+            score_dim = 521
+
+    if emb_name is not None:
+        return in_name, emb_name, emb_dim
+    return in_name, score_name, score_dim
+
+
+def extract_feature(sess: ort.InferenceSession, in_name: str, out_name: str, mel: np.ndarray) -> np.ndarray:
+    inp = mel[np.newaxis, :, :].astype(np.float32)
+    out = sess.run([out_name], {in_name: inp})[0]
+    return out[0].astype(np.float32)
+
+
+def load_esc50_rows(esc50_root: Path, max_files_per_label: int, rng: random.Random) -> Dict[str, List[dict]]:
+    meta_path = esc50_root / "meta" / "esc50.csv"
+    audio_root = esc50_root / "audio"
+    by_label: Dict[str, List[dict]] = {}
+
+    with meta_path.open() as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            label = row["category"]
+            by_label.setdefault(label, []).append(
+                {
+                    "path": audio_root / row["filename"],
+                    "fold": int(row["fold"]),
+                    "label": label,
+                    "source": "esc50",
+                }
+            )
+
+    for label in by_label:
+        rng.shuffle(by_label[label])
+        by_label[label] = by_label[label][:max_files_per_label]
+
+    return by_label
+
+
+def stable_split(path: Path, val_ratio: float) -> str:
+    h = hashlib.md5(str(path).encode("utf-8")).hexdigest()
+    value = int(h[:8], 16) / 0xFFFFFFFF
+    return "val" if value < val_ratio else "train"
+
+
+def load_speech_rows(speech_root: Path, max_files: int, val_ratio: float, rng: random.Random) -> List[dict]:
+    if not speech_root.exists():
+        return []
+
+    files = [
+        p
+        for p in speech_root.rglob("*.wav")
+        if "_background_noise_" not in p.parts and not is_ignored_audio_path(p)
+    ]
+    rng.shuffle(files)
+    files = files[:max_files]
+
+    out = []
+    for p in files:
+        out.append(
+            {
+                "path": p,
+                "fold": None,
+                "label": "speech",
+                "source": "mini_speech_commands",
+                "split": stable_split(p, val_ratio),
+            }
+        )
+    return out
+
+
+def build_fire_patch_pool(esc_rows_by_label: Dict[str, List[dict]], rng: random.Random, cap: int = 400) -> List[np.ndarray]:
+    rows = list(esc_rows_by_label.get("crackling_fire", []))
+    if not rows:
+        return []
+    rng.shuffle(rows)
+    patches: List[np.ndarray] = []
+    for row in rows:
+        try:
+            wav = load_audio(row["path"])
+        except Exception:
+            continue
+        for patch in patchify(wav):
+            patches.append(patch)
+            if len(patches) >= cap:
+                return patches
+    return patches
+
+
+def mix_with_background(fg: np.ndarray, bg: np.ndarray, rng: random.Random) -> np.ndarray:
+    if len(bg) < len(fg):
+        bg = np.pad(bg, (0, len(fg) - len(bg)))
+    elif len(bg) > len(fg):
+        start = rng.randint(0, len(bg) - len(fg))
+        bg = bg[start : start + len(fg)]
+
+    fg_rms = np.sqrt(np.mean(fg**2) + 1e-10)
+    bg_rms = np.sqrt(np.mean(bg**2) + 1e-10)
+    snr_db = rng.uniform(-5.0, 8.0)
+    bg_scale = fg_rms / (10 ** (snr_db / 20.0) * bg_rms + 1e-8)
+    mixed = fg + bg * bg_scale
+    mixed = np.clip(mixed, -1.0, 1.0)
+    return mixed.astype(np.float32)
+
+
+def build_feature_dataset(
+    sess: ort.InferenceSession,
+    in_name: str,
+    out_name: str,
+    positives: Sequence[dict],
+    negatives: Sequence[dict],
+    negative_ratio: float,
+    augment_copies: int,
+    mix_fire_aug: int,
+    fire_patch_pool: Sequence[np.ndarray],
+    rng: random.Random,
+):
+    train_x, train_y = [], []
+    val_x, val_y = [], []
+    skipped_files = 0
+
+    target_neg = int(len(positives) * max(0.1, negative_ratio))
+    negatives = list(negatives)
+    rng.shuffle(negatives)
+    negatives = negatives[:target_neg]
+    all_samples = list(positives) + list(negatives)
+    rng.shuffle(all_samples)
+
+    for sample in all_samples:
+        try:
+            wav = load_audio(sample["path"])
+        except Exception:
+            skipped_files += 1
+            continue
+        patches = patchify(wav)
+        is_positive = sample["target"] == 1
+        split = sample["split"]
+
+        for patch in patches:
+            base_mel = to_log_mel(patch)
+            feat = extract_feature(sess, in_name, out_name, base_mel)
+
+            if split == "val":
+                val_x.append(feat)
+                val_y.append(sample["target"])
+                continue
+
+            train_x.append(feat)
+            train_y.append(sample["target"])
+
+            if is_positive:
+                for _ in range(augment_copies):
+                    aug_wav = augment_waveform(patch, rng)
+                    aug_mel = augment_log_mel(to_log_mel(aug_wav), rng)
+                    train_x.append(extract_feature(sess, in_name, out_name, aug_mel))
+                    train_y.append(1)
+
+                if fire_patch_pool:
+                    for _ in range(max(0, mix_fire_aug)):
+                        fire_patch = fire_patch_pool[rng.randrange(len(fire_patch_pool))]
+                        mixed = mix_with_background(patch, fire_patch, rng)
+                        mixed_mel = augment_log_mel(to_log_mel(mixed), rng)
+                        train_x.append(extract_feature(sess, in_name, out_name, mixed_mel))
+                        train_y.append(1)
+
+    if skipped_files:
+        print(f"skipped unreadable audio files: {skipped_files}")
+
+    return (
+        np.asarray(train_x, dtype=np.float32),
+        np.asarray(train_y, dtype=np.int64),
+        np.asarray(val_x, dtype=np.float32),
+        np.asarray(val_y, dtype=np.int64),
+    )
+
+
+def main():
+    args = parse_args()
+    rng = random.Random(args.seed)
+    np.random.seed(args.seed)
+
+    requested_heads = [h.strip() for h in args.heads.split(",") if h.strip()]
+    for h in requested_heads:
+        if h not in HEAD_DEFS:
+            raise ValueError(f"Unknown head '{h}'. Available: {sorted(HEAD_DEFS.keys())}")
+
+    sess = ort.InferenceSession(str(args.model_onnx), providers=["CPUExecutionProvider"])
+    in_name, out_name, feat_dim = discover_model_outputs(sess)
+    print(f"Feature output: {out_name} (dim={feat_dim})")
+
+    esc_rows_by_label = load_esc50_rows(args.esc50_root, args.max_files_per_label, rng)
+    print(f"Loaded ESC-50 labels: {len(esc_rows_by_label)}")
+
+    speech_rows = load_speech_rows(args.speech_root, args.max_speech_files, args.speech_val_ratio, rng)
+    print(f"Loaded speech rows: {len(speech_rows)} from {args.speech_root}")
+
+    fire_patch_pool = build_fire_patch_pool(esc_rows_by_label, rng)
+    print(f"Fire patch pool size: {len(fire_patch_pool)}")
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+
+    for head_name in requested_heads:
+        spec = HEAD_DEFS[head_name]
+        positive_labels = set(spec["positive_labels"])
+
+        positives: List[dict] = []
+        negatives: List[dict] = []
+        hard_negatives: List[dict] = []
+
+        for label, rows in esc_rows_by_label.items():
+            for row in rows:
+                sample = dict(row)
+                sample["split"] = "val" if sample["fold"] == 5 else "train"
+                if label in positive_labels:
+                    sample["target"] = 1
+                    positives.append(sample)
+                else:
+                    sample["target"] = 0
+                    negatives.append(sample)
+                    if label in HARD_NEGATIVE_LABELS:
+                        hard_negatives.append(sample)
+
+        if spec["use_speech_data"] and speech_rows:
+            for row in speech_rows:
+                sample = dict(row)
+                sample["target"] = 1
+                positives.append(sample)
+
+        boost_copies = max(0, int(round(args.hard_negative_boost)) - 1)
+        for _ in range(boost_copies):
+            negatives.extend(hard_negatives)
+
+        print(
+            f"\n=== Head: {head_name} ===\n"
+            f"positive labels: {sorted(positive_labels)}\n"
+            f"positives={len(positives)} negatives={len(negatives)} hard_neg={len(hard_negatives)}"
+        )
+
+        train_x, train_y, val_x, val_y = build_feature_dataset(
+            sess=sess,
+            in_name=in_name,
+            out_name=out_name,
+            positives=positives,
+            negatives=negatives,
+            negative_ratio=args.negative_ratio,
+            augment_copies=args.augment_copies,
+            mix_fire_aug=args.mix_fire_aug,
+            fire_patch_pool=fire_patch_pool,
+            rng=rng,
+        )
+
+        print(
+            f"feature sets: train={train_x.shape} val={val_x.shape} "
+            f"pos_train={(train_y == 1).sum()} neg_train={(train_y == 0).sum()}"
+        )
+
+        scaler = StandardScaler()
+        train_xn = scaler.fit_transform(train_x)
+        val_xn = scaler.transform(val_x)
+
+        clf = LogisticRegression(
+            max_iter=3000,
+            class_weight="balanced",
+            solver="lbfgs",
+            random_state=args.seed,
+        )
+        clf.fit(train_xn, train_y)
+        val_pred = clf.predict(val_xn)
+        print(classification_report(val_y, val_pred, digits=4))
+
+        artifact = {
+            "version": 2,
+            "type": "binary_logreg",
+            "head_name": head_name,
+            "class_names": spec["class_names"],
+            "feature_output": out_name,
+            "feature_dim": int(train_x.shape[1]),
+            "positive_labels": sorted(positive_labels),
+            "uses_speech_data": bool(spec["use_speech_data"] and speech_rows),
+            "scaler_mean": scaler.mean_.astype(float).tolist(),
+            "scaler_std": scaler.scale_.astype(float).tolist(),
+            "weights": clf.coef_[0].astype(float).tolist(),
+            "bias": float(clf.intercept_[0]),
+            "meta": {
+                "esc50_root": str(args.esc50_root),
+                "speech_root": str(args.speech_root),
+                "augment_copies": int(args.augment_copies),
+                "mix_fire_aug": int(args.mix_fire_aug),
+                "negative_ratio": float(args.negative_ratio),
+                "hard_negative_boost": float(args.hard_negative_boost),
+                "seed": int(args.seed),
+            },
+        }
+
+        out_path = args.output_dir / f"{head_name}_head.json"
+        with out_path.open("w") as f:
+            json.dump(artifact, f)
+        print(f"saved head: {out_path}")
+
+
+if __name__ == "__main__":
+    main()

@@ -47,12 +47,12 @@ impl Display {
         targets: &[(usize, f32)],
         top_k: &[(usize, f32)],
         rms: f32,
-        custom_head: Option<CustomHeadView<'_>>,
+        custom_heads: &[CustomHeadView<'_>],
     ) -> Result<()> {
         let timestamp = Local::now().format("%H:%M:%S");
         let mut output = String::new();
 
-        if let Some(custom) = custom_head {
+        for custom in custom_heads {
             let label = if custom.active {
                 style(custom.label).bold().yellow().to_string()
             } else {
@@ -97,9 +97,10 @@ impl Display {
         }
 
         if !output.is_empty() {
-            self.term
-                .write_line(&format!("\n[{}] (RMS: {:.4})", timestamp, rms))?;
-            self.term.write_line(output.trim_end())?;
+            let mut full_output = String::with_capacity(512);
+            full_output.push_str(&format!("\n[{}] (RMS: {:.4})\n", timestamp, rms));
+            full_output.push_str(output.trim_end());
+            self.term.write_str(&full_output)?;
         } else {
             // Optional: Print quiet status in place or just nothing
             // self.term.write_line(&format!("[{}] (quiet)", timestamp))?;

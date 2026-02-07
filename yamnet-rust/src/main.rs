@@ -2,7 +2,7 @@
 //! Supports UMA-16 (16ch @ 48kHz) and other audio devices.
 
 use anyhow::Context;
-use clap::{Parser, ValueEnum};
+use clap::{ArgAction, Parser, ValueEnum};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -31,9 +31,9 @@ struct Args {
     #[arg(short, long, default_value = "../yamnet_class_map.csv")]
     class_map: String,
 
-    /// Optional custom head JSON (trained on YAMNet embeddings)
-    #[arg(long)]
-    custom_head: Option<String>,
+    /// Optional custom head JSON(s), repeat flag or comma-separate paths
+    #[arg(long = "custom-head", action = ArgAction::Append, value_delimiter = ',')]
+    custom_heads: Vec<String>,
 
     /// Custom-head hysteresis on-threshold
     #[arg(long, default_value_t = 0.60)]
@@ -87,6 +87,10 @@ struct Args {
     #[arg(long)]
     ort_threads: Option<usize>,
 
+    /// Enable performance profiling output
+    #[arg(long, default_value_t = false)]
+    profile: bool,
+
     /// Channel processing mode for multi-channel capture
     #[arg(long, value_enum, default_value_t = ChannelArg::First)]
     channel_mode: ChannelArg,
@@ -125,6 +129,68 @@ enum ResamplerMode {
 
 struct Resampler {
     mode: ResamplerMode,
+}
+
+struct AudioRingBuffer {
+    buffer: Vec<f32>,
+    write_idx: usize,
+    len: usize,
+}
+
+struct CustomHeadRuntime {
+    head: CustomHead,
+    smoother: MovingAverage,
+    hysteresis: Hysteresis,
+    enabled: bool,
+}
+
+impl AudioRingBuffer {
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            buffer: vec![0.0; cap],
+            write_idx: 0,
+            len: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn push_slice(&mut self, samples: &[f32]) {
+        let cap = self.buffer.len();
+        for &sample in samples {
+            self.buffer[self.write_idx] = sample;
+            self.write_idx += 1;
+            if self.write_idx == cap {
+                self.write_idx = 0;
+            }
+            if self.len < cap {
+                self.len += 1;
+            }
+        }
+    }
+
+    fn latest_into(&self, count: usize, out: &mut Vec<f32>) {
+        let n = count.min(self.len);
+        out.clear();
+        out.resize(n, 0.0);
+        if n == 0 {
+            return;
+        }
+
+        let cap = self.buffer.len();
+        let end = self.write_idx;
+        let start = (end + cap - n) % cap;
+        if start + n <= cap {
+            out.copy_from_slice(&self.buffer[start..start + n]);
+        } else {
+            let first = cap - start;
+            out[..first].copy_from_slice(&self.buffer[start..]);
+            out[first..].copy_from_slice(&self.buffer[..(n - first)]);
+        }
+    }
 }
 
 impl Resampler {
@@ -261,24 +327,32 @@ fn main() -> anyhow::Result<()> {
         println!("Embeddings output missing: using class-score output only.");
     }
 
-    let mut custom_head = if let Some(path) = args.custom_head.as_deref() {
+    let mut custom_heads: Vec<CustomHeadRuntime> = Vec::new();
+    if !args.custom_heads.is_empty() {
         if !model.has_embeddings() {
             anyhow::bail!(
                 "Custom head requested via --custom-head, but model has no embeddings output. \
 Use a model with embeddings such as yamnet_with_embeddings.onnx."
             );
         }
-        let head = CustomHead::from_json(path)
-            .with_context(|| format!("Failed to load custom head from {}", path))?;
-        println!(
-            "Custom head loaded: {} (feature dim: {})",
-            head.positive_label(),
-            head.feature_dim()
-        );
-        Some(head)
-    } else {
-        None
-    };
+
+        for path in &args.custom_heads {
+            let head = CustomHead::from_json(path)
+                .with_context(|| format!("Failed to load custom head from {}", path))?;
+            println!(
+                "Custom head loaded: {} (feature dim: {}) from {}",
+                head.positive_label(),
+                head.feature_dim(),
+                path
+            );
+            custom_heads.push(CustomHeadRuntime {
+                head,
+                smoother: MovingAverage::new(args.smooth_window),
+                hysteresis: Hysteresis::new(args.custom_head_on, args.custom_head_off),
+                enabled: true,
+            });
+        }
+    }
 
     let channel_mode = if let Some(idx) = args.channel_index {
         ChannelMode::Select(idx)
@@ -290,7 +364,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     };
 
     // Initialize audio (auto-detects UMA-16 or other devices)
-    let capture = AudioCapture::with_channel_mode(CHUNK_SAMPLES * 12, channel_mode)?;
+    let capture = AudioCapture::with_channel_mode(64, channel_mode)?;
     let device_rate = capture.actual_sample_rate;
     let channels = capture.actual_channels;
 
@@ -306,27 +380,23 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     let classifier = Classifier::new(&args.class_map)?;
     let mut smoother = MovingAverage::new(args.smooth_window);
     let mut hysteresis = Hysteresis::new(args.hysteresis_on, args.hysteresis_off);
-    let mut custom_smoother = custom_head
-        .as_ref()
-        .map(|_| MovingAverage::new(args.smooth_window));
-    let mut custom_hysteresis = custom_head
-        .as_ref()
-        .map(|_| Hysteresis::new(args.custom_head_on, args.custom_head_off));
-    let mut spatial = SpatialFilterScaffold::new(args.num_beams);
+    let spatial = SpatialFilterScaffold::new(args.num_beams);
 
     // Pre-sized buffers.
     let resample_ratio = device_rate as f32 / SAMPLE_RATE as f32;
     let device_chunk = ((CHUNK_SAMPLES as f32) * resample_ratio).ceil() as usize;
-    let mut audio_buf: Vec<f32> = Vec::with_capacity(device_chunk * 4);
-    let mut window_start = 0usize;
+    let mut audio_ring = AudioRingBuffer::new(device_chunk * 8);
+    let mut latest_device_audio: Vec<f32> = Vec::with_capacity(device_chunk);
     let mut resampled_buf: Vec<f32> = Vec::with_capacity(CHUNK_SAMPLES);
+    let mut fused_scores: Vec<f32> = Vec::with_capacity(521); // Pre-allocate max YAMNet classes
 
     let hop_sec = args.hop_sec.clamp(0.05, CHUNK_DURATION_SEC);
     println!(
-        "Inference hop: {:.2}s (patch {:.2}s), beams: {}",
+        "Inference hop: {:.2}s (patch {:.2}s), beams: {} (effective: {})",
         hop_sec,
         CHUNK_DURATION_SEC,
-        spatial.num_beams()
+        spatial.num_beams(),
+        spatial.effective_beams()
     );
 
     let chunk_duration = Duration::from_secs_f32(hop_sec);
@@ -334,17 +404,8 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
 
     while running.load(Ordering::Relaxed) {
         // Drain audio queue.
-        while let Some(s) = capture.buffer_queue.pop() {
-            audio_buf.push(s);
-        }
-
-        // Keep a sliding view into the latest device-sized chunk.
-        if audio_buf.len().saturating_sub(window_start) > device_chunk {
-            window_start = audio_buf.len() - device_chunk;
-        }
-        if window_start > device_chunk * 8 {
-            audio_buf.drain(0..window_start);
-            window_start = 0;
+        while let Some(chunk) = capture.buffer_queue.pop() {
+            audio_ring.push_slice(&chunk);
         }
 
         let dropped = capture.take_dropped_samples();
@@ -353,22 +414,31 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         }
 
         let now = Instant::now();
-        let available = audio_buf.len().saturating_sub(window_start);
+        let available = audio_ring.len();
 
         if available >= device_chunk && now >= next_process {
-            let device_audio = &audio_buf[window_start..];
+            audio_ring.latest_into(device_chunk, &mut latest_device_audio);
+            let device_audio = latest_device_audio.as_slice();
             let audio = resampler.process(device_audio, &mut resampled_buf);
 
             let rms: f32 = (audio.iter().map(|x| x * x).sum::<f32>() / audio.len() as f32).sqrt();
             if rms > 0.001 {
-                let mut fused_scores: Vec<f32> = Vec::new();
-                let mut fused_custom_prob: Option<f32> = None;
+                fused_scores.clear();
+                let mut fused_custom_probs: Vec<Option<f32>> = vec![None; custom_heads.len()];
                 let mut ok_beams = 0usize;
-                let mut disable_custom_head = false;
+                let mut missing_embeddings_once = false;
+                
+                let mut total_fft_time = Duration::default();
+                let mut total_inference_time = Duration::default();
 
                 spatial.process_mono(audio, |_beam_id, _doa_deg, beam_samples| {
+                    let t_fft_start = Instant::now();
                     let spec = feature_extractor.compute_log_mel_spectrogram(beam_samples);
+                    total_fft_time += t_fft_start.elapsed();
+                    
+                    let t_inf_start = Instant::now();
                     if let Ok(pred_view) = model.predict_with_embeddings(spec) {
+                        total_inference_time += t_inf_start.elapsed();
                         if fused_scores.len() != pred_view.scores.len() {
                             fused_scores.clear();
                             fused_scores.resize(pred_view.scores.len(), 0.0);
@@ -380,26 +450,40 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                             }
                         }
 
-                        if !disable_custom_head {
-                            if let Some(head) = custom_head.as_ref() {
-                                match pred_view.embeddings {
-                                    Some(embeddings) => match head.score_prob(embeddings) {
-                                        Ok(prob) => {
-                                            fused_custom_prob = Some(match fused_custom_prob {
-                                                Some(prev) => prev.max(prob),
-                                                None => prob,
-                                            });
+                        if !custom_heads.is_empty() {
+                            match pred_view.embeddings {
+                                Some(embeddings) => {
+                                    for (idx, runtime) in custom_heads.iter_mut().enumerate() {
+                                        if !runtime.enabled {
+                                            continue;
                                         }
-                                        Err(err) => {
-                                            eprintln!("Disabling custom head: {}", err);
-                                            disable_custom_head = true;
+                                        match runtime.head.score_prob(embeddings) {
+                                            Ok(prob) => {
+                                                fused_custom_probs[idx] = Some(match fused_custom_probs[idx] {
+                                                    Some(prev) => prev.max(prob),
+                                                    None => prob,
+                                                });
+                                            }
+                                            Err(err) => {
+                                                eprintln!(
+                                                    "Disabling custom head '{}': {}",
+                                                    runtime.head.positive_label(),
+                                                    err
+                                                );
+                                                runtime.enabled = false;
+                                            }
                                         }
-                                    },
-                                    None => {
+                                    }
+                                }
+                                None => {
+                                    if !missing_embeddings_once {
                                         eprintln!(
-                                            "Disabling custom head: model output missing embeddings"
+                                            "Disabling all custom heads: model output missing embeddings"
                                         );
-                                        disable_custom_head = true;
+                                        missing_embeddings_once = true;
+                                    }
+                                    for runtime in &mut custom_heads {
+                                        runtime.enabled = false;
                                     }
                                 }
                             }
@@ -409,13 +493,15 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     }
                 });
 
-                if disable_custom_head {
-                    custom_head = None;
-                    custom_smoother = None;
-                    custom_hysteresis = None;
-                }
-
                 if ok_beams > 0 {
+                    if args.profile {
+                        eprintln!(
+                            "FFT: {:.2}ms | Inference: {:.2}ms",
+                            total_fft_time.as_secs_f32() * 1000.0,
+                            total_inference_time.as_secs_f32() * 1000.0
+                        );
+                    }
+                    
                     let smoothed = smoother.update(&fused_scores);
                     let states = hysteresis.update(smoothed);
 
@@ -426,18 +512,17 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                         *score >= args.threshold || active
                     });
 
-                    let mut custom_view = None;
-                    if let Some(raw_prob) = fused_custom_prob {
-                        if let (Some(head), Some(smoother), Some(hysteresis)) = (
-                            custom_head.as_ref(),
-                            custom_smoother.as_mut(),
-                            custom_hysteresis.as_mut(),
-                        ) {
-                            let smoothed_prob = smoother.update(&[raw_prob])[0];
-                            let active = hysteresis.update(&[smoothed_prob])[0];
+                    let mut custom_views: Vec<CustomHeadView<'_>> = Vec::new();
+                    for (idx, runtime) in custom_heads.iter_mut().enumerate() {
+                        if !runtime.enabled {
+                            continue;
+                        }
+                        if let Some(raw_prob) = fused_custom_probs[idx] {
+                            let smoothed_prob = runtime.smoother.update(&[raw_prob])[0];
+                            let active = runtime.hysteresis.update(&[smoothed_prob])[0];
                             if active || smoothed_prob >= args.custom_head_off {
-                                custom_view = Some(CustomHeadView {
-                                    label: head.positive_label(),
+                                custom_views.push(CustomHeadView {
+                                    label: runtime.head.positive_label(),
                                     score: smoothed_prob,
                                     active,
                                 });
@@ -446,7 +531,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     }
 
                     if let Err(err) =
-                        display.update(&classifier, &targets, &top_k, rms, custom_view)
+                        display.update(&classifier, &targets, &top_k, rms, &custom_views)
                     {
                         eprintln!("Display error: {}", err);
                     }

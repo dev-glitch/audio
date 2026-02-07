@@ -9,4 +9,4 @@ rustflags = ["-C", "target-cpu=native"]
 
 # Orange Pi 5 Pro (RK3588)
 [target.aarch64-unknown-linux-gnu]
-rustflags = ["-C", "target-cpu=cortex-a76", "-C", "link-arg=-pie"]
+rustflags = ["-C", "target-cpu=cortex-a76", "-C", "target-feature=+neon", "-C", "link-arg=-pie"]

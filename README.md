@@ -1,100 +1,212 @@
-# YAMNet Rust Audio Classifier
+# YAMNet Rust + Rescue Heads
 
-A high-performance, real-time audio classifier written in Rust. Optimized for **Orange Pi 5 Pro** (RK3588) and **MiniDSP UMA-16** microphone arrays.
+Real-time YAMNet inference in Rust with a low-latency audio pipeline, temporal stabilization, and task-specific custom heads trained on YAMNet embeddings.
 
-This project ports the TensorFlow/Keras [YAMNet](https://github.com/tensorflow/models/tree/master/research/audioset/yamnet) model to pure Rust using **ONNX Runtime**, with SIMD optimizations for ARM64.
+This repo includes:
+- A Rust runtime (`yamnet-rust/`) for live microphone inference.
+- Base YAMNet models (`yamnet.onnx`, `yamnet_with_embeddings.onnx`).
+- Python tooling to export embeddings-capable ONNX and train/merge custom heads.
+- Legacy Python scripts (`listen2.py`, `yamnet.py`) kept intact.
 
----
+## What Is Implemented
 
-## 🚀 Key Features
-- **Fast**: Zero-allocation hot path, optimized for Cortex-A76 NEON.
-- **Hardware Optimized**: Automatic 16-channel beamforming (averaging) for UMA-16.
-- **Custom Heads**: Supports training small, task-specific classifiers (e.g., "Human Rescue") on top of YAMNet embeddings.
-- **Cross-Platform**: Runs on macOS and Linux (Orange Pi / Raspberry Pi).
+### Runtime performance enhancements
+- ONNX Runtime configured with graph optimization level 3.
+- Explicit thread control (`--ort-threads`, `inter_threads=1`) for predictable CPU behavior.
+- Preallocated hot-path buffers in feature extraction and inference to avoid repeated allocations.
+- Ring-buffer based audio ingestion with queue overflow accounting.
+- Release profile tuned for runtime (`opt-level=3`, fat LTO, single codegen unit, strip symbols, abort-on-panic).
+- Fast resampling path:
+  - Identity path when device is already at 16 kHz.
+  - FIR decimation path for near-integer downsample ratios.
+  - Linear interpolation fallback for other rates.
 
-## 🛠️ Quick Start
+### Accuracy and robustness enhancements
+- DC offset removal per chunk before spectrogram generation.
+- Adaptive mel-band noise floor tracking on low-RMS frames.
+- Mild spectral subtraction (`--noise-reduction`) before log compression.
+- Temporal smoothing (`MovingAverage`) over class scores.
+- Hysteresis latching (`on/off` thresholds) for stable event state.
+- Configurable inference hop (`--hop-sec`, default `0.48`) for overlapped YAMNet-style updates.
 
-### 1. Prerequisites
-- **Rust**: Install via `rustup` (stable).
-- **Hardware**: MiniDSP UMA-16 or any USB microphone.
+### Custom-head system
+- Runtime supports one or many custom logistic heads (`--custom-head` repeatable or comma-separated).
+- Heads run on 1024-dim YAMNet embeddings from `yamnet_with_embeddings.onnx`.
+- Per-head smoothing + hysteresis for stable activation.
+- Safe fallback: heads are disabled if embeddings are unavailable or dimensions mismatch.
 
-### 2. Build & Run (macOS / Local)
+### Training and head tooling
+- `yamnet-rust/tools/export_yamnet_with_embeddings.py`: exports ONNX with outputs `[scores, embeddings]`.
+- `yamnet-rust/tools/train_custom_heads.py`: multi-head trainer with:
+  - ESC-50 loading
+  - optional mini speech commands ingestion
+  - waveform augmentation (gain/shift/noise)
+  - SpecAugment-style time/frequency masking
+  - optional fire-background mixing for positive examples
+  - hard-negative boosting
+  - unreadable/macOS resource-fork file skipping
+- `yamnet-rust/tools/merge_custom_heads.py`: merges multiple binary heads by averaging raw logits.
+
+## Pipeline (Runtime)
+
+1. Capture microphone audio (`cpal`) using first/average/specific-channel mode.
+2. Queue chunks into a ring buffer and drain on processing cadence.
+3. Resample to 16 kHz and clamp to 0.96 s model chunk size.
+4. Compute 96x64 log-mel features (STFT + mel projection + preprocessing).
+5. Run YAMNet ONNX inference:
+   - Base 521-class scores
+   - Optional 1024-d embeddings
+6. Fuse beam outputs (currently max-fusion across effective beams).
+7. Apply moving average + hysteresis.
+8. Evaluate custom heads (if enabled), also with smoothing/hysteresis.
+9. Display target events + top-k classes.
+
+## Important Note on Spatial/DoA
+
+`SpatialFilterScaffold` is currently a scaffold:
+- `num_beams` is configurable, but `effective_beams()` is intentionally `1`.
+- The scaffold currently duplicates mono input and does not yet implement true multi-channel beamforming/DoA separation.
+
+So today you get a stable integration point for future beam/DoA work, not full spatial filtering yet.
+
+## Quick Start
+
+### Prereqs
+- Rust stable (`rustup`)
+- A working input audio device
+- ONNX model files present in repo root (`yamnet.onnx` or `yamnet_with_embeddings.onnx`)
+
+### Build
 ```bash
-git clone https://github.com/dev-glitch/audio.git
-cd audio/yamnet-rust
-
-# Build release binary (~10s)
+cd yamnet-rust
 cargo build --release
-
-# Run with default model
-./target/release/yamnet-rust --model ../yamnet.onnx
 ```
 
-### 3. Run on Orange Pi 5 Pro
-**Recommended:** Build directly on the Pi to avoid cross-compilation linking issues with ALSA.
-
-1.  **Transfer code to Pi**:
-    ```bash
-    rsync -avz --exclude 'target' ./yamnet-rust orangepi@<pi-ip>:~/
-    scp ../yamnet.onnx orangepi@<pi-ip>:~/
-    ```
-2.  **Install dependencies (on Pi)**:
-    ```bash
-    sudo apt-get install libasound2-dev
-    ```
-3.  **Build & Run**:
-    ```bash
-    cd yamnet-rust
-    cargo run --release -- --model ../yamnet.onnx
-    ```
-
----
-
-## 🧠 Advanced Usage
-
-### 16-Channel UMA-16 Support
-The app automatically detects 16-channel input (48kHz) and performs:
-- **Beamforming**: Averages all channels to reduce noise.
-- **Resampling**: Linear interpolation from 48kHz → 16kHz (YAMNet native rate).
-
-### Custom "Rescue" Head
-You can train a custom classifier on top of YAMNet embeddings to detect specific sounds (e.g., specific alarm, shouting).
-
-1.  **Export Model with Embeddings**:
-    ```bash
-    cd yamnet-rust
-    ../yamnet-env/bin/python tools/export_yamnet_with_embeddings.py --weights ../yamnet.h5 --output ../yamnet_with_embeddings.onnx
-    ```
-2.  **Train Head (Example with ESC-50)**:
-    ```bash
-    ../yamnet-env/bin/python tools/train_custom_head.py --esc50-root ../data/esc50 --model-onnx ../yamnet_with_embeddings.onnx --output-json models/human_rescue_head.json
-    ```
-3.  **Run with Custom Head**:
-    ```bash
-    cargo run --release -- --model ../yamnet_with_embeddings.onnx --custom-head models/human_rescue_head.json
-    ```
-
----
-
-## 📂 Project Structure
-- `yamnet-rust/`: The main Rust application.
-- `yamnet-rust/src/`: Source code (Audio capture, Feature extraction, Inference).
-- `yamnet-rust/tools/`: Python scripts for exporting models and training custom heads.
-- `yamnet.onnx`: The standard YAMNet model.
-
----
-
-## 🐍 Legacy Python Demo (Deprecated)
-The original Python demo is still available but not optimized for the Orange Pi.
-
-**Setup**:
+### Run base YAMNet (single command)
 ```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install numpy sounddevice tflite-runtime
+cd yamnet-rust && cargo run --release -- --model ../yamnet.onnx --class-map ../yamnet_class_map.csv --hop-sec 0.48
 ```
 
-**Run**:
+### Run with rescue custom head
 ```bash
-python listen2.py
+cd yamnet-rust && cargo run --release -- --model ../yamnet_with_embeddings.onnx --class-map ../yamnet_class_map.csv --custom-head models/rescue_combined_head.json --hop-sec 0.48
 ```
+
+### Run multiple heads at once
+```bash
+cd yamnet-rust && cargo run --release -- --model ../yamnet_with_embeddings.onnx --class-map ../yamnet_class_map.csv --custom-head models/human_vocalization_strict_head.json --custom-head models/knock_tap_door_head.json --custom-head models/distress_proxy_head.json --custom-head models/rescue_combined_head.json --hop-sec 0.48
+```
+
+## Key CLI Flags
+
+- `--inspect-model`: print ONNX I/O and exit.
+- `--ort-threads N`: tune ONNX intra-op threads.
+- `--channel-mode first|average` and `--channel-index N`: channel selection.
+- `--hop-sec 0.48`: inference cadence (lower = more frequent updates, higher CPU).
+- `--smooth-window`: score moving-average window.
+- `--hysteresis-on`, `--hysteresis-off`: base class latching thresholds.
+- `--custom-head-on`, `--custom-head-off`: custom-head latching thresholds.
+- `--noise-alpha`, `--noise-reduction`, `--noise-update-rms`: preprocessing behavior.
+- `--num-beams`: scaffold parameter for future spatial expansion.
+
+## Current Heads in `yamnet-rust/models/`
+
+- `distress_proxy_head.json`
+- `human_vocalization_strict_head.json`
+- `knock_tap_door_head.json`
+- `rescue_combined_head.json`
+- `human_rescue_head.json` (older single-head artifact)
+
+`rescue_combined_head.json` currently targets:
+- speech, mantra, chant
+- crying_baby, laughing
+- door_wood_knock, door_wood_creaks, keyboard_typing
+- clapping, footsteps
+
+## Re-Train Custom Heads
+
+### 1) Prepare data
+ESC-50:
+```bash
+cd yamnet-rust
+./tools/download_esc50.sh ../data/esc50
+```
+
+Mini speech commands (optional but used by rescue/human vocalization heads):
+- place extracted files under `data/mini_speech_commands` in repo root.
+
+### 2) Export embeddings model (if needed)
+```bash
+cd yamnet-rust
+../yamnet-env/bin/python tools/export_yamnet_with_embeddings.py --weights ../yamnet.h5 --output ../yamnet_with_embeddings.onnx
+```
+
+### 3) Train rescue_combined
+Balanced default:
+```bash
+cd yamnet-rust
+../yamnet-env/bin/python tools/train_custom_heads.py --esc50-root ../data/esc50 --speech-root ../data/mini_speech_commands --model-onnx ../yamnet_with_embeddings.onnx --output-dir models --heads rescue_combined
+```
+
+Heavier augmentation profile (higher compute, more robust positives in noise):
+```bash
+cd yamnet-rust
+../yamnet-env/bin/python tools/train_custom_heads.py --esc50-root ../data/esc50 --speech-root ../data/mini_speech_commands --model-onnx ../yamnet_with_embeddings.onnx --output-dir models --heads rescue_combined --augment-copies 3 --mix-fire-aug 2 --negative-ratio 2.0 --hard-negative-boost 2.0 --max-speech-files 2500
+```
+
+### 4) Merge multiple existing heads (optional)
+```bash
+cd yamnet-rust
+../yamnet-env/bin/python tools/merge_custom_heads.py --inputs models/human_vocalization_strict_head.json models/knock_tap_door_head.json models/distress_proxy_head.json --output models/rescue_combined_head.json --head-name rescue_combined --add-labels speech,mantra,chant,clapping,footsteps
+```
+
+## Latest Rescue Combined Training Snapshot
+
+Using:
+- `augment_copies=3`
+- `mix_fire_aug=2`
+- `negative_ratio=2.0`
+- `hard_negative_boost=2.0`
+- `max_speech_files=2500`
+
+Validation report:
+- accuracy: `0.8919`
+- positive class precision: `0.6783`
+- positive class recall: `0.8000`
+- positive class F1: `0.7341`
+
+Treat this as a working baseline, not a final benchmark.
+
+## Orange Pi 5 Pro Notes
+
+- Build on-device when possible:
+```bash
+sudo apt-get update
+sudo apt-get install -y libasound2-dev pkg-config
+cd yamnet-rust
+cargo run --release -- --model ../yamnet_with_embeddings.onnx --class-map ../yamnet_class_map.csv --custom-head models/rescue_combined_head.json --hop-sec 0.48
+```
+
+- Start with:
+  - `--ort-threads 2` or `--ort-threads 4`
+  - `--hop-sec 0.48`
+  - `--smooth-window 4`
+- Then tune for your latency/CPU budget.
+
+## Python Scripts Kept in Repo
+
+- `listen2.py`: original Python realtime script (kept for reference/compatibility).
+- `yamnet.py`: original model utility script.
+
+They are preserved, but the Rust runtime is the primary deployment path.
+
+## Repo Layout
+
+- `yamnet-rust/src/audio_capture.rs`: device capture, channel mode, queueing.
+- `yamnet-rust/src/feature_extraction.rs`: STFT/mel/preprocessing pipeline.
+- `yamnet-rust/src/inference.rs`: ONNX Runtime integration and output routing.
+- `yamnet-rust/src/temporal.rs`: moving average + hysteresis.
+- `yamnet-rust/src/custom_head.rs`: binary logistic head loader/scorer.
+- `yamnet-rust/src/spatial.rs`: spatial filtering scaffold.
+- `yamnet-rust/tools/`: model export + training + merge scripts.
+- `yamnet-rust/models/`: trained custom-head artifacts.
