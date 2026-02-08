@@ -74,7 +74,11 @@ So today you get a stable integration point for future beam/DoA work, not full s
 ### Prereqs
 - Rust stable (`rustup`)
 - A working input audio device
-- ONNX model files present in repo root (`yamnet.onnx` or `yamnet_with_embeddings.onnx`)
+- Runtime assets are committed in this repo:
+  - `yamnet.onnx`
+  - `yamnet_with_embeddings.onnx`
+  - `yamnet.tflite`
+  - `yamnet-rust/models/*.json` custom heads
 
 ### Build
 ```bash

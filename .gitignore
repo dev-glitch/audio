@@ -20,6 +20,11 @@ target/
 **/data/
 **/models/*.json
 !**/models/.gitkeep
+!yamnet.onnx
+!yamnet_with_embeddings.onnx
+!yamnet.tflite
+!yamnet-rust/models/
+!yamnet-rust/models/*.json
 
 
 # OS & IDE
