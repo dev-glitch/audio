@@ -98,16 +98,15 @@ impl Classifier {
     pub fn target_label(&self, idx: usize) -> &str {
         match idx {
             418 => "🚨 SCREAM",
-            37 => "😤 BREATHING",
-            448 => "⌨️  TYPING",
             0 => "🗣️  SPEECH",
-            494 => "🔇 SILENCE",
             _ => self.class_name(idx),
         }
     }
 }
 
-const TARGET_CLASS_IDS: [usize; 5] = [418, 37, 448, 0, 494];
+// Keep the built-in "target" set conservative to avoid false positives in noisy rescue settings.
+// (Top-K output still shows whatever the model thinks is most likely.)
+const TARGET_CLASS_IDS: [usize; 2] = [418, 0];
 
 #[derive(Clone, Copy, Debug)]
 struct TopKMinItem {

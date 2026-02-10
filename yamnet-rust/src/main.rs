@@ -14,6 +14,7 @@ use yamnet_rust::{
     display::{CustomHeadView, Display},
     feature_extraction::FeatureExtractor,
     inference::YamnetModel,
+    max7219::Max7219Scaffold,
     spatial::SpatialFilterScaffold,
     temporal::{Hysteresis, MovingAverage},
     CHUNK_DURATION_SEC, CHUNK_SAMPLES, SAMPLE_RATE,
@@ -107,6 +108,26 @@ struct Args {
     /// Select a specific input channel (0-indexed), overrides --channel-mode
     #[arg(long)]
     channel_index: Option<usize>,
+
+    /// List available input devices and exit
+    #[arg(long, default_value_t = false)]
+    list_input_devices: bool,
+
+    /// Select input device by substring match (case-insensitive), or numeric index from --list-input-devices
+    #[arg(long)]
+    input_device: Option<String>,
+
+    /// Minimum RMS required to run inference (set 0 to always run inference)
+    #[arg(long, default_value_t = 0.0)]
+    min_rms: f32,
+
+    /// Number of channels to use for spatial processing (DoA/beamforming). Set 1 to disable.
+    #[arg(long, default_value_t = 1)]
+    spatial_channels: usize,
+
+    /// Optional output file for MAX7219 2x2 frame scaffold (writes on direction bucket change).
+    #[arg(long)]
+    max7219_frame_file: Option<String>,
 }
 
 /// Fast linear interpolation resampling (e.g., 48kHz -> 16kHz)
@@ -128,6 +149,7 @@ fn resample_linear(input: &[f32], ratio: f32, output: &mut Vec<f32>) {
 enum ChannelArg {
     First,
     Average,
+    Auto,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -185,6 +207,13 @@ struct AudioRingBuffer {
     buffer: Vec<f32>,
     write_idx: usize,
     len: usize,
+}
+
+struct InterleavedRingBuffer {
+    buffer: Vec<f32>,
+    write_frame: usize,
+    len_frames: usize,
+    channels: usize,
 }
 
 struct CustomHeadRuntime {
@@ -346,8 +375,85 @@ fn design_lowpass_fir(num_taps: usize, cutoff: f32) -> Vec<f32> {
     taps
 }
 
+impl InterleavedRingBuffer {
+    fn new(capacity_frames: usize, channels: usize) -> Self {
+        let ch = channels.max(1);
+        let cap_frames = capacity_frames.max(1);
+        Self {
+            buffer: vec![0.0; cap_frames * ch],
+            write_frame: 0,
+            len_frames: 0,
+            channels: ch,
+        }
+    }
+
+    fn len_frames(&self) -> usize {
+        self.len_frames
+    }
+
+    fn push_interleaved(&mut self, interleaved: &[f32]) {
+        let ch = self.channels;
+        if ch == 0 {
+            return;
+        }
+        let frame_count = interleaved.len() / ch;
+        if frame_count == 0 {
+            return;
+        }
+
+        let cap_frames = self.buffer.len() / ch;
+        let mut frames_remaining = frame_count.min(cap_frames);
+
+        // If input block is larger than capacity, keep only the tail.
+        let start_sample = (frame_count - frames_remaining) * ch;
+        let src = &interleaved[start_sample..start_sample + frames_remaining * ch];
+
+        let first_frames = frames_remaining.min(cap_frames - self.write_frame);
+        let first_samples = first_frames * ch;
+        let dst_start = self.write_frame * ch;
+        self.buffer[dst_start..dst_start + first_samples].copy_from_slice(&src[..first_samples]);
+        self.write_frame = (self.write_frame + first_frames) % cap_frames;
+        frames_remaining -= first_frames;
+
+        if frames_remaining > 0 {
+            let remaining_samples = frames_remaining * ch;
+            self.buffer[..remaining_samples]
+                .copy_from_slice(&src[first_samples..first_samples + remaining_samples]);
+            self.write_frame = frames_remaining % cap_frames;
+        }
+
+        self.len_frames = (self.len_frames + frame_count).min(cap_frames);
+    }
+
+    fn latest_into_frames(&self, frames: usize, out: &mut Vec<f32>) {
+        let ch = self.channels;
+        let n = frames.min(self.len_frames);
+        out.clear();
+        out.resize(n * ch, 0.0);
+        if n == 0 {
+            return;
+        }
+
+        let cap_frames = self.buffer.len() / ch;
+        let end = self.write_frame;
+        let start = (end + cap_frames - n) % cap_frames;
+        if start + n <= cap_frames {
+            out.copy_from_slice(&self.buffer[start * ch..(start + n) * ch]);
+        } else {
+            let first = cap_frames - start;
+            out[..first * ch].copy_from_slice(&self.buffer[start * ch..]);
+            out[first * ch..].copy_from_slice(&self.buffer[..(n - first) * ch]);
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+
+    if args.list_input_devices {
+        AudioCapture::list_input_devices()?;
+        return Ok(());
+    }
 
     // Ctrl+C handler
     let running = Arc::new(AtomicBool::new(true));
@@ -450,15 +556,48 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         match args.channel_mode {
             ChannelArg::First => ChannelMode::First,
             ChannelArg::Average => ChannelMode::Average,
+            ChannelArg::Auto => ChannelMode::Auto,
         }
     };
 
+    let want_spatial = args.spatial_channels > 1;
     // Initialize audio (auto-detects UMA-16 or other devices)
-    let capture = AudioCapture::with_channel_mode(64, channel_mode)?;
+    let capture = AudioCapture::with_device_and_channel_mode_and_interleaved(
+        64,
+        channel_mode,
+        args.input_device.as_deref(),
+        if want_spatial {
+            Some(args.spatial_channels)
+        } else {
+            None
+        },
+    )
+    .map_err(|err| {
+        // Provide a more actionable error on macOS where CoreAudio errors can be vague.
+        anyhow::anyhow!(
+            "{}\n\nAudio capture failed. If you're on macOS, ensure your terminal/IDE has Microphone permission:\n  System Settings -> Privacy & Security -> Microphone\nand verify an input device is available (try `--list-input-devices`).",
+            err
+        )
+    })?;
     let device_rate = capture.actual_sample_rate;
     let channels = capture.actual_channels;
+    let spatial_enabled = capture.interleaved_queue.is_some();
+    let spatial_channels = capture.interleaved_channels as usize;
 
     println!("Capture: {}ch @ {}Hz", channels, device_rate);
+    if want_spatial && !spatial_enabled {
+        eprintln!(
+            "⚠ Spatial requested (--spatial-channels {}), but device provides {} channel(s). Spatial is disabled.",
+            args.spatial_channels, channels
+        );
+    }
+    if spatial_enabled {
+        println!(
+            "Spatial processing channels: {} (from input channels 0..{})",
+            spatial_channels,
+            spatial_channels.saturating_sub(1)
+        );
+    }
     let resampler = Resampler::new(device_rate);
 
     // Components
@@ -470,13 +609,22 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     let classifier = Classifier::new(&args.class_map)?;
     let mut smoother = MovingAverage::new(args.smooth_window);
     let mut hysteresis = Hysteresis::new(args.hysteresis_on, args.hysteresis_off);
-    let spatial = SpatialFilterScaffold::new(args.num_beams);
+    let mut spatial = if spatial_enabled {
+        SpatialFilterScaffold::from_channels(args.num_beams, device_rate, spatial_channels)
+    } else {
+        SpatialFilterScaffold::new(args.num_beams)
+    };
+    let mut max7219 = Max7219Scaffold::new(args.max7219_frame_file.clone());
 
     // Pre-sized buffers.
     let resample_ratio = device_rate as f32 / SAMPLE_RATE as f32;
     let device_chunk = ((CHUNK_SAMPLES as f32) * resample_ratio).ceil() as usize;
     let mut audio_ring = AudioRingBuffer::new(device_chunk * 8);
+    let mut spatial_ring =
+        if spatial_enabled { Some(InterleavedRingBuffer::new(device_chunk * 8, spatial_channels)) } else { None };
     let mut latest_device_audio: Vec<f32> = Vec::with_capacity(device_chunk);
+    let mut latest_interleaved: Vec<f32> = Vec::with_capacity(device_chunk * spatial_channels.max(1));
+    let mut planar_channels: Vec<f32> = Vec::with_capacity(device_chunk * spatial_channels.max(1));
     let mut resampled_buf: Vec<f32> = Vec::with_capacity(CHUNK_SAMPLES);
     let mut fused_scores: Vec<f32> = Vec::with_capacity(521); // Pre-allocate max YAMNet classes
     let mut fused_custom_probs: Vec<Option<f32>> = vec![None; custom_heads.len()];
@@ -489,15 +637,32 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         spatial.num_beams(),
         spatial.effective_beams()
     );
+    if max7219.enabled() {
+        println!("MAX7219 frame output: enabled");
+    }
 
     let chunk_duration = Duration::from_secs_f32(hop_sec);
     let mut next_process = Instant::now() + chunk_duration;
     let mut frame_counter = 0u64;
+    let mut last_audio_rx = Instant::now();
+    let mut last_no_audio_warn = Instant::now();
+    let min_rms = args.min_rms.max(0.0);
 
     while running.load(Ordering::Relaxed) {
         // Drain audio queue.
+        let mut received_any = false;
         while let Some(chunk) = capture.buffer_queue.pop() {
             audio_ring.push_slice(&chunk);
+            received_any = true;
+        }
+        if let (Some(q), Some(ring)) = (capture.interleaved_queue.as_ref(), spatial_ring.as_mut()) {
+            while let Some(chunk) = q.pop() {
+                ring.push_interleaved(&chunk);
+                received_any = true;
+            }
+        }
+        if received_any {
+            last_audio_rx = Instant::now();
         }
         // Periodically check for dropped audio samples (queue overflow)
         frame_counter += 1;
@@ -515,12 +680,22 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         let now = Instant::now();
         let available = audio_ring.len();
 
+        if now.duration_since(last_audio_rx) > Duration::from_secs(2)
+            && now.duration_since(last_no_audio_warn) > Duration::from_secs(5)
+        {
+            eprintln!(
+                "⚠ No audio received for {:.1}s. If this persists, check microphone permissions/input device (try `--list-input-devices` and `--input-device ...`).",
+                now.duration_since(last_audio_rx).as_secs_f32()
+            );
+            last_no_audio_warn = now;
+        }
+
         if available >= device_chunk && now >= next_process {
             audio_ring.latest_into(device_chunk, &mut latest_device_audio);
             let device_audio = latest_device_audio.as_slice();
-            let audio = resampler.process(device_audio, &mut resampled_buf);
-
-            let rms: f32 = (audio.iter().map(|x| x * x).sum::<f32>() / audio.len() as f32).sqrt();
+            let rms: f32 =
+                (device_audio.iter().map(|x| x * x).sum::<f32>() / device_audio.len() as f32)
+                    .sqrt();
             
             // Validate RMS is finite before processing
             if !rms.is_finite() {
@@ -528,23 +703,24 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 continue;
             }
             
-            if rms > 0.001 {
+            if rms >= min_rms {
                 fused_scores.clear();
                 fused_custom_probs.fill(None);
                 let mut ok_beams = 0usize;
                 let mut missing_embeddings_once = false;
+                let mut doa_deg: Option<f32> = None;
                 
                 let mut total_fft_time = Duration::default();
                 let mut total_inference_time = Duration::default();
 
-                spatial.process_mono(audio, |_beam_id, _doa_deg, beam_samples| {
+                let mut infer_on_16k = |beam_samples_16k: &[f32]| {
                     let spec = if args.profile {
                         let t_fft_start = Instant::now();
-                        let spec = feature_extractor.compute_log_mel_spectrogram(beam_samples);
+                        let spec = feature_extractor.compute_log_mel_spectrogram(beam_samples_16k);
                         total_fft_time += t_fft_start.elapsed();
                         spec
                     } else {
-                        feature_extractor.compute_log_mel_spectrogram(beam_samples)
+                        feature_extractor.compute_log_mel_spectrogram(beam_samples_16k)
                     };
 
                     let t_inf_start = if args.profile {
@@ -632,7 +808,41 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     if let Some(t0) = t_inf_start {
                         total_inference_time += t0.elapsed();
                     }
-                });
+                };
+
+                let spatial_ready = spatial_enabled
+                    && spatial_ring
+                        .as_ref()
+                        .map(|r| r.len_frames() >= device_chunk)
+                        .unwrap_or(false);
+
+                if spatial_ready {
+                    let ring = spatial_ring.as_ref().expect("spatial_ring must exist");
+                    ring.latest_into_frames(device_chunk, &mut latest_interleaved);
+
+                    // Convert to planar [ch][t] for the spatial scaffold.
+                    planar_channels.resize(device_chunk * spatial_channels, 0.0);
+                    for t in 0..device_chunk {
+                        let base = t * spatial_channels;
+                        for ch in 0..spatial_channels {
+                            planar_channels[ch * device_chunk + t] = latest_interleaved[base + ch];
+                        }
+                    }
+
+                    let mut channel_views: Vec<&[f32]> = Vec::with_capacity(spatial_channels);
+                    for ch in 0..spatial_channels {
+                        channel_views.push(&planar_channels[ch * device_chunk..(ch + 1) * device_chunk]);
+                    }
+
+                    doa_deg = spatial.process_multichannel(&channel_views, |_beam_id, _steer_deg, beam_device| {
+                        let beam_16k = resampler.process(beam_device, &mut resampled_buf);
+                        infer_on_16k(beam_16k);
+                    });
+                } else {
+                    // Fallback: single mono inference (no duplicate work across beams).
+                    let audio_16k = resampler.process(device_audio, &mut resampled_buf);
+                    infer_on_16k(audio_16k);
+                }
 
                 if ok_beams > 0 {
                     if args.profile {
@@ -647,11 +857,19 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     let states = hysteresis.update(smoothed);
 
                     let targets = classifier.check_targets_from_state(smoothed, states);
-                    let mut top_k = classifier.get_top_k(smoothed, 5);
-                    top_k.retain(|(class_id, score)| {
-                        let active = states.get(*class_id).copied().unwrap_or(false);
-                        *score >= args.threshold || active
-                    });
+                    let top_k_raw = classifier.get_top_k(smoothed, 5);
+                    let mut top_k: Vec<(usize, f32)> = top_k_raw
+                        .iter()
+                        .copied()
+                        .filter(|(class_id, score)| {
+                            let active = states.get(*class_id).copied().unwrap_or(false);
+                            *score >= args.threshold || active
+                        })
+                        .collect();
+                    // Ensure we always print at least one label so the runtime doesn't look "stuck".
+                    if top_k.is_empty() && !top_k_raw.is_empty() {
+                        top_k.push(top_k_raw[0]);
+                    }
 
                     let mut custom_views: Vec<CustomHeadView<'_>> =
                         Vec::with_capacity(custom_heads.len());
@@ -673,13 +891,22 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     }
 
                     if let Err(err) =
-                        display.update(&classifier, &targets, &top_k, rms, &custom_views)
+                        display.update(&classifier, &targets, &top_k, rms, &custom_views, doa_deg)
                     {
                         eprintln!("Display error: {}", err);
+                    }
+                    if let Err(err) = max7219.update_direction(doa_deg) {
+                        eprintln!("MAX7219 frame write error: {}", err);
                     }
                 } else {
                     eprintln!("Inference warning: no beam produced a valid prediction");
                 }
+            } else if frame_counter % 20 == 0 {
+                // Throttle: print roughly once every ~20 loops when skipping inference.
+                eprintln!(
+                    "Audio RMS {:.5} below --min-rms {:.5}; skipping inference",
+                    rms, min_rms
+                );
             }
 
             next_process += chunk_duration;

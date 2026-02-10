@@ -49,25 +49,37 @@ This repo includes:
 
 ## Pipeline (Runtime)
 
-1. Capture microphone audio (`cpal`) using first/average/specific-channel mode.
-2. Queue chunks into a ring buffer and drain on processing cadence.
-3. Resample to 16 kHz and clamp to 0.96 s model chunk size.
-4. Compute 96x64 log-mel features (STFT + mel projection + preprocessing).
-5. Run YAMNet ONNX inference:
+1. Capture microphone audio (`cpal`) using `first|average|auto|channel-index` mode.
+2. Optionally also capture interleaved multi-channel audio (for spatial DoA/beamforming) when `--spatial-channels >= 2`.
+3. Queue chunks into a ring buffer and drain on processing cadence.
+4. Resample to 16 kHz and clamp to 0.96 s model chunk size.
+5. Compute 96x64 log-mel features (STFT + mel projection + preprocessing).
+6. Run YAMNet ONNX inference:
    - Base 521-class scores
    - Optional 1024-d embeddings
-6. Fuse beam outputs (currently max-fusion across effective beams).
-7. Apply moving average + hysteresis.
-8. Evaluate custom heads (if enabled), also with smoothing/hysteresis.
-9. Display target events + top-k classes.
+7. If spatial is enabled:
+   - Estimate a coarse DoA (TDOA-based, grid search).
+   - Run simple delay-and-sum beamforming for `--num-beams` steered beams.
+8. Fuse beam outputs (max-fusion across beams).
+9. Apply moving average + hysteresis.
+10. Evaluate custom heads (if enabled), also with smoothing/hysteresis.
+11. Display target events + top-k classes (and DoA degrees when spatial is enabled).
+12. Optional: write a MAX7219 2x2 (16x16) arrow frame file on direction bucket changes (`--max7219-frame-file`).
 
-## Important Note on Spatial/DoA
+## Spatial/DoA Notes
 
-`SpatialFilterScaffold` is currently a scaffold:
-- `num_beams` is configurable, but `effective_beams()` is intentionally `1`.
-- The scaffold currently duplicates mono input and does not yet implement true multi-channel beamforming/DoA separation.
+Spatial support is intentionally simple and fast:
+- DoA estimation uses normalized cross-correlation lag estimation (TDOA) over a capped window for speed.
+- DoA is selected by a coarse grid search (default 4 deg step).
+- Beamforming is classic delay-and-sum (fractional delays via linear interpolation).
+- Default geometry assumes:
+  - `--spatial-channels 4`: a ~5cm square array (good match for many 4-mic layouts)
+  - other channel counts: circular layout placeholder
 
-So today you get a stable integration point for future beam/DoA work, not full spatial filtering yet.
+This is not a full source separation system. In crowded/noisy environments, it will:
+- give you a useful dominant direction estimate (primary DoA),
+- optionally improve SNR by steering beams,
+- but it will not fully disentangle multiple simultaneous sources.
 
 ## Quick Start
 
@@ -107,13 +119,18 @@ cd yamnet-rust && cargo run --release -- --model ../yamnet_with_embeddings.onnx 
 - `--backend auto|onnx|rknn`: select runtime backend (`rknn` requires build with feature flag).
 - `--rknn-model ../yamnet.rknn`: RKNN model path when using RKNN backend.
 - `--ort-threads N`: tune ONNX intra-op threads.
-- `--channel-mode first|average` and `--channel-index N`: channel selection.
+- `--channel-mode first|average|auto` and `--channel-index N`: channel selection.
+- `--list-input-devices`: list available input devices and exit.
+- `--input-device <query>`: select input device by substring match (case-insensitive) or numeric index from `--list-input-devices`.
 - `--hop-sec 0.48`: inference cadence (lower = more frequent updates, higher CPU).
+- `--min-rms 0.0`: minimum RMS required to run inference (set `0` to always run).
 - `--smooth-window`: score moving-average window.
 - `--hysteresis-on`, `--hysteresis-off`: base class latching thresholds.
 - `--custom-head-on`, `--custom-head-off`: custom-head latching thresholds.
 - `--noise-alpha`, `--noise-reduction`, `--noise-update-rms`: preprocessing behavior.
-- `--num-beams`: scaffold parameter for future spatial expansion.
+- `--spatial-channels N`: enable spatial processing using the first `N` input channels (set `1` to disable).
+- `--num-beams`: number of steered beams to infer and fuse (effective beams is `1` when spatial is disabled).
+- `--max7219-frame-file /tmp/max7219_frame.txt`: write arrow frames for a 2x2 MAX7219 matrix scaffold.
 
 ## Latency Summaries
 

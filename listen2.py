@@ -34,7 +34,15 @@ TARGET_THRESHOLD = 0.1  # Lower threshold for target classes
 try:
     import sounddevice as sd
     print(f"Audio backend: sounddevice")
-    print(f"Default input device: {sd.query_devices(kind='input')['name']}")
+    try:
+        print(f"Default input device: {sd.query_devices(kind='input')['name']}")
+    except Exception as e:
+        print(f"WARNING: Could not query default input device: {e}")
+        try:
+            print("Available devices:")
+            print(sd.query_devices())
+        except Exception as e2:
+            print(f"WARNING: Could not list devices either: {e2}")
 except ImportError:
     print("ERROR: sounddevice not installed")
     print("Run: pip install sounddevice")
@@ -203,13 +211,21 @@ def main():
         audio_buffer.extend(indata[:, 0])
     
     # Start audio stream
-    with sd.InputStream(
-        samplerate=SAMPLE_RATE,
-        channels=1,
-        dtype=np.float32,
-        blocksize=int(SAMPLE_RATE * 0.1),  # 100ms blocks
-        callback=audio_callback
-    ):
+    try:
+        stream_ctx = sd.InputStream(
+            samplerate=SAMPLE_RATE,
+            channels=1,
+            dtype=np.float32,
+            blocksize=int(SAMPLE_RATE * 0.1),  # 100ms blocks
+            callback=audio_callback,
+        )
+    except Exception as e:
+        print(f"\nERROR: Failed to open microphone stream: {e}")
+        print("If you're on macOS, ensure your terminal/IDE has Microphone permission.")
+        print("Also verify an input device exists and supports the requested sample rate (16 kHz).")
+        return
+
+    with stream_ctx:
         last_process_time = time.time()
         
         try:

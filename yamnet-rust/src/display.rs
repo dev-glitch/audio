@@ -48,6 +48,7 @@ impl Display {
         top_k: &[(usize, f32)],
         rms: f32,
         custom_heads: &[CustomHeadView<'_>],
+        doa_deg: Option<f32>,
     ) -> Result<()> {
         let timestamp = Local::now().format("%H:%M:%S");
         let mut output = String::new();
@@ -98,8 +99,16 @@ impl Display {
 
         if !output.is_empty() {
             let mut full_output = String::with_capacity(512);
-            full_output.push_str(&format!("\n[{}] (RMS: {:.4})\n", timestamp, rms));
+            if let Some(doa) = doa_deg {
+                full_output.push_str(&format!(
+                    "\n[{}] (RMS: {:.4}, DoA: {:.1}deg)\n",
+                    timestamp, rms, doa
+                ));
+            } else {
+                full_output.push_str(&format!("\n[{}] (RMS: {:.4})\n", timestamp, rms));
+            }
             full_output.push_str(output.trim_end());
+            full_output.push('\n');
             self.term.write_str(&full_output)?;
         } else {
             // Optional: Print quiet status in place or just nothing
