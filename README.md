@@ -171,9 +171,11 @@ Use those values to tune for Orange Pi:
 
 `rescue_combined_head.json` currently targets:
 - speech, mantra, chant
+- whispering, sighing, gasping
 - crying_baby, laughing
 - door_wood_knock, door_wood_creaks
 - clapping, footsteps
+- stomach rumble (via base YAMNet class score OR'd into the head)
 
 ## Re-Train Custom Heads
 

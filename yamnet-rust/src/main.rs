@@ -751,7 +751,19 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                                     continue;
                                                 }
                                                 match runtime.head.score_prob(embeddings) {
-                                                    Ok(prob) => {
+                                                    Ok(mut prob) => {
+                                                        // Optionally OR-in specific base YAMNet class scores (e.g., stomach rumble)
+                                                        // into the head probability. This lets a head be "embedding-trained" while
+                                                        // still hard-linking to a few canonical YAMNet classes.
+                                                        if !runtime.head.extra_yamnet_class_ids().is_empty() {
+                                                            let mut extra = 0.0f32;
+                                                            for &class_id in runtime.head.extra_yamnet_class_ids() {
+                                                                if let Some(&score) = pred_view.scores.get(class_id) {
+                                                                    extra = extra.max(score);
+                                                                }
+                                                            }
+                                                            prob = prob.max(extra);
+                                                        }
                                                         fused_custom_probs[idx] = Some(
                                                             match fused_custom_probs[idx] {
                                                                 Some(prev) => prev.max(prob),

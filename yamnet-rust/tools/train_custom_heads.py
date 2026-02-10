@@ -81,6 +81,9 @@ HEAD_DEFS = {
             "chant",
             "crying_baby",
             "laughing",
+            "whispering",
+            "sigh",
+            "gasp",
             "door_wood_knock",
             "door_wood_creaks",
             "clapping",
@@ -88,6 +91,9 @@ HEAD_DEFS = {
         ],
         "class_names": ["background", "rescue_combined"],
         "use_speech_data": True,
+        # No FSD50K label for stomach rumble, but YAMNet has it (class id 52).
+        # We can optionally OR-in the base class score at runtime.
+        "extra_yamnet_class_ids": [52],
     },
 }
 
@@ -96,6 +102,15 @@ def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--esc50-root", type=Path, required=True)
     p.add_argument("--speech-root", type=Path, default=Path("../data/mini_speech_commands"))
+    p.add_argument(
+        "--extra-audio-root",
+        type=Path,
+        action="append",
+        default=[],
+        help="Optional extra labeled audio root(s) with layout: <root>/<label>/(train|val)/*.wav. "
+        "Used for labels not present in ESC-50 (e.g., whispering/sigh/gasp).",
+    )
+    p.add_argument("--max-extra-files-per-label", type=int, default=250)
     p.add_argument("--model-onnx", type=Path, default=Path("../yamnet_with_embeddings.onnx"))
     p.add_argument("--output-dir", type=Path, default=Path("models"))
     p.add_argument(
@@ -311,6 +326,43 @@ def load_speech_rows(speech_root: Path, max_files: int, val_ratio: float, rng: r
     return out
 
 
+def load_extra_labeled_audio_rows(
+    roots: Sequence[Path], max_files_per_label: int, val_ratio: float, rng: random.Random
+) -> List[dict]:
+    rows: List[dict] = []
+    for root in roots:
+        if not root.exists():
+            continue
+        for label_dir in sorted([p for p in root.iterdir() if p.is_dir()]):
+            label = label_dir.name
+            files = [
+                p
+                for p in label_dir.rglob("*")
+                if p.is_file()
+                and p.suffix.lower() in (".wav", ".flac", ".ogg")
+                and not is_ignored_audio_path(p)
+            ]
+            rng.shuffle(files)
+            files = files[:max_files_per_label]
+            for p in files:
+                if "val" in p.parts:
+                    split = "val"
+                elif "train" in p.parts:
+                    split = "train"
+                else:
+                    split = stable_split(p, val_ratio)
+                rows.append(
+                    {
+                        "path": p,
+                        "fold": None,
+                        "label": label,
+                        "source": "extra_audio",
+                        "split": split,
+                    }
+                )
+    return rows
+
+
 def build_fire_patch_pool(esc_rows_by_label: Dict[str, List[dict]], rng: random.Random, cap: int = 400) -> List[np.ndarray]:
     rows = list(esc_rows_by_label.get("crackling_fire", []))
     if not rows:
@@ -436,6 +488,13 @@ def main():
     speech_rows = load_speech_rows(args.speech_root, args.max_speech_files, args.speech_val_ratio, rng)
     print(f"Loaded speech rows: {len(speech_rows)} from {args.speech_root}")
 
+    extra_rows = load_extra_labeled_audio_rows(
+        args.extra_audio_root, args.max_extra_files_per_label, args.speech_val_ratio, rng
+    )
+    if extra_rows:
+        roots = ", ".join(str(p) for p in args.extra_audio_root)
+        print(f"Loaded extra labeled rows: {len(extra_rows)} from {roots}")
+
     fire_patch_pool = build_fire_patch_pool(esc_rows_by_label, rng)
     print(f"Fire patch pool size: {len(fire_patch_pool)}")
 
@@ -467,6 +526,16 @@ def main():
                 sample = dict(row)
                 sample["target"] = 1
                 positives.append(sample)
+
+        if extra_rows:
+            for row in extra_rows:
+                sample = dict(row)
+                if sample["label"] in positive_labels:
+                    sample["target"] = 1
+                    positives.append(sample)
+                else:
+                    sample["target"] = 0
+                    negatives.append(sample)
 
         boost_copies = max(0, int(round(args.hard_negative_boost)) - 1)
         for _ in range(boost_copies):
@@ -526,6 +595,7 @@ def main():
             "meta": {
                 "esc50_root": str(args.esc50_root),
                 "speech_root": str(args.speech_root),
+                "extra_audio_roots": [str(p) for p in args.extra_audio_root],
                 "augment_copies": int(args.augment_copies),
                 "mix_fire_aug": int(args.mix_fire_aug),
                 "negative_ratio": float(args.negative_ratio),
@@ -533,6 +603,8 @@ def main():
                 "seed": int(args.seed),
             },
         }
+        if "extra_yamnet_class_ids" in spec:
+            artifact["extra_yamnet_class_ids"] = list(spec["extra_yamnet_class_ids"])
 
         out_path = args.output_dir / f"{head_name}_head.json"
         with out_path.open("w") as f:

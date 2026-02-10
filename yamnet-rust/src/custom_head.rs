@@ -9,6 +9,7 @@ struct CustomHeadArtifact {
     scaler_std: Vec<f32>,
     weights: Vec<f32>,
     bias: f32,
+    extra_yamnet_class_ids: Vec<usize>,
 }
 
 pub struct CustomHead {
@@ -16,6 +17,7 @@ pub struct CustomHead {
     positive_label: String,
     raw_weights: Vec<f32>,
     raw_bias: f32,
+    extra_yamnet_class_ids: Vec<usize>,
 }
 
 impl CustomHead {
@@ -34,6 +36,10 @@ impl CustomHead {
 
     pub fn positive_label(&self) -> &str {
         &self.positive_label
+    }
+
+    pub fn extra_yamnet_class_ids(&self) -> &[usize] {
+        &self.extra_yamnet_class_ids
     }
 
     pub fn score_prob(&self, features: &[f32]) -> Result<f32> {
@@ -124,6 +130,7 @@ impl CustomHead {
             positive_label,
             raw_weights,
             raw_bias,
+            extra_yamnet_class_ids: artifact.extra_yamnet_class_ids,
         })
     }
 }
@@ -137,6 +144,7 @@ fn parse_artifact(raw: &str) -> Result<CustomHeadArtifact> {
         scaler_std: extract_f32_array(raw, "scaler_std")?,
         weights: extract_f32_array(raw, "weights")?,
         bias: extract_f32(raw, "bias")?,
+        extra_yamnet_class_ids: extract_usize_array(raw, "extra_yamnet_class_ids").unwrap_or_default(),
     })
 }
 
@@ -174,6 +182,24 @@ fn extract_f32_array(raw: &str, key: &str) -> Result<Vec<f32>> {
         out.push(
             token.parse::<f32>().with_context(|| {
                 format!("Failed to parse key '{}' array value '{}'", key, token)
+            })?,
+        );
+    }
+    Ok(out)
+}
+
+fn extract_usize_array(raw: &str, key: &str) -> Result<Vec<usize>> {
+    let (start, end) = find_array_body(raw, key)?;
+    let mut out = Vec::new();
+    let body = &raw[start..end];
+    for token in body.split(',') {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        out.push(
+            token.parse::<usize>().with_context(|| {
+                format!("Failed to parse key '{}' array value '{}' as usize", key, token)
             })?,
         );
     }
