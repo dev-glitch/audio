@@ -339,8 +339,9 @@ fn process_input_data<T>(
         return;
     }
 
+    let want_interleaved = interleaved_queue.is_some() && interleaved_channels > 0;
     let mut out = Vec::with_capacity(frame_count);
-    let mut interleaved = if interleaved_queue.is_some() && interleaved_channels >= 1 {
+    let mut interleaved = if want_interleaved {
         Vec::with_capacity(frame_count * interleaved_channels)
     } else {
         Vec::new()
@@ -348,7 +349,7 @@ fn process_input_data<T>(
     match channel_mode {
         ChannelMode::First => {
             for chunk in data.chunks_exact(channel_count) {
-                if !interleaved.is_empty() {
+                if want_interleaved {
                     for (ch_idx, &sample) in chunk.iter().enumerate().take(interleaved_channels) {
                         let v = f32::from_sample(sample);
                         interleaved.push(v);
@@ -364,7 +365,7 @@ fn process_input_data<T>(
         ChannelMode::Select(idx) => {
             let idx = idx.min(channel_count.saturating_sub(1));
             for chunk in data.chunks_exact(channel_count) {
-                if !interleaved.is_empty() {
+                if want_interleaved {
                     let mut selected = 0.0f32;
                     for (ch_idx, &sample) in chunk.iter().enumerate().take(interleaved_channels) {
                         let v = f32::from_sample(sample);
@@ -410,7 +411,7 @@ fn process_input_data<T>(
                 for (ch_idx, &sample) in chunk.iter().enumerate() {
                     let v = f32::from_sample(sample);
                     energy[ch_idx] += v * v;
-                    if ch_idx < interleaved_channels && !interleaved.is_empty() {
+                    if want_interleaved && ch_idx < interleaved_channels {
                         interleaved.push(v);
                     }
                 }
@@ -433,9 +434,51 @@ fn process_input_data<T>(
 
     push_chunk(queue, dropped_samples, out);
     if let Some(q) = interleaved_queue {
-        if !interleaved.is_empty() {
+        if want_interleaved && !interleaved.is_empty() {
             push_chunk(q, dropped_samples, interleaved);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{process_input_data, ChannelMode};
+    use crossbeam::queue::ArrayQueue;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn interleaved_capture_works_in_first_mode() {
+        // 4-channel input, 3 frames:
+        // frame0: [0,1,2,3], frame1: [10,11,12,13], frame2: [20,21,22,23]
+        let data: Vec<f32> = vec![
+            0.0, 1.0, 2.0, 3.0, 10.0, 11.0, 12.0, 13.0, 20.0, 21.0, 22.0, 23.0,
+        ];
+
+        let mono_q: ArrayQueue<Vec<f32>> = ArrayQueue::new(4);
+        let inter_q: ArrayQueue<Vec<f32>> = ArrayQueue::new(4);
+        let dropped = AtomicU64::new(0);
+
+        process_input_data::<f32>(
+            &data,
+            ChannelMode::First,
+            4,
+            &mono_q,
+            Some(&inter_q),
+            2,
+            &dropped,
+        );
+
+        let mono = mono_q.pop().expect("mono chunk should be produced");
+        assert_eq!(mono, vec![0.0, 10.0, 20.0]);
+
+        let inter = inter_q.pop().expect("interleaved chunk should be produced");
+        assert_eq!(
+            inter,
+            vec![0.0, 1.0, 10.0, 11.0, 20.0, 21.0],
+            "expected first 2 channels interleaved per frame"
+        );
+
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
     }
 }
 
