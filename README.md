@@ -37,6 +37,7 @@ This repo includes:
 
 ### Training and head tooling
 - `yamnet-rust/tools/export_yamnet_with_embeddings.py`: exports ONNX with outputs `[scores, embeddings]`.
+- `yamnet-rust/tools/download_fsd50k_subset.py`: downloads a small, license-filtered FSD50K subset for labels not in ESC-50 (used for whisper/sigh/gasp).
 - `yamnet-rust/tools/train_custom_heads.py`: multi-head trainer with:
   - ESC-50 loading
   - optional mini speech commands ingestion
@@ -171,11 +172,11 @@ Use those values to tune for Orange Pi:
 
 `rescue_combined_head.json` currently targets:
 - speech, mantra, chant
-- whispering, sighing, gasping
+- whispering, sigh, gasp
 - crying_baby, laughing
 - door_wood_knock, door_wood_creaks
 - clapping, footsteps
-- stomach rumble (via base YAMNet class score OR'd into the head)
+- stomach rumble (YAMNet class id 52, OR'd into the head at runtime)
 
 ## Re-Train Custom Heads
 
@@ -189,6 +190,14 @@ cd yamnet-rust
 Mini speech commands (optional but used by rescue/human vocalization heads):
 - place extracted files under `data/mini_speech_commands` in repo root.
 
+FSD50K subset (recommended for `rescue_combined` whisper/sigh/gasp):
+```bash
+cd yamnet-rust
+../yamnet-env/bin/python tools/download_fsd50k_subset.py --out-root ../data/fsd50k_subset --cache-root ../data/fsd50k_cache --labels Whispering,Sigh,Gasp --max-duration-sec 4.0
+```
+
+This exporter filters clip licenses to CC0 and CC-BY (any version). See `data/fsd50k_subset/MANIFEST.json` for provenance.
+
 ### 2) Export embeddings model (if needed)
 ```bash
 cd yamnet-rust
@@ -199,13 +208,13 @@ cd yamnet-rust
 Balanced default:
 ```bash
 cd yamnet-rust
-../yamnet-env/bin/python tools/train_custom_heads.py --esc50-root ../data/esc50 --speech-root ../data/mini_speech_commands --model-onnx ../yamnet_with_embeddings.onnx --output-dir models --heads rescue_combined
+../yamnet-env/bin/python tools/train_custom_heads.py --esc50-root ../data/esc50 --speech-root ../data/mini_speech_commands --extra-audio-root ../data/fsd50k_subset --model-onnx ../yamnet_with_embeddings.onnx --output-dir models --heads rescue_combined
 ```
 
 Heavier augmentation profile (higher compute, more robust positives in noise):
 ```bash
 cd yamnet-rust
-../yamnet-env/bin/python tools/train_custom_heads.py --esc50-root ../data/esc50 --speech-root ../data/mini_speech_commands --model-onnx ../yamnet_with_embeddings.onnx --output-dir models --heads rescue_combined --augment-copies 3 --mix-fire-aug 2 --negative-ratio 2.0 --hard-negative-boost 2.0 --max-speech-files 2500
+../yamnet-env/bin/python tools/train_custom_heads.py --esc50-root ../data/esc50 --speech-root ../data/mini_speech_commands --extra-audio-root ../data/fsd50k_subset --model-onnx ../yamnet_with_embeddings.onnx --output-dir models --heads rescue_combined --augment-copies 3 --mix-fire-aug 2 --negative-ratio 2.0 --hard-negative-boost 2.0 --max-speech-files 2500 --embed-batch-size 128 --progress-every 10000
 ```
 
 ### 4) Merge multiple existing heads (optional)
@@ -225,12 +234,14 @@ Using:
 - `negative_ratio=2.0`
 - `hard_negative_boost=2.0`
 - `max_speech_files=2500`
+- `extra_audio_root=../data/fsd50k_subset` (Whispering/Sigh/Gasp)
+- `embed_batch_size=128` (training speed only)
 
 Validation report:
-- accuracy: `0.8919`
-- positive class precision: `0.6783`
-- positive class recall: `0.8000`
-- positive class F1: `0.7341`
+- accuracy: `0.8679`
+- positive class precision: `0.6817`
+- positive class recall: `0.7833`
+- positive class F1: `0.7290`
 
 Treat this as a working baseline, not a final benchmark.
 
