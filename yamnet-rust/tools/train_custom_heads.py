@@ -17,6 +17,7 @@ import csv
 import hashlib
 import json
 import random
+import time
 from pathlib import Path
 from typing import Dict, List, Sequence, Tuple
 
@@ -112,6 +113,18 @@ def parse_args():
     )
     p.add_argument("--max-extra-files-per-label", type=int, default=250)
     p.add_argument("--model-onnx", type=Path, default=Path("../yamnet_with_embeddings.onnx"))
+    p.add_argument(
+        "--embed-batch-size",
+        type=int,
+        default=64,
+        help="Batch size for ONNX embedding extraction. Larger is faster (less Python overhead) but uses more RAM.",
+    )
+    p.add_argument(
+        "--progress-every",
+        type=int,
+        default=5000,
+        help="Print progress every N mel patches enqueued during feature extraction (0 disables).",
+    )
     p.add_argument("--output-dir", type=Path, default=Path("models"))
     p.add_argument(
         "--heads",
@@ -263,10 +276,17 @@ def discover_model_outputs(sess: ort.InferenceSession) -> Tuple[str, str, int]:
     return in_name, score_name, score_dim
 
 
-def extract_feature(sess: ort.InferenceSession, in_name: str, out_name: str, mel: np.ndarray) -> np.ndarray:
-    inp = mel[np.newaxis, :, :].astype(np.float32)
-    out = sess.run([out_name], {in_name: inp})[0]
-    return out[0].astype(np.float32)
+def extract_features_batch(sess: ort.InferenceSession, in_name: str, out_name: str, mels: np.ndarray) -> np.ndarray:
+    """
+    Run ONNX in batches to reduce Python overhead.
+
+    mels: (B, 96, 64) float32
+    returns: (B, D) float32
+    """
+    if mels.ndim != 3:
+        raise ValueError(f"Expected mels with shape (B, 96, 64), got {mels.shape}")
+    out = sess.run([out_name], {in_name: mels.astype(np.float32)})[0]
+    return out.astype(np.float32)
 
 
 def load_esc50_rows(esc50_root: Path, max_files_per_label: int, rng: random.Random) -> Dict[str, List[dict]]:
@@ -408,10 +428,50 @@ def build_feature_dataset(
     mix_fire_aug: int,
     fire_patch_pool: Sequence[np.ndarray],
     rng: random.Random,
+    batch_size: int,
+    progress_every: int,
 ):
     train_x, train_y = [], []
     val_x, val_y = [], []
     skipped_files = 0
+
+    batch_mels: List[np.ndarray] = []
+    batch_targets: List[int] = []
+    batch_is_val: List[bool] = []
+    enqueued = 0
+    t0 = time.time()
+
+    def flush_batch():
+        nonlocal batch_mels, batch_targets, batch_is_val
+        if not batch_mels:
+            return
+        mels = np.stack(batch_mels, axis=0).astype(np.float32)
+        feats = extract_features_batch(sess, in_name, out_name, mels)
+        for feat, y, is_val in zip(feats, batch_targets, batch_is_val):
+            if is_val:
+                val_x.append(feat)
+                val_y.append(y)
+            else:
+                train_x.append(feat)
+                train_y.append(y)
+        batch_mels = []
+        batch_targets = []
+        batch_is_val = []
+
+    def enqueue(mel: np.ndarray, y: int, is_val: bool):
+        nonlocal enqueued
+        batch_mels.append(mel)
+        batch_targets.append(int(y))
+        batch_is_val.append(bool(is_val))
+        enqueued += 1
+        if len(batch_mels) >= batch_size:
+            flush_batch()
+        if progress_every and (enqueued % progress_every == 0):
+            elapsed = time.time() - t0
+            print(
+                f"  ... feature extraction: mels={enqueued} train={len(train_x)} val={len(val_x)} elapsed={elapsed:.1f}s",
+                flush=True,
+            )
 
     target_neg = int(len(positives) * max(0.1, negative_ratio))
     negatives = list(negatives)
@@ -432,33 +492,28 @@ def build_feature_dataset(
 
         for patch in patches:
             base_mel = to_log_mel(patch)
-            feat = extract_feature(sess, in_name, out_name, base_mel)
-
-            if split == "val":
-                val_x.append(feat)
-                val_y.append(sample["target"])
+            is_val = split == "val"
+            enqueue(base_mel, sample["target"], is_val)
+            if is_val:
                 continue
-
-            train_x.append(feat)
-            train_y.append(sample["target"])
 
             if is_positive:
                 for _ in range(augment_copies):
                     aug_wav = augment_waveform(patch, rng)
                     aug_mel = augment_log_mel(to_log_mel(aug_wav), rng)
-                    train_x.append(extract_feature(sess, in_name, out_name, aug_mel))
-                    train_y.append(1)
+                    enqueue(aug_mel, 1, False)
 
                 if fire_patch_pool:
                     for _ in range(max(0, mix_fire_aug)):
                         fire_patch = fire_patch_pool[rng.randrange(len(fire_patch_pool))]
                         mixed = mix_with_background(patch, fire_patch, rng)
                         mixed_mel = augment_log_mel(to_log_mel(mixed), rng)
-                        train_x.append(extract_feature(sess, in_name, out_name, mixed_mel))
-                        train_y.append(1)
+                        enqueue(mixed_mel, 1, False)
+
+    flush_batch()
 
     if skipped_files:
-        print(f"skipped unreadable audio files: {skipped_files}")
+        print(f"skipped unreadable audio files: {skipped_files}", flush=True)
 
     return (
         np.asarray(train_x, dtype=np.float32),
@@ -558,6 +613,8 @@ def main():
             mix_fire_aug=args.mix_fire_aug,
             fire_patch_pool=fire_patch_pool,
             rng=rng,
+            batch_size=int(args.embed_batch_size),
+            progress_every=int(args.progress_every),
         )
 
         print(
