@@ -144,7 +144,8 @@ fn parse_artifact(raw: &str) -> Result<CustomHeadArtifact> {
         scaler_std: extract_f32_array(raw, "scaler_std")?,
         weights: extract_f32_array(raw, "weights")?,
         bias: extract_f32(raw, "bias")?,
-        extra_yamnet_class_ids: extract_usize_array(raw, "extra_yamnet_class_ids").unwrap_or_default(),
+        extra_yamnet_class_ids: extract_usize_array(raw, "extra_yamnet_class_ids")
+            .unwrap_or_default(),
     })
 }
 
@@ -197,11 +198,12 @@ fn extract_usize_array(raw: &str, key: &str) -> Result<Vec<usize>> {
         if token.is_empty() {
             continue;
         }
-        out.push(
-            token.parse::<usize>().with_context(|| {
-                format!("Failed to parse key '{}' array value '{}' as usize", key, token)
-            })?,
-        );
+        out.push(token.parse::<usize>().with_context(|| {
+            format!(
+                "Failed to parse key '{}' array value '{}' as usize",
+                key, token
+            )
+        })?);
     }
     Ok(out)
 }
@@ -354,5 +356,36 @@ mod tests {
 
         assert!(positive > 0.95);
         assert!(negative < 0.05);
+    }
+
+    #[test]
+    fn scorer_is_stable_and_finite_under_repeated_calls() {
+        let raw = r#"{
+            "type": "binary_logreg",
+            "class_names": ["background", "rescue"],
+            "feature_dim": 3,
+            "scaler_mean": [0.0, 0.0, 0.0],
+            "scaler_std": [1.0, 1.0, 1.0],
+            "weights": [1.5, -0.5, 0.25],
+            "bias": 0.1
+        }"#;
+
+        let artifact: CustomHeadArtifact = parse_artifact(raw).expect("parse should succeed");
+        let head = CustomHead::from_artifact(artifact).expect("head should build");
+        let features = [0.25f32, -0.75, 2.0];
+
+        let baseline = head.score_prob(&features).expect("score should succeed");
+        assert!((0.0..=1.0).contains(&baseline));
+        assert!(baseline.is_finite());
+
+        for _ in 0..64 {
+            let value = head.score_prob(&features).expect("score should succeed");
+            assert!(
+                (value - baseline).abs() <= f32::EPSILON * 16.0,
+                "score drifted: baseline={baseline}, value={value}"
+            );
+            assert!((0.0..=1.0).contains(&value));
+            assert!(value.is_finite());
+        }
     }
 }

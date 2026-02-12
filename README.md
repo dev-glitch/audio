@@ -15,11 +15,14 @@ This repo includes:
 - Explicit thread control (`--ort-threads`, `inter_threads=1`) for predictable CPU behavior.
 - Preallocated hot-path buffers in feature extraction and inference to avoid repeated allocations.
 - Ring-buffer based audio ingestion with queue overflow accounting.
+- Callback buffer pooling for audio capture queues to reduce allocation churn.
 - Release profile tuned for runtime (`opt-level=3`, fat LTO, single codegen unit, strip symbols, abort-on-panic).
 - Fast resampling path:
   - Identity path when device is already at 16 kHz.
   - FIR decimation path for near-integer downsample ratios.
   - Linear interpolation fallback for other rates.
+- Sparse mel filterbank projection (skip zero-weight bins) to reduce mel multiply count.
+- Precomputed per-beam delay tables per processing interval (avoids repeated delay math in the sample loop).
 
 ### Accuracy and robustness enhancements
 - DC offset removal per chunk before spectrogram generation.
@@ -28,6 +31,10 @@ This repo includes:
 - Temporal smoothing (`MovingAverage`) over class scores.
 - Hysteresis latching (`on/off` thresholds) for stable event state.
 - Configurable inference hop (`--hop-sec`, default `0.48`) for overlapped YAMNet-style updates.
+- Strict startup validation by default:
+  - channel-request mismatch can fail fast
+  - near-silent startup capture check can fail fast
+  - optional `--lenient-startup` mode keeps old fallback behavior
 
 ### Custom-head system
 - Runtime supports one or many custom logistic heads (`--custom-head` repeatable or comma-separated).
@@ -127,7 +134,8 @@ cd yamnet-rust && cargo run --release -- \
   --spatial-channels 16 \
   --num-beams 3 \
   --hop-sec 0.48 \
-  --max7219-frame-file /tmp/max7219_frame.txt
+  --max7219-frame-file /tmp/max7219_frame.txt \
+  --max7219-health-file /tmp/max7219_health.txt
 ```
 
 ## Key CLI Flags
@@ -139,6 +147,10 @@ cd yamnet-rust && cargo run --release -- \
 - `--channel-mode first|average|auto` and `--channel-index N`: channel selection.
 - `--list-input-devices`: list available input devices and exit.
 - `--input-device <query>`: select input device by substring match (case-insensitive) or numeric index from `--list-input-devices`.
+- `--input-gain G`: apply gain before inference/spatial processing (`1.0` is neutral).
+- `--lenient-startup`: allow startup fallbacks instead of fail-fast checks.
+- `--startup-silence-sec S`: startup RMS validation window (`0` disables).
+- `--startup-silence-rms R`: startup minimum RMS threshold.
 - `--hop-sec 0.48`: inference cadence (lower = more frequent updates, higher CPU).
 - `--min-rms 0.0`: minimum RMS required to run inference (set `0` to always run).
 - `--smooth-window`: score moving-average window.
@@ -152,6 +164,8 @@ cd yamnet-rust && cargo run --release -- \
 - `--doa-smooth-alpha A`: DoA EMA smoothing on the unit circle (`0` disables, `0.8` stable, `0.95` very stable).
 - `--num-beams`: number of steered beams to infer and fuse (effective beams is `1` when spatial is disabled).
 - `--max7219-frame-file /tmp/max7219_frame.txt`: write arrow frames for a 2x2 MAX7219 matrix scaffold.
+- `--max7219-bridge-file /path/to/bridge`: optional bridge endpoint (file/FIFO) for external MAX7219 writer process.
+- `--max7219-health-file /tmp/max7219_health.txt`: write health/status counters for MAX7219 runtime path.
 
 ## Latency Summaries
 
@@ -181,6 +195,26 @@ Use those values to tune for Orange Pi:
 - Increase `--hop-sec` to lower CPU load.
 - Reduce `--smooth-window` to reduce trigger lag.
 - Tune `--ort-threads` to the smallest value that keeps up without queue drops.
+
+### Linux `perf` Workflow (Orange Pi)
+
+Record coarse counters (10s sample run):
+```bash
+cd yamnet-rust
+perf stat -d --timeout 10000 ./target/release/yamnet-rust --model ../yamnet_with_embeddings.onnx --class-map ../yamnet_class_map.csv --custom-head models/rescue_combined_head.json --hop-sec 0.48 --profile
+```
+
+Record CPU profile (15s):
+```bash
+cd yamnet-rust
+perf record -F 99 -g --timeout 15000 ./target/release/yamnet-rust --model ../yamnet_with_embeddings.onnx --class-map ../yamnet_class_map.csv --custom-head models/rescue_combined_head.json --hop-sec 0.48 --profile
+perf report
+```
+
+Helper scripts:
+- `yamnet-rust/tools/profile_orangepi.sh`: wraps ONNX run with `--profile` and optional `perf stat`/`perf record`.
+- `yamnet-rust/tools/compare_backends.sh`: runs ONNX vs RKNN and prints stage timing summaries (requires RKNN build/runtime on-device).
+- `yamnet-rust/docs/orangepi_validation.md`: reproducible validation checklist and test matrix.
 
 ## Current Heads in `yamnet-rust/models/`
 

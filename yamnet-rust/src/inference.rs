@@ -14,10 +14,13 @@ pub struct YamnetModel {
     session: Session,
     scores_output_idx: usize,
     embedding_output_idx: Option<usize>,
-    input_buffer: Vec<f32>,
     scores_buffer: Vec<f32>,
     embedding_buffer: Vec<f32>,
 }
+
+const INPUT_FRAMES: usize = 96;
+const INPUT_BANDS: usize = 64;
+const INPUT_LEN: usize = INPUT_FRAMES * INPUT_BANDS;
 
 impl YamnetModel {
     pub fn new<P: AsRef<Path>>(model_path: P, intra_threads: usize) -> Result<Self> {
@@ -45,9 +48,8 @@ impl YamnetModel {
             session,
             scores_output_idx,
             embedding_output_idx,
-            input_buffer: vec![0.0; 96 * 64],
-            scores_buffer: Vec::new(),
-            embedding_buffer: Vec::new(),
+            scores_buffer: Vec::with_capacity(521),
+            embedding_buffer: Vec::with_capacity(1024),
         })
     }
 
@@ -87,28 +89,27 @@ impl YamnetModel {
     }
 
     pub fn predict_with_embeddings(&mut self, spectrogram: &[f32]) -> Result<PredictionView<'_>> {
-        if spectrogram.len() != self.input_buffer.len() {
+        if spectrogram.len() != INPUT_LEN {
             anyhow::bail!(
                 "Invalid spectrogram length: expected {}, got {}",
-                self.input_buffer.len(),
+                INPUT_LEN,
                 spectrogram.len()
             );
         }
 
-        self.input_buffer.copy_from_slice(spectrogram);
         let input_value =
-            TensorRef::from_array_view(([1_usize, 96, 64], self.input_buffer.as_slice()))?;
+            TensorRef::from_array_view(([1_usize, INPUT_FRAMES, INPUT_BANDS], spectrogram))?;
         let inputs = ort::inputs![input_value];
 
         let outputs = self.session.run(inputs)?;
         let (_, score_data) = outputs[self.scores_output_idx].try_extract_tensor::<f32>()?;
-        self.scores_buffer.clear();
-        self.scores_buffer.extend_from_slice(score_data);
+        self.scores_buffer.resize(score_data.len(), 0.0);
+        self.scores_buffer.copy_from_slice(score_data);
 
         let embeddings = if let Some(idx) = self.embedding_output_idx {
             let (_, emb_data) = outputs[idx].try_extract_tensor::<f32>()?;
-            self.embedding_buffer.clear();
-            self.embedding_buffer.extend_from_slice(emb_data);
+            self.embedding_buffer.resize(emb_data.len(), 0.0);
+            self.embedding_buffer.copy_from_slice(emb_data);
             Some(self.embedding_buffer.as_slice())
         } else {
             None

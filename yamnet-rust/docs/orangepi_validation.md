@@ -1,0 +1,80 @@
+# Orange Pi Validation Matrix
+
+This checklist is for on-device validation of capture, spatial processing, and backend performance.
+
+## 1) Capture + Topology
+
+Run:
+```bash
+cd yamnet-rust
+cargo run --release -- --list-input-devices
+```
+
+Verify:
+- selected interface reports expected channel count
+- startup summary line shows requested/resolved spatial channels correctly
+- strict startup mode fails when requesting unavailable spatial channels
+- lenient startup mode (`--lenient-startup`) falls back with warnings
+
+## 2) Startup Silence Guard
+
+Run with strict defaults and expected live input:
+```bash
+cd yamnet-rust
+cargo run --release -- --model ../yamnet.onnx --class-map ../yamnet_class_map.csv
+```
+
+Verify:
+- startup RMS line is printed
+- near-silent input fails fast unless `--lenient-startup` is set
+
+## 3) UMA-16 Spatial Path
+
+Run:
+```bash
+cd yamnet-rust
+cargo run --release -- \
+  --model ../yamnet_with_embeddings.onnx \
+  --class-map ../yamnet_class_map.csv \
+  --input-device uma \
+  --mic-preset uma16 \
+  --spatial-channels 16 \
+  --num-beams 3 \
+  --hop-sec 0.48
+```
+
+Verify:
+- DoA values are stable for fixed source direction
+- direction changes follow source movement
+- queue drop spikes do not persist under target load
+
+## 4) MAX7219 Bridge + Health
+
+Run with bridge + health files:
+```bash
+cd yamnet-rust
+cargo run --release -- \
+  --model ../yamnet_with_embeddings.onnx \
+  --class-map ../yamnet_class_map.csv \
+  --max7219-frame-file /tmp/max7219_frame.txt \
+  --max7219-bridge-file /tmp/max7219_bridge.in \
+  --max7219-health-file /tmp/max7219_health.txt
+```
+
+Verify:
+- frame file updates on direction bucket changes
+- bridge endpoint receives payload writes
+- health file status stays `healthy` (or explains degradation via `last_error`)
+
+## 5) ONNX vs RKNN Compare
+
+Use script:
+```bash
+cd yamnet-rust
+tools/compare_backends.sh
+```
+
+Verify:
+- RKNN run is functional on target runtime
+- `FFT`/`Inference` timing lines are produced for both backends
+- throughput and drop behavior are acceptable for deployment mode

@@ -36,8 +36,10 @@ pub struct SpatialFilterScaffold {
     beam_span_deg: f32,
     mic_positions: Vec<MicPosition>,
     beam_buffer: Vec<f32>,
-    delay_samples: Vec<f32>,
+    beam_delays: Vec<f32>,
+    steer_angles_deg: Vec<f32>,
     doa_delay_samples: Vec<f32>,
+    pair_lags: Vec<PairLag>,
     angle_grid_deg: Vec<f32>,
 }
 
@@ -52,7 +54,12 @@ impl SpatialFilterScaffold {
         Self::with_geometry(num_beams, sample_rate, mic_positions)
     }
 
-    pub fn from_preset(num_beams: usize, sample_rate: u32, channels: usize, preset: MicPreset) -> Self {
+    pub fn from_preset(
+        num_beams: usize,
+        sample_rate: u32,
+        channels: usize,
+        preset: MicPreset,
+    ) -> Self {
         let ch = channels.max(1);
         let mic_positions = geometry_for_preset(preset, ch);
         Self::with_geometry(num_beams, sample_rate, mic_positions)
@@ -65,6 +72,8 @@ impl SpatialFilterScaffold {
     ) -> Self {
         let n = num_beams.max(1);
         let delay_len = mic_positions.len().max(1);
+        let pair_lag_capacity = delay_len.saturating_sub(1) * delay_len / 2;
+        let beam_delay_capacity = n.saturating_mul(delay_len);
         Self {
             num_beams: n,
             sample_rate: sample_rate.max(1),
@@ -72,8 +81,10 @@ impl SpatialFilterScaffold {
             beam_span_deg: 60.0,
             mic_positions,
             beam_buffer: Vec::new(),
-            delay_samples: Vec::new(),
+            beam_delays: Vec::with_capacity(beam_delay_capacity),
+            steer_angles_deg: Vec::with_capacity(n),
             doa_delay_samples: vec![0.0; delay_len],
+            pair_lags: Vec::with_capacity(pair_lag_capacity),
             angle_grid_deg: build_angle_grid_deg(4.0),
         }
     }
@@ -127,21 +138,27 @@ impl SpatialFilterScaffold {
         }
 
         let max_lag = self.max_tdoa_lag_samples(used_channels);
-        let observed =
-            estimate_pairwise_lags(channels, used_channels, max_lag, &self.mic_positions);
-        let primary_doa = self.estimate_doa_from_lags(&observed);
+        estimate_pairwise_lags_into(
+            &mut self.pair_lags,
+            channels,
+            used_channels,
+            max_lag,
+            &self.mic_positions,
+        );
+        let primary_doa = estimate_doa_from_lags(
+            self.sample_rate,
+            self.sound_speed_mps,
+            &self.mic_positions,
+            &mut self.doa_delay_samples,
+            &self.angle_grid_deg,
+            &self.pair_lags,
+        );
 
         let beams = self.effective_beams();
+        self.precompute_beam_delays(primary_doa, beams, used_channels);
         for beam_idx in 0..beams {
-            let steer_deg = if beams == 1 {
-                primary_doa
-            } else {
-                let mid = (beams - 1) as f32 * 0.5;
-                let step = self.beam_span_deg / (beams - 1) as f32;
-                normalize_angle_deg(primary_doa + (beam_idx as f32 - mid) * step)
-            };
-
-            self.delay_and_sum(channels, used_channels, frame_len, steer_deg);
+            let steer_deg = self.steer_angles_deg[beam_idx];
+            self.delay_and_sum(channels, used_channels, frame_len, beam_idx);
             per_beam(beam_idx, Some(steer_deg), &self.beam_buffer);
         }
 
@@ -162,77 +179,62 @@ impl SpatialFilterScaffold {
         (lag + 2).clamp(1, 96)
     }
 
-    fn estimate_doa_from_lags(&mut self, observed: &[PairLag]) -> f32 {
-        let fs = self.sample_rate as f32;
-        let mut best_angle = 0.0f32;
-        let mut best_err = f32::INFINITY;
-
-        if self.doa_delay_samples.len() != self.mic_positions.len() {
-            self.doa_delay_samples.resize(self.mic_positions.len(), 0.0);
-        }
-
-        for &angle_deg in &self.angle_grid_deg {
-            let rad = angle_deg.to_radians();
-            let dir_x = rad.cos();
-            let dir_y = rad.sin();
-            for (idx, pos) in self.mic_positions.iter().enumerate() {
-                self.doa_delay_samples[idx] =
-                    -(pos.x_m * dir_x + pos.y_m * dir_y) * fs / self.sound_speed_mps;
-            }
-
-            let mut err = 0.0f32;
-            let mut weight_sum = 0.0f32;
-            for lag in observed {
-                // observed lag sign convention matches -(tau_j - tau_i) in samples.
-                let predicted = -(self.doa_delay_samples[lag.j] - self.doa_delay_samples[lag.i]);
-                let weight = lag.weight;
-                let e = predicted - lag.lag_samples;
-                err += weight * e * e;
-                weight_sum += weight;
-            }
-            if weight_sum > 0.0 {
-                err /= weight_sum;
-            }
-
-            if err < best_err {
-                best_err = err;
-                best_angle = angle_deg;
-            }
-        }
-
-        best_angle
-    }
-
     fn delay_and_sum(
         &mut self,
         channels: &[&[f32]],
         used_channels: usize,
         frame_len: usize,
-        steer_deg: f32,
+        beam_idx: usize,
     ) {
         self.beam_buffer.clear();
         self.beam_buffer.resize(frame_len, 0.0);
 
-        let rad = steer_deg.to_radians();
-        let dir_x = rad.cos();
-        let dir_y = rad.sin();
-        let fs = self.sample_rate as f32;
-        self.delay_samples.clear();
-        self.delay_samples.reserve(used_channels);
-        for ch_idx in 0..used_channels {
-            let pos = self.mic_positions[ch_idx];
-            let tau = -(pos.x_m * dir_x + pos.y_m * dir_y) / self.sound_speed_mps;
-            self.delay_samples.push(tau * fs);
-        }
+        let delay_slice_start = beam_idx * used_channels;
+        let delay_slice_end = delay_slice_start + used_channels;
+        let delay_samples = &self.beam_delays[delay_slice_start..delay_slice_end];
 
         for n in 0..frame_len {
             let mut sum = 0.0f32;
             for (ch_idx, ch) in channels.iter().take(used_channels).enumerate() {
                 // x_i(t) = s(t - tau_i), so align via x_i(t + tau_i)
-                let src_idx = n as f32 + self.delay_samples[ch_idx];
+                let src_idx = n as f32 + delay_samples[ch_idx];
                 sum += sample_linear(ch, src_idx);
             }
             self.beam_buffer[n] = sum / used_channels as f32;
+        }
+    }
+
+    fn precompute_beam_delays(&mut self, primary_doa: f32, beams: usize, used_channels: usize) {
+        self.steer_angles_deg.clear();
+        self.steer_angles_deg
+            .reserve(beams.saturating_sub(self.steer_angles_deg.len()));
+
+        self.beam_delays.clear();
+        self.beam_delays.reserve(
+            beams
+                .saturating_mul(used_channels)
+                .saturating_sub(self.beam_delays.len()),
+        );
+
+        let fs = self.sample_rate as f32;
+        for beam_idx in 0..beams {
+            let steer_deg = if beams == 1 {
+                primary_doa
+            } else {
+                let mid = (beams - 1) as f32 * 0.5;
+                let step = self.beam_span_deg / (beams - 1) as f32;
+                normalize_angle_deg(primary_doa + (beam_idx as f32 - mid) * step)
+            };
+            self.steer_angles_deg.push(steer_deg);
+
+            let rad = steer_deg.to_radians();
+            let dir_x = rad.cos();
+            let dir_y = rad.sin();
+            for ch_idx in 0..used_channels {
+                let pos = self.mic_positions[ch_idx];
+                let tau = -(pos.x_m * dir_x + pos.y_m * dir_y) / self.sound_speed_mps;
+                self.beam_delays.push(tau * fs);
+            }
         }
     }
 }
@@ -245,14 +247,16 @@ struct PairLag {
     weight: f32,
 }
 
-fn estimate_pairwise_lags(
+fn estimate_pairwise_lags_into(
+    out: &mut Vec<PairLag>,
     channels: &[&[f32]],
     used_channels: usize,
     max_lag: i32,
     mic_positions: &[MicPosition],
-) -> Vec<PairLag> {
+) {
     let pairs = used_channels.saturating_sub(1) * used_channels / 2;
-    let mut out = Vec::with_capacity(pairs);
+    out.clear();
+    out.reserve(pairs.saturating_sub(out.capacity()));
     for i in 0..used_channels {
         for j in (i + 1)..used_channels {
             let lag = estimate_lag_normalized(channels[i], channels[j], max_lag);
@@ -265,7 +269,53 @@ fn estimate_pairwise_lags(
             });
         }
     }
-    out
+}
+
+fn estimate_doa_from_lags(
+    sample_rate: u32,
+    sound_speed_mps: f32,
+    mic_positions: &[MicPosition],
+    doa_delay_samples: &mut Vec<f32>,
+    angle_grid_deg: &[f32],
+    observed: &[PairLag],
+) -> f32 {
+    let fs = sample_rate as f32;
+    let mut best_angle = 0.0f32;
+    let mut best_err = f32::INFINITY;
+
+    if doa_delay_samples.len() != mic_positions.len() {
+        doa_delay_samples.resize(mic_positions.len(), 0.0);
+    }
+
+    for &angle_deg in angle_grid_deg {
+        let rad = angle_deg.to_radians();
+        let dir_x = rad.cos();
+        let dir_y = rad.sin();
+        for (idx, pos) in mic_positions.iter().enumerate() {
+            doa_delay_samples[idx] = -(pos.x_m * dir_x + pos.y_m * dir_y) * fs / sound_speed_mps;
+        }
+
+        let mut err = 0.0f32;
+        let mut weight_sum = 0.0f32;
+        for lag in observed {
+            // observed lag sign convention matches -(tau_j - tau_i) in samples.
+            let predicted = -(doa_delay_samples[lag.j] - doa_delay_samples[lag.i]);
+            let weight = lag.weight;
+            let e = predicted - lag.lag_samples;
+            err += weight * e * e;
+            weight_sum += weight;
+        }
+        if weight_sum > 0.0 {
+            err /= weight_sum;
+        }
+
+        if err < best_err {
+            best_err = err;
+            best_angle = angle_deg;
+        }
+    }
+
+    best_angle
 }
 
 fn estimate_lag_normalized(a: &[f32], b: &[f32], max_lag: i32) -> f32 {
@@ -414,50 +464,157 @@ fn geometry_for_preset(preset: MicPreset, channels: usize) -> Vec<MicPosition> {
 fn uma16_geometry() -> Vec<MicPosition> {
     // Source: Acoular mic geometry XML `minidsp_uma-16.xml` (units: meters).
     vec![
-        MicPosition { x_m: 0.021, y_m: -0.063 },
-        MicPosition { x_m: 0.063, y_m: -0.063 },
-        MicPosition { x_m: 0.021, y_m: -0.021 },
-        MicPosition { x_m: 0.063, y_m: -0.021 },
-        MicPosition { x_m: 0.021, y_m: 0.021 },
-        MicPosition { x_m: 0.063, y_m: 0.021 },
-        MicPosition { x_m: 0.021, y_m: 0.063 },
-        MicPosition { x_m: 0.063, y_m: 0.063 },
-        MicPosition { x_m: -0.063, y_m: 0.063 },
-        MicPosition { x_m: -0.021, y_m: 0.063 },
-        MicPosition { x_m: -0.063, y_m: 0.021 },
-        MicPosition { x_m: -0.021, y_m: 0.021 },
-        MicPosition { x_m: -0.063, y_m: -0.021 },
-        MicPosition { x_m: -0.021, y_m: -0.021 },
-        MicPosition { x_m: -0.063, y_m: -0.063 },
-        MicPosition { x_m: -0.021, y_m: -0.063 },
+        MicPosition {
+            x_m: 0.021,
+            y_m: -0.063,
+        },
+        MicPosition {
+            x_m: 0.063,
+            y_m: -0.063,
+        },
+        MicPosition {
+            x_m: 0.021,
+            y_m: -0.021,
+        },
+        MicPosition {
+            x_m: 0.063,
+            y_m: -0.021,
+        },
+        MicPosition {
+            x_m: 0.021,
+            y_m: 0.021,
+        },
+        MicPosition {
+            x_m: 0.063,
+            y_m: 0.021,
+        },
+        MicPosition {
+            x_m: 0.021,
+            y_m: 0.063,
+        },
+        MicPosition {
+            x_m: 0.063,
+            y_m: 0.063,
+        },
+        MicPosition {
+            x_m: -0.063,
+            y_m: 0.063,
+        },
+        MicPosition {
+            x_m: -0.021,
+            y_m: 0.063,
+        },
+        MicPosition {
+            x_m: -0.063,
+            y_m: 0.021,
+        },
+        MicPosition {
+            x_m: -0.021,
+            y_m: 0.021,
+        },
+        MicPosition {
+            x_m: -0.063,
+            y_m: -0.021,
+        },
+        MicPosition {
+            x_m: -0.021,
+            y_m: -0.021,
+        },
+        MicPosition {
+            x_m: -0.063,
+            y_m: -0.063,
+        },
+        MicPosition {
+            x_m: -0.021,
+            y_m: -0.063,
+        },
     ]
 }
 
 fn uma16_geometry_mirrored() -> Vec<MicPosition> {
     // Source: Acoular mic geometry XML `minidsp_uma-16_mirrored.xml` (units: meters).
     vec![
-        MicPosition { x_m: -0.021, y_m: -0.063 },
-        MicPosition { x_m: -0.063, y_m: -0.063 },
-        MicPosition { x_m: -0.021, y_m: -0.021 },
-        MicPosition { x_m: -0.063, y_m: -0.021 },
-        MicPosition { x_m: -0.021, y_m: 0.021 },
-        MicPosition { x_m: -0.063, y_m: 0.021 },
-        MicPosition { x_m: -0.021, y_m: 0.063 },
-        MicPosition { x_m: -0.063, y_m: 0.063 },
-        MicPosition { x_m: 0.063, y_m: 0.063 },
-        MicPosition { x_m: 0.021, y_m: 0.063 },
-        MicPosition { x_m: 0.063, y_m: 0.021 },
-        MicPosition { x_m: 0.021, y_m: 0.021 },
-        MicPosition { x_m: 0.063, y_m: -0.021 },
-        MicPosition { x_m: 0.021, y_m: -0.021 },
-        MicPosition { x_m: 0.063, y_m: -0.063 },
-        MicPosition { x_m: 0.021, y_m: -0.063 },
+        MicPosition {
+            x_m: -0.021,
+            y_m: -0.063,
+        },
+        MicPosition {
+            x_m: -0.063,
+            y_m: -0.063,
+        },
+        MicPosition {
+            x_m: -0.021,
+            y_m: -0.021,
+        },
+        MicPosition {
+            x_m: -0.063,
+            y_m: -0.021,
+        },
+        MicPosition {
+            x_m: -0.021,
+            y_m: 0.021,
+        },
+        MicPosition {
+            x_m: -0.063,
+            y_m: 0.021,
+        },
+        MicPosition {
+            x_m: -0.021,
+            y_m: 0.063,
+        },
+        MicPosition {
+            x_m: -0.063,
+            y_m: 0.063,
+        },
+        MicPosition {
+            x_m: 0.063,
+            y_m: 0.063,
+        },
+        MicPosition {
+            x_m: 0.021,
+            y_m: 0.063,
+        },
+        MicPosition {
+            x_m: 0.063,
+            y_m: 0.021,
+        },
+        MicPosition {
+            x_m: 0.021,
+            y_m: 0.021,
+        },
+        MicPosition {
+            x_m: 0.063,
+            y_m: -0.021,
+        },
+        MicPosition {
+            x_m: 0.021,
+            y_m: -0.021,
+        },
+        MicPosition {
+            x_m: 0.063,
+            y_m: -0.063,
+        },
+        MicPosition {
+            x_m: 0.021,
+            y_m: -0.063,
+        },
     ]
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_angle_deg, sample_linear, SpatialFilterScaffold};
+    use super::{
+        build_angle_grid_deg, default_geometry, estimate_doa_from_lags, normalize_angle_deg,
+        sample_linear, PairLag, SpatialFilterScaffold,
+    };
+
+    fn angle_diff_deg(a: f32, b: f32) -> f32 {
+        let mut d = normalize_angle_deg(a - b);
+        if d > 180.0 {
+            d -= 360.0;
+        }
+        d.abs()
+    }
 
     #[test]
     fn angle_normalization_is_stable() {
@@ -489,5 +646,51 @@ mod tests {
 
         assert!(doa.is_some());
         assert_eq!(seen, 3);
+    }
+
+    #[test]
+    fn doa_solver_matches_synthetic_pairwise_lags() {
+        let sample_rate = 16_000u32;
+        let sound_speed = 343.0f32;
+        let angle_gt = 35.0f32;
+        let mic_positions = default_geometry(4);
+        let angle_grid = build_angle_grid_deg(2.0);
+
+        let rad = angle_gt.to_radians();
+        let dir_x = rad.cos();
+        let dir_y = rad.sin();
+        let fs = sample_rate as f32;
+
+        let mut delays = vec![0.0f32; mic_positions.len()];
+        for (idx, pos) in mic_positions.iter().enumerate() {
+            delays[idx] = -(pos.x_m * dir_x + pos.y_m * dir_y) * fs / sound_speed;
+        }
+
+        let mut observed = Vec::new();
+        for i in 0..mic_positions.len() {
+            for j in (i + 1)..mic_positions.len() {
+                observed.push(PairLag {
+                    i,
+                    j,
+                    lag_samples: -(delays[j] - delays[i]),
+                    weight: mic_positions[i].pair_distance_m(mic_positions[j]).max(0.01),
+                });
+            }
+        }
+
+        let mut doa_delay_samples = Vec::new();
+        let est = estimate_doa_from_lags(
+            sample_rate,
+            sound_speed,
+            &mic_positions,
+            &mut doa_delay_samples,
+            &angle_grid,
+            &observed,
+        );
+
+        assert!(
+            angle_diff_deg(est, angle_gt) <= 6.0,
+            "estimated angle {est} too far from ground truth {angle_gt}"
+        );
     }
 }

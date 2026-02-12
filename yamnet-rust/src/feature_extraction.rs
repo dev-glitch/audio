@@ -9,11 +9,16 @@ use crate::{
     WIN_LENGTH,
 };
 
+struct MelBandFilter {
+    start_bin: usize,
+    weights: Vec<f32>,
+}
+
 pub struct FeatureExtractor {
     fft: Arc<dyn rustfft::Fft<f32>>,
     fft_scratch: Vec<Complex<f32>>,
     window: Vec<f32>,
-    mel_filterbank: Vec<f32>,
+    mel_filterbank: Vec<MelBandFilter>,
     // Pre-allocated buffers to avoid allocation in hot path
     input_buffer: Vec<Complex<f32>>,
     output_buffer: Vec<Complex<f32>>,
@@ -147,11 +152,13 @@ impl FeatureExtractor {
                 &mut self.mel_linear[(frame_idx * MEL_BANDS)..((frame_idx + 1) * MEL_BANDS)];
 
             for (mel_idx, mel_dst) in mel_row.iter_mut().enumerate().take(MEL_BANDS) {
-                let filter_row =
-                    &self.mel_filterbank[(mel_idx * fft_bins)..((mel_idx + 1) * fft_bins)];
+                let filter_row = &self.mel_filterbank[mel_idx];
+                let filter_start = filter_row.start_bin;
+                let filter_end = filter_start + filter_row.weights.len();
+                let spec_slice = &spec_row[filter_start..filter_end];
                 let mut acc = 0.0f32;
-                for bin in 0..fft_bins {
-                    acc += spec_row[bin] * filter_row[bin];
+                for (spec, weight) in spec_slice.iter().zip(filter_row.weights.iter()) {
+                    acc += *spec * *weight;
                 }
                 *mel_dst = acc;
             }
@@ -173,8 +180,8 @@ impl FeatureExtractor {
             for band in 0..MEL_BANDS {
                 let mean_val = self.mel_band_means[band] * inv_frames;
                 if mean_val.is_finite() {
-                    self.noise_floor[band] =
-                        self.noise_alpha * self.noise_floor[band] + (1.0 - self.noise_alpha) * mean_val;
+                    self.noise_floor[band] = self.noise_alpha * self.noise_floor[band]
+                        + (1.0 - self.noise_alpha) * mean_val;
                 }
             }
         }
@@ -212,7 +219,7 @@ fn mel_to_hz(mel: f32) -> f32 {
     700.0 * (10.0_f32.powf(mel / 2595.0) - 1.0)
 }
 
-fn create_mel_filterbank() -> Vec<f32> {
+fn create_mel_filterbank() -> Vec<MelBandFilter> {
     let num_fft_bins = N_FFT / 2 + 1;
     let mel_min = hz_to_mel(MEL_MIN_HZ);
     let mel_max = hz_to_mel(MEL_MAX_HZ);
@@ -223,24 +230,39 @@ fn create_mel_filterbank() -> Vec<f32> {
         .collect();
 
     let freq_step = SAMPLE_RATE as f32 / N_FFT as f32;
-    let mut filterbank = vec![0.0f32; MEL_BANDS * num_fft_bins];
+    let mut filterbank = Vec::with_capacity(MEL_BANDS);
 
     for mel_idx in 0..MEL_BANDS {
         let lower = hz_points[mel_idx];
         let center = hz_points[mel_idx + 1];
         let upper = hz_points[mel_idx + 2];
-        let row = &mut filterbank[(mel_idx * num_fft_bins)..((mel_idx + 1) * num_fft_bins)];
+        let mut dense_row = vec![0.0f32; num_fft_bins];
+        let mut row_start = None;
+        let mut row_end = 0usize;
 
-        for (bin, val) in row.iter_mut().enumerate() {
+        for (bin, val) in dense_row.iter_mut().enumerate() {
             let freq = bin as f32 * freq_step;
-            *val = if (lower..=center).contains(&freq) {
+            let weight = if (lower..=center).contains(&freq) {
                 (freq - lower) / (center - lower)
             } else if freq > center && freq <= upper {
                 (upper - freq) / (upper - center)
             } else {
                 0.0
             };
+            *val = weight;
+            if weight > 0.0 {
+                if row_start.is_none() {
+                    row_start = Some(bin);
+                }
+                row_end = bin + 1;
+            }
         }
+
+        let (start_bin, weights) = match row_start {
+            Some(start) => (start, dense_row[start..row_end].to_vec()),
+            None => (0usize, Vec::new()),
+        };
+        filterbank.push(MelBandFilter { start_bin, weights });
     }
 
     filterbank

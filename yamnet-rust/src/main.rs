@@ -7,6 +7,8 @@ use std::sync::{
     Arc,
 };
 use std::time::{Duration, Instant};
+#[cfg(feature = "rknn")]
+use yamnet_rust::rknn_runtime::RKNNRuntime;
 use yamnet_rust::{
     audio_capture::{AudioCapture, ChannelMode},
     classifier::Classifier,
@@ -14,13 +16,11 @@ use yamnet_rust::{
     display::{CustomHeadView, Display},
     feature_extraction::FeatureExtractor,
     inference::YamnetModel,
-    max7219::Max7219Scaffold,
+    max7219::{Max7219Config, Max7219Scaffold},
     spatial::{MicPreset, SpatialFilterScaffold},
     temporal::{Hysteresis, MovingAverage},
     CHUNK_DURATION_SEC, CHUNK_SAMPLES, SAMPLE_RATE,
 };
-#[cfg(feature = "rknn")]
-use yamnet_rust::rknn_runtime::RKNNRuntime;
 
 #[derive(Parser)]
 #[command(author, version, about = "YAMNet real-time audio classifier")]
@@ -117,6 +117,22 @@ struct Args {
     #[arg(long)]
     input_device: Option<String>,
 
+    /// Apply gain to captured audio before inference/spatial processing.
+    #[arg(long, default_value_t = 1.0)]
+    input_gain: f32,
+
+    /// Allow startup fallbacks (instead of failing fast on channel/silence checks).
+    #[arg(long, default_value_t = false)]
+    lenient_startup: bool,
+
+    /// Startup silence check window in seconds (`0` disables startup silence validation).
+    #[arg(long, default_value_t = 1.0)]
+    startup_silence_sec: f32,
+
+    /// Minimum RMS required during startup silence validation.
+    #[arg(long, default_value_t = 0.0015)]
+    startup_silence_rms: f32,
+
     /// Minimum RMS required to run inference (set 0 to always run inference)
     #[arg(long, default_value_t = 0.0)]
     min_rms: f32,
@@ -156,6 +172,14 @@ struct Args {
     /// Optional output file for MAX7219 2x2 frame scaffold (writes on direction bucket change).
     #[arg(long)]
     max7219_frame_file: Option<String>,
+
+    /// Optional bridge file/FIFO for MAX7219 writer integration.
+    #[arg(long)]
+    max7219_bridge_file: Option<String>,
+
+    /// Optional health status output file for MAX7219 runtime path.
+    #[arg(long)]
+    max7219_health_file: Option<String>,
 }
 
 /// Fast linear interpolation resampling (e.g., 48kHz -> 16kHz)
@@ -531,6 +555,115 @@ impl InterleavedRingBuffer {
     }
 }
 
+fn compute_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    (samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt()
+}
+
+fn drain_capture_queues(
+    capture: &AudioCapture,
+    audio_ring: &mut AudioRingBuffer,
+    mut spatial_ring: Option<&mut InterleavedRingBuffer>,
+) -> bool {
+    let mut received_any = false;
+    while let Some(chunk) = capture.buffer_queue.pop() {
+        audio_ring.push_slice(&chunk);
+        capture.recycle_mono_chunk(chunk);
+        received_any = true;
+    }
+
+    if let (Some(q), Some(ring)) = (capture.interleaved_queue.as_ref(), spatial_ring.as_mut()) {
+        while let Some(chunk) = q.pop() {
+            ring.push_interleaved(&chunk);
+            capture.recycle_interleaved_chunk(chunk);
+            received_any = true;
+        }
+    }
+
+    received_any
+}
+
+fn resolve_spatial_channels(
+    requested_channels: usize,
+    available_channels: usize,
+    strict_startup: bool,
+) -> anyhow::Result<usize> {
+    if requested_channels <= 1 {
+        return Ok(1);
+    }
+    if available_channels >= requested_channels {
+        return Ok(requested_channels);
+    }
+    if strict_startup {
+        anyhow::bail!(
+            "Requested --spatial-channels {} but selected device can only provide {} spatial channel(s).",
+            requested_channels,
+            available_channels
+        );
+    }
+    Ok(available_channels)
+}
+
+fn run_startup_silence_check(
+    capture: &AudioCapture,
+    audio_ring: &mut AudioRingBuffer,
+    spatial_ring: Option<&mut InterleavedRingBuffer>,
+    window_sec: f32,
+    min_rms: f32,
+    strict_startup: bool,
+) -> anyhow::Result<Option<f32>> {
+    if window_sec <= 0.0 || min_rms <= 0.0 {
+        return Ok(None);
+    }
+
+    let target_samples = ((capture.actual_sample_rate as f32 * window_sec).ceil() as usize).max(1);
+    let startup_deadline =
+        Instant::now() + Duration::from_secs_f32(window_sec.clamp(0.1, 10.0) + 2.0);
+    let mut window = Vec::with_capacity(target_samples);
+    let mut spatial_ring = spatial_ring;
+
+    while Instant::now() < startup_deadline {
+        let got_any = drain_capture_queues(capture, audio_ring, spatial_ring.as_deref_mut());
+        if audio_ring.len() >= target_samples {
+            break;
+        }
+        if !got_any {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    if audio_ring.len() < target_samples {
+        let msg = format!(
+            "Startup audio validation timed out before collecting {} samples (received {}).",
+            target_samples,
+            audio_ring.len()
+        );
+        if strict_startup {
+            anyhow::bail!(msg);
+        }
+        eprintln!("⚠ {msg}");
+        return Ok(None);
+    }
+
+    audio_ring.latest_into(target_samples, &mut window);
+    let rms = compute_rms(&window);
+    if !rms.is_finite() || rms < min_rms {
+        let msg = format!(
+            "Startup audio validation failed: RMS {:.6} below threshold {:.6} over {:.2}s window.",
+            rms, min_rms, window_sec
+        );
+        if strict_startup {
+            anyhow::bail!(msg);
+        }
+        eprintln!("⚠ {msg}");
+        return Ok(Some(rms));
+    }
+
+    Ok(Some(rms))
+}
+
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
@@ -645,6 +778,15 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     };
 
     let want_spatial = args.spatial_channels > 1;
+    let strict_startup = !args.lenient_startup;
+
+    if !args.input_gain.is_finite() || args.input_gain <= 0.0 {
+        anyhow::bail!(
+            "--input-gain must be finite and > 0.0, got {}",
+            args.input_gain
+        );
+    }
+    let input_gain = args.input_gain;
 
     // If we're doing spatial processing (multi-channel) and the user didn't pin an input device,
     // prefer UMA-16 by name when present (common deployment target), otherwise fall back to default.
@@ -656,16 +798,14 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
             ));
 
     // Initialize audio. If spatial is requested, also enable interleaved capture.
-    let capture = AudioCapture::with_device_and_channel_mode_and_interleaved_prefer(
+    let capture = AudioCapture::with_device_and_channel_mode_and_interleaved_prefer_and_gain(
         64,
         channel_mode,
         args.input_device.as_deref(),
-        if want_spatial {
-            Some(args.spatial_channels)
-        } else {
-            None
-        },
+        if want_spatial { Some(args.spatial_channels) } else { None },
         prefer_uma16,
+        input_gain,
+        if want_spatial { Some(args.spatial_channels) } else { None },
     )
     .map_err(|err| {
         // Provide a more actionable error on macOS where CoreAudio errors can be vague.
@@ -676,16 +816,34 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     })?;
     let device_rate = capture.actual_sample_rate;
     let channels = capture.actual_channels;
-    let spatial_enabled = capture.interleaved_queue.is_some();
-    let spatial_channels = capture.interleaved_channels as usize;
+    let available_spatial_channels = capture.interleaved_channels as usize;
+    let spatial_channels = resolve_spatial_channels(
+        args.spatial_channels,
+        available_spatial_channels,
+        strict_startup,
+    )?;
+    let spatial_enabled =
+        want_spatial && spatial_channels >= 2 && capture.interleaved_queue.is_some();
     let device_name = capture.device_name.clone();
+    let mut startup_fallbacks: Vec<String> = Vec::new();
 
-    println!("Capture: {}ch @ {}Hz", channels, device_rate);
+    println!("Capture: {channels}ch @ {device_rate}Hz");
+    if want_spatial && spatial_channels < args.spatial_channels {
+        startup_fallbacks.push(format!(
+            "spatial channels reduced from {} to {}",
+            args.spatial_channels, spatial_channels
+        ));
+    }
     if want_spatial && !spatial_enabled {
-        eprintln!(
-            "⚠ Spatial requested (--spatial-channels {}), but device provides {} channel(s). Spatial is disabled.",
-            args.spatial_channels, channels
+        let msg = format!(
+            "Spatial requested (--spatial-channels {}), but resolved spatial channels = {}.",
+            args.spatial_channels, spatial_channels
         );
+        if strict_startup {
+            anyhow::bail!(msg);
+        }
+        startup_fallbacks.push("spatial processing disabled".to_string());
+        eprintln!("⚠ {msg} Running mono fallback (lenient startup mode).");
     }
     if spatial_enabled {
         println!(
@@ -710,7 +868,8 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
             MicPresetArg::Auto => {
                 // Heuristic: UMA-16 device names typically include UMA-16/minidsp.
                 let lower = device_name.to_lowercase();
-                if lower.contains("uma-16") || lower.contains("uma16") || lower.contains("minidsp") {
+                if lower.contains("uma-16") || lower.contains("uma16") || lower.contains("minidsp")
+                {
                     MicPreset::Uma16
                 } else if spatial_channels == 4 {
                     MicPreset::Square4
@@ -728,20 +887,34 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     } else {
         SpatialFilterScaffold::new(args.num_beams)
     };
-    let mut max7219 = Max7219Scaffold::new(args.max7219_frame_file.clone());
+    let mut max7219 = Max7219Scaffold::new(Max7219Config {
+        frame_path: args.max7219_frame_file.clone(),
+        bridge_path: args.max7219_bridge_file.clone(),
+        health_path: args.max7219_health_file.clone(),
+    })?;
 
     // Pre-sized buffers.
     let resample_ratio = device_rate as f32 / SAMPLE_RATE as f32;
     let device_chunk = ((CHUNK_SAMPLES as f32) * resample_ratio).ceil() as usize;
     let mut audio_ring = AudioRingBuffer::new(device_chunk * 8);
-    let mut spatial_ring =
-        if spatial_enabled { Some(InterleavedRingBuffer::new(device_chunk * 8, spatial_channels)) } else { None };
+    let mut spatial_ring = if spatial_enabled {
+        Some(InterleavedRingBuffer::new(
+            device_chunk * 8,
+            spatial_channels,
+        ))
+    } else {
+        None
+    };
     let mut latest_device_audio: Vec<f32> = Vec::with_capacity(device_chunk);
-    let mut latest_interleaved: Vec<f32> = Vec::with_capacity(device_chunk * spatial_channels.max(1));
+    let mut latest_interleaved: Vec<f32> =
+        Vec::with_capacity(device_chunk * spatial_channels.max(1));
     let mut planar_channels: Vec<f32> = Vec::with_capacity(device_chunk * spatial_channels.max(1));
     let mut resampled_buf: Vec<f32> = Vec::with_capacity(CHUNK_SAMPLES);
     let mut fused_scores: Vec<f32> = Vec::with_capacity(521); // Pre-allocate max YAMNet classes
     let mut fused_custom_probs: Vec<Option<f32>> = vec![None; custom_heads.len()];
+    let mut targets: Vec<(usize, f32)> = Vec::with_capacity(4);
+    let mut top_k_raw: Vec<(usize, f32)> = Vec::with_capacity(5);
+    let mut top_k: Vec<(usize, f32)> = Vec::with_capacity(5);
 
     let hop_sec = args.hop_sec.clamp(0.05, CHUNK_DURATION_SEC);
     println!(
@@ -755,11 +928,40 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         println!("MAX7219 frame output: enabled");
     }
 
+    println!(
+        "Startup summary: backend={} device='{}' capture={}ch@{}Hz spatial(requested/resolved)={}/{} strict_startup={} input_gain={:.2}",
+        model.backend_name(),
+        device_name,
+        channels,
+        device_rate,
+        args.spatial_channels,
+        spatial_channels,
+        strict_startup,
+        input_gain
+    );
+    if !startup_fallbacks.is_empty() {
+        println!("Startup fallbacks: {}", startup_fallbacks.join(", "));
+    }
+
+    let startup_rms = run_startup_silence_check(
+        &capture,
+        &mut audio_ring,
+        spatial_ring.as_mut(),
+        args.startup_silence_sec,
+        args.startup_silence_rms,
+        strict_startup,
+    )?;
+    if let Some(rms) = startup_rms {
+        println!("Startup audio RMS: {:.6}", rms);
+    }
+
     let chunk_duration = Duration::from_secs_f32(hop_sec);
     let mut next_process = Instant::now() + chunk_duration;
     let mut frame_counter = 0u64;
     let mut last_audio_rx = Instant::now();
     let mut last_no_audio_warn = Instant::now();
+    let mut low_rms_streak = 0u32;
+    let mut last_low_rms_warn = Instant::now();
     let min_rms = args.min_rms.max(0.0);
     let mut doa_smoother = DoaSmoother::new(args.doa_smooth_alpha);
 
@@ -793,17 +995,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
 
     while running.load(Ordering::Relaxed) {
         // Drain audio queue.
-        let mut received_any = false;
-        while let Some(chunk) = capture.buffer_queue.pop() {
-            audio_ring.push_slice(&chunk);
-            received_any = true;
-        }
-        if let (Some(q), Some(ring)) = (capture.interleaved_queue.as_ref(), spatial_ring.as_mut()) {
-            while let Some(chunk) = q.pop() {
-                ring.push_interleaved(&chunk);
-                received_any = true;
-            }
-        }
+        let received_any = drain_capture_queues(&capture, &mut audio_ring, spatial_ring.as_mut());
         if received_any {
             last_audio_rx = Instant::now();
         }
@@ -816,7 +1008,15 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     "⚠ Warning: Dropped {} audio samples in last 100 frames",
                     dropped
                 );
-                eprintln!("   Consider: reducing --hop-sec or increasing buffer size");
+                eprintln!(
+                    "   Consider: reducing --hop-sec, lowering --ort-threads, or increasing capture queue capacity"
+                );
+                if dropped >= (device_chunk as u64).saturating_mul(4) {
+                    eprintln!(
+                        "   Drop spike detected (>{} samples): audio callback is likely outrunning processing",
+                        (device_chunk as u64).saturating_mul(4)
+                    );
+                }
             }
         }
 
@@ -836,23 +1036,22 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         if available >= device_chunk && now >= next_process {
             audio_ring.latest_into(device_chunk, &mut latest_device_audio);
             let device_audio = latest_device_audio.as_slice();
-            let rms: f32 =
-                (device_audio.iter().map(|x| x * x).sum::<f32>() / device_audio.len() as f32)
-                    .sqrt();
-            
+            let rms = compute_rms(device_audio);
+
             // Validate RMS is finite before processing
             if !rms.is_finite() {
                 eprintln!("Warning: Invalid RMS value detected, skipping frame");
                 continue;
             }
-            
+
             if rms >= min_rms {
+                low_rms_streak = 0;
                 fused_scores.clear();
                 fused_custom_probs.fill(None);
                 let mut ok_beams = 0usize;
                 let mut missing_embeddings_once = false;
                 let mut doa_deg: Option<f32> = None;
-                
+
                 let mut total_fft_time = Duration::default();
                 let mut total_inference_time = Duration::default();
 
@@ -880,7 +1079,9 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                     fused_scores.resize(pred_view.scores.len(), 0.0);
                                 }
 
-                                for (dst, src) in fused_scores.iter_mut().zip(pred_view.scores.iter()) {
+                                for (dst, src) in
+                                    fused_scores.iter_mut().zip(pred_view.scores.iter())
+                                {
                                     if *src > *dst {
                                         *dst = *src;
                                     }
@@ -889,7 +1090,9 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                 if !custom_heads.is_empty() {
                                     match pred_view.embeddings {
                                         Some(embeddings) => {
-                                            for (idx, runtime) in custom_heads.iter_mut().enumerate() {
+                                            for (idx, runtime) in
+                                                custom_heads.iter_mut().enumerate()
+                                            {
                                                 if !runtime.enabled {
                                                     continue;
                                                 }
@@ -898,21 +1101,29 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                                         // Optionally OR-in specific base YAMNet class scores (e.g., stomach rumble)
                                                         // into the head probability. This lets a head be "embedding-trained" while
                                                         // still hard-linking to a few canonical YAMNet classes.
-                                                        if !runtime.head.extra_yamnet_class_ids().is_empty() {
+                                                        if !runtime
+                                                            .head
+                                                            .extra_yamnet_class_ids()
+                                                            .is_empty()
+                                                        {
                                                             let mut extra = 0.0f32;
-                                                            for &class_id in runtime.head.extra_yamnet_class_ids() {
-                                                                if let Some(&score) = pred_view.scores.get(class_id) {
+                                                            for &class_id in runtime
+                                                                .head
+                                                                .extra_yamnet_class_ids()
+                                                            {
+                                                                if let Some(&score) =
+                                                                    pred_view.scores.get(class_id)
+                                                                {
                                                                     extra = extra.max(score);
                                                                 }
                                                             }
                                                             prob = prob.max(extra);
                                                         }
-                                                        fused_custom_probs[idx] = Some(
-                                                            match fused_custom_probs[idx] {
+                                                        fused_custom_probs[idx] =
+                                                            Some(match fused_custom_probs[idx] {
                                                                 Some(prev) => prev.max(prob),
                                                                 None => prob,
-                                                            },
-                                                        );
+                                                            });
                                                     }
                                                     Err(err) => {
                                                         eprintln!(
@@ -968,8 +1179,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 let spatial_ready = spatial_enabled
                     && spatial_ring
                         .as_ref()
-                        .map(|r| r.len_frames() >= device_chunk)
-                        .unwrap_or(false);
+                        .is_some_and(|r| r.len_frames() >= device_chunk);
 
                 if spatial_ready {
                     let ring = spatial_ring.as_ref().expect("spatial_ring must exist");
@@ -997,10 +1207,13 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                         );
                     }
 
-                    doa_deg = spatial.process_multichannel(&channel_views, |_beam_id, _steer_deg, beam_device| {
-                        let beam_16k = resampler.process(beam_device, &mut resampled_buf);
-                        infer_on_16k(beam_16k);
-                    });
+                    doa_deg = spatial.process_multichannel(
+                        &channel_views,
+                        |_beam_id, _steer_deg, beam_device| {
+                            let beam_16k = resampler.process(beam_device, &mut resampled_buf);
+                            infer_on_16k(beam_16k);
+                        },
+                    );
                     if let Some(raw) = doa_deg {
                         let smoothed = doa_smoother.update_deg(raw);
                         doa_deg = Some(normalize_angle_deg(smoothed + args.doa_offset_deg));
@@ -1019,20 +1232,17 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                             total_inference_time.as_secs_f32() * 1000.0
                         );
                     }
-                    
+
                     let smoothed = smoother.update(&fused_scores);
                     let states = hysteresis.update(smoothed);
 
-                    let targets = classifier.check_targets_from_state(smoothed, states);
-                    let top_k_raw = classifier.get_top_k(smoothed, 5);
-                    let mut top_k: Vec<(usize, f32)> = top_k_raw
-                        .iter()
-                        .copied()
-                        .filter(|(class_id, score)| {
-                            let active = states.get(*class_id).copied().unwrap_or(false);
-                            *score >= args.threshold || active
-                        })
-                        .collect();
+                    classifier.check_targets_from_state_into(smoothed, states, &mut targets);
+                    classifier.get_top_k_into(smoothed, 5, &mut top_k_raw);
+                    top_k.clear();
+                    top_k.extend(top_k_raw.iter().copied().filter(|(class_id, score)| {
+                        let active = states.get(*class_id).copied().unwrap_or(false);
+                        *score >= args.threshold || active
+                    }));
                     // Ensure we always print at least one label so the runtime doesn't look "stuck".
                     if top_k.is_empty() && !top_k_raw.is_empty() {
                         top_k.push(top_k_raw[0]);
@@ -1068,7 +1278,20 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 } else {
                     eprintln!("Inference warning: no beam produced a valid prediction");
                 }
-            } else if frame_counter % 20 == 0 {
+            } else {
+                low_rms_streak = low_rms_streak.saturating_add(1);
+                if low_rms_streak >= 25
+                    && Instant::now().duration_since(last_low_rms_warn) > Duration::from_secs(5)
+                {
+                    eprintln!(
+                        "⚠ Persistent low RMS ({:.5} < {:.5}) for {} consecutive checks. Verify microphone/input gain (--input-gain).",
+                        rms, min_rms, low_rms_streak
+                    );
+                    last_low_rms_warn = Instant::now();
+                }
+            }
+
+            if rms < min_rms && frame_counter % 20 == 0 {
                 // Throttle: print roughly once every ~20 loops when skipping inference.
                 eprintln!(
                     "Audio RMS {:.5} below --min-rms {:.5}; skipping inference",
@@ -1093,4 +1316,24 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
 
     println!("\nStopped.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_spatial_channels;
+
+    #[test]
+    fn strict_spatial_resolution_fails_on_mismatch() {
+        let err = resolve_spatial_channels(8, 4, true).expect_err("strict mode should fail");
+        assert!(err
+            .to_string()
+            .contains("Requested --spatial-channels 8 but selected device can only provide 4"));
+    }
+
+    #[test]
+    fn lenient_spatial_resolution_falls_back() {
+        let resolved =
+            resolve_spatial_channels(8, 4, false).expect("lenient mode should fall back");
+        assert_eq!(resolved, 4);
+    }
 }

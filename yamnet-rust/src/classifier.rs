@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use csv::ReaderBuilder;
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
 use std::fs::File;
 use std::path::Path;
 
@@ -32,42 +31,68 @@ impl Classifier {
     }
 
     pub fn get_top_k(&self, predictions: &[f32], k: usize) -> Vec<(usize, f32)> {
+        let mut out = Vec::with_capacity(k.min(predictions.len()));
+        self.get_top_k_into(predictions, k, &mut out);
+        out
+    }
+
+    pub fn get_top_k_into(&self, predictions: &[f32], k: usize, out: &mut Vec<(usize, f32)>) {
+        out.clear();
         let k = k.min(predictions.len());
         if k == 0 {
-            return Vec::new();
+            return;
         }
-        let mut heap = BinaryHeap::with_capacity(k);
 
         for (idx, &score) in predictions.iter().enumerate() {
             if !score.is_finite() {
                 continue;
             }
-            let item = TopKMinItem { idx, score };
-            if heap.len() < k {
-                heap.push(item);
-            } else if let Some(&min_item) = heap.peek() {
-                if score > min_item.score {
-                    let _ = heap.pop();
-                    heap.push(item);
+
+            if out.len() < k {
+                out.push((idx, score));
+                if out.len() == k {
+                    out.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
                 }
+                continue;
+            }
+
+            if score <= out[k - 1].1 {
+                continue;
+            }
+
+            out[k - 1] = (idx, score);
+            let mut i = k - 1;
+            while i > 0 && out[i].1 > out[i - 1].1 {
+                out.swap(i, i - 1);
+                i -= 1;
             }
         }
 
-        let mut top: Vec<(usize, f32)> = heap.into_iter().map(|x| (x.idx, x.score)).collect();
-        top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
-        top
+        if out.len() < k {
+            out.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+        }
     }
 
     pub fn check_targets(&self, predictions: &[f32], threshold: f32) -> Vec<(usize, f32)> {
-        let mut alerts = Vec::new();
+        let mut out = Vec::with_capacity(TARGET_CLASS_IDS.len());
+        self.check_targets_into(predictions, threshold, &mut out);
+        out
+    }
+
+    pub fn check_targets_into(
+        &self,
+        predictions: &[f32],
+        threshold: f32,
+        out: &mut Vec<(usize, f32)>,
+    ) {
+        out.clear();
         for &id in &TARGET_CLASS_IDS {
             if let Some(&score) = predictions.get(id) {
                 if score >= threshold {
-                    alerts.push((id, score));
+                    out.push((id, score));
                 }
             }
         }
-        alerts
     }
 
     pub fn check_targets_from_state(
@@ -75,16 +100,26 @@ impl Classifier {
         predictions: &[f32],
         states: &[bool],
     ) -> Vec<(usize, f32)> {
-        let mut alerts = Vec::new();
+        let mut out = Vec::with_capacity(TARGET_CLASS_IDS.len());
+        self.check_targets_from_state_into(predictions, states, &mut out);
+        out
+    }
+
+    pub fn check_targets_from_state_into(
+        &self,
+        predictions: &[f32],
+        states: &[bool],
+        out: &mut Vec<(usize, f32)>,
+    ) {
+        out.clear();
         for &id in &TARGET_CLASS_IDS {
             let is_active = states.get(id).copied().unwrap_or(false);
             if is_active {
                 if let Some(&score) = predictions.get(id) {
-                    alerts.push((id, score));
+                    out.push((id, score));
                 }
             }
         }
-        alerts
     }
 
     pub fn class_name(&self, idx: usize) -> &str {
@@ -107,34 +142,3 @@ impl Classifier {
 // Keep the built-in "target" set conservative to avoid false positives in noisy rescue settings.
 // (Top-K output still shows whatever the model thinks is most likely.)
 const TARGET_CLASS_IDS: [usize; 2] = [418, 0];
-
-#[derive(Clone, Copy, Debug)]
-struct TopKMinItem {
-    idx: usize,
-    score: f32,
-}
-
-impl PartialEq for TopKMinItem {
-    fn eq(&self, other: &Self) -> bool {
-        self.idx == other.idx && self.score.to_bits() == other.score.to_bits()
-    }
-}
-
-impl Eq for TopKMinItem {}
-
-impl PartialOrd for TopKMinItem {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for TopKMinItem {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // Reverse ordering so BinaryHeap behaves like a min-heap on score.
-        other
-            .score
-            .partial_cmp(&self.score)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| other.idx.cmp(&self.idx))
-    }
-}
