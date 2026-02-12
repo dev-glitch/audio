@@ -15,7 +15,7 @@ use yamnet_rust::{
     feature_extraction::FeatureExtractor,
     inference::YamnetModel,
     max7219::Max7219Scaffold,
-    spatial::SpatialFilterScaffold,
+    spatial::{MicPreset, SpatialFilterScaffold},
     temporal::{Hysteresis, MovingAverage},
     CHUNK_DURATION_SEC, CHUNK_SAMPLES, SAMPLE_RATE,
 };
@@ -125,6 +125,34 @@ struct Args {
     #[arg(long, default_value_t = 1)]
     spatial_channels: usize,
 
+    /// Optional mapping to reorder captured spatial channels before DoA/beamforming.
+    ///
+    /// Provide a comma-separated list of indices of length `--spatial-channels`, where each entry
+    /// maps `geometry_channel_index -> captured_audio_channel_index`.
+    ///
+    /// Example (swap first two channels): `--spatial-channel-map 1,0,2,3`
+    #[arg(long, value_delimiter = ',')]
+    spatial_channel_map: Vec<usize>,
+
+    /// Microphone geometry preset for spatial processing.
+    ///
+    /// `auto` selects UMA-16 geometry when the selected input device name looks like UMA-16,
+    /// otherwise uses a generic default geometry (square for 4ch, circle for Nch).
+    #[arg(long, value_enum, default_value_t = MicPresetArg::Auto)]
+    mic_preset: MicPresetArg,
+
+    /// Rotate (offset) DoA angle by this many degrees before display/output.
+    ///
+    /// Useful to align "0 deg" with your physical forward direction.
+    #[arg(long, default_value_t = 0.0)]
+    doa_offset_deg: f32,
+
+    /// Smooth DoA on the unit circle with exponential moving average.
+    ///
+    /// 0 disables smoothing, 0.8 is fairly stable, 0.95 is very stable (but slower to react).
+    #[arg(long, default_value_t = 0.0)]
+    doa_smooth_alpha: f32,
+
     /// Optional output file for MAX7219 2x2 frame scaffold (writes on direction bucket change).
     #[arg(long)]
     max7219_frame_file: Option<String>,
@@ -157,6 +185,15 @@ enum BackendArg {
     Auto,
     Onnx,
     Rknn,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum MicPresetArg {
+    Auto,
+    Default,
+    Uma16,
+    Uma16Mirrored,
+    Square4,
 }
 
 enum ModelRuntime {
@@ -214,6 +251,53 @@ struct InterleavedRingBuffer {
     write_frame: usize,
     len_frames: usize,
     channels: usize,
+}
+
+struct DoaSmoother {
+    alpha: f32,
+    state_xy: Option<(f32, f32)>,
+}
+
+impl DoaSmoother {
+    fn new(alpha: f32) -> Self {
+        Self {
+            alpha: alpha.clamp(0.0, 0.9999),
+            state_xy: None,
+        }
+    }
+
+    fn update_deg(&mut self, doa_deg: f32) -> f32 {
+        if self.alpha <= 0.0 {
+            return doa_deg;
+        }
+        let rad = doa_deg.to_radians();
+        let x = rad.cos();
+        let y = rad.sin();
+        let (sx, sy) = match self.state_xy {
+            None => (x, y),
+            Some((sx, sy)) => {
+                let a = self.alpha;
+                let nx = a * sx + (1.0 - a) * x;
+                let ny = a * sy + (1.0 - a) * y;
+                // Re-normalize to keep a stable direction vector.
+                let norm = (nx * nx + ny * ny).sqrt().max(1e-9);
+                (nx / norm, ny / norm)
+            }
+        };
+        self.state_xy = Some((sx, sy));
+        sy.atan2(sx).to_degrees()
+    }
+}
+
+#[inline]
+fn normalize_angle_deg(mut deg: f32) -> f32 {
+    while deg <= -180.0 {
+        deg += 360.0;
+    }
+    while deg > 180.0 {
+        deg -= 360.0;
+    }
+    deg
 }
 
 struct CustomHeadRuntime {
@@ -561,8 +645,18 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     };
 
     let want_spatial = args.spatial_channels > 1;
-    // Initialize audio (auto-detects UMA-16 or other devices)
-    let capture = AudioCapture::with_device_and_channel_mode_and_interleaved(
+
+    // If we're doing spatial processing (multi-channel) and the user didn't pin an input device,
+    // prefer UMA-16 by name when present (common deployment target), otherwise fall back to default.
+    let prefer_uma16 = args.input_device.is_none()
+        && (want_spatial
+            || matches!(
+                args.mic_preset,
+                MicPresetArg::Uma16 | MicPresetArg::Uma16Mirrored
+            ));
+
+    // Initialize audio. If spatial is requested, also enable interleaved capture.
+    let capture = AudioCapture::with_device_and_channel_mode_and_interleaved_prefer(
         64,
         channel_mode,
         args.input_device.as_deref(),
@@ -571,6 +665,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         } else {
             None
         },
+        prefer_uma16,
     )
     .map_err(|err| {
         // Provide a more actionable error on macOS where CoreAudio errors can be vague.
@@ -583,6 +678,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     let channels = capture.actual_channels;
     let spatial_enabled = capture.interleaved_queue.is_some();
     let spatial_channels = capture.interleaved_channels as usize;
+    let device_name = capture.device_name.clone();
 
     println!("Capture: {}ch @ {}Hz", channels, device_rate);
     if want_spatial && !spatial_enabled {
@@ -610,7 +706,25 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     let mut smoother = MovingAverage::new(args.smooth_window);
     let mut hysteresis = Hysteresis::new(args.hysteresis_on, args.hysteresis_off);
     let mut spatial = if spatial_enabled {
-        SpatialFilterScaffold::from_channels(args.num_beams, device_rate, spatial_channels)
+        let preset = match args.mic_preset {
+            MicPresetArg::Auto => {
+                // Heuristic: UMA-16 device names typically include UMA-16/minidsp.
+                let lower = device_name.to_lowercase();
+                if lower.contains("uma-16") || lower.contains("uma16") || lower.contains("minidsp") {
+                    MicPreset::Uma16
+                } else if spatial_channels == 4 {
+                    MicPreset::Square4
+                } else {
+                    MicPreset::Default
+                }
+            }
+            MicPresetArg::Default => MicPreset::Default,
+            MicPresetArg::Uma16 => MicPreset::Uma16,
+            MicPresetArg::Uma16Mirrored => MicPreset::Uma16Mirrored,
+            MicPresetArg::Square4 => MicPreset::Square4,
+        };
+        println!("Mic preset: {:?} (device: {})", preset, device_name);
+        SpatialFilterScaffold::from_preset(args.num_beams, device_rate, spatial_channels, preset)
     } else {
         SpatialFilterScaffold::new(args.num_beams)
     };
@@ -647,6 +761,35 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     let mut last_audio_rx = Instant::now();
     let mut last_no_audio_warn = Instant::now();
     let min_rms = args.min_rms.max(0.0);
+    let mut doa_smoother = DoaSmoother::new(args.doa_smooth_alpha);
+
+    let spatial_channel_map = if spatial_enabled {
+        let mut map: Vec<usize> = (0..spatial_channels).collect();
+        if !args.spatial_channel_map.is_empty() {
+            if args.spatial_channel_map.len() != spatial_channels {
+                eprintln!(
+                    "⚠ Ignoring --spatial-channel-map: expected {} entries (matches --spatial-channels), got {}",
+                    spatial_channels,
+                    args.spatial_channel_map.len()
+                );
+            } else if args
+                .spatial_channel_map
+                .iter()
+                .any(|&idx| idx >= spatial_channels)
+            {
+                eprintln!(
+                    "⚠ Ignoring --spatial-channel-map: indices must be in 0..{}",
+                    spatial_channels.saturating_sub(1)
+                );
+            } else {
+                map.clone_from(&args.spatial_channel_map);
+                println!("Spatial channel map: {:?}", map);
+            }
+        }
+        map
+    } else {
+        Vec::new()
+    };
 
     while running.load(Ordering::Relaxed) {
         // Drain audio queue.
@@ -842,14 +985,26 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     }
 
                     let mut channel_views: Vec<&[f32]> = Vec::with_capacity(spatial_channels);
-                    for ch in 0..spatial_channels {
-                        channel_views.push(&planar_channels[ch * device_chunk..(ch + 1) * device_chunk]);
+                    for geom_ch in 0..spatial_channels {
+                        let audio_ch = spatial_channel_map
+                            .get(geom_ch)
+                            .copied()
+                            .unwrap_or(geom_ch)
+                            .min(spatial_channels.saturating_sub(1));
+                        channel_views.push(
+                            &planar_channels
+                                [audio_ch * device_chunk..(audio_ch + 1) * device_chunk],
+                        );
                     }
 
                     doa_deg = spatial.process_multichannel(&channel_views, |_beam_id, _steer_deg, beam_device| {
                         let beam_16k = resampler.process(beam_device, &mut resampled_buf);
                         infer_on_16k(beam_16k);
                     });
+                    if let Some(raw) = doa_deg {
+                        let smoothed = doa_smoother.update_deg(raw);
+                        doa_deg = Some(normalize_angle_deg(smoothed + args.doa_offset_deg));
+                    }
                 } else {
                     // Fallback: single mono inference (no duplicate work across beams).
                     let audio_16k = resampler.process(device_audio, &mut resampled_buf);

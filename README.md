@@ -73,9 +73,11 @@ Spatial support is intentionally simple and fast:
 - DoA estimation uses normalized cross-correlation lag estimation (TDOA) over a capped window for speed.
 - DoA is selected by a coarse grid search (default 4 deg step).
 - Beamforming is classic delay-and-sum (fractional delays via linear interpolation).
-- Default geometry assumes:
-  - `--spatial-channels 4`: a ~5cm square array (good match for many 4-mic layouts)
-  - other channel counts: circular layout placeholder
+- Microphone geometry selection:
+  - `--mic-preset auto` (default): uses UMA-16 geometry when the selected input device name looks like UMA-16/miniDSP, otherwise uses a generic default geometry
+  - `--mic-preset uma16` / `--mic-preset uma16-mirrored`: uses the miniDSP UMA-16 MEMS array geometry from Acoular's reference XML
+  - `--mic-preset square4`: forces a 4-channel square geometry (~5cm spacing)
+  - `--mic-preset default`: generic fallback (square for 4ch, circle placeholder for Nch)
 
 This is not a full source separation system. In crowded/noisy environments, it will:
 - give you a useful dominant direction estimate (primary DoA),
@@ -114,6 +116,20 @@ cd yamnet-rust && cargo run --release -- --model ../yamnet_with_embeddings.onnx 
 cd yamnet-rust && cargo run --release -- --model ../yamnet_with_embeddings.onnx --class-map ../yamnet_class_map.csv --custom-head models/human_vocalization_strict_head.json --custom-head models/knock_tap_door_head.json --custom-head models/distress_proxy_head.json --custom-head models/rescue_combined_head.json --hop-sec 0.48
 ```
 
+### Run with UMA-16 multi-channel spatial + beams (DoA + MAX7219 scaffold)
+```bash
+cd yamnet-rust && cargo run --release -- \
+  --model ../yamnet_with_embeddings.onnx \
+  --class-map ../yamnet_class_map.csv \
+  --custom-head models/rescue_combined_head.json \
+  --input-device uma \
+  --mic-preset uma16 \
+  --spatial-channels 16 \
+  --num-beams 3 \
+  --hop-sec 0.48 \
+  --max7219-frame-file /tmp/max7219_frame.txt
+```
+
 ## Key CLI Flags
 
 - `--inspect-model`: print ONNX I/O and exit.
@@ -130,6 +146,10 @@ cd yamnet-rust && cargo run --release -- --model ../yamnet_with_embeddings.onnx 
 - `--custom-head-on`, `--custom-head-off`: custom-head latching thresholds.
 - `--noise-alpha`, `--noise-reduction`, `--noise-update-rms`: preprocessing behavior.
 - `--spatial-channels N`: enable spatial processing using the first `N` input channels (set `1` to disable).
+- `--spatial-channel-map i0,i1,...`: optional channel reordering for spatial processing (maps `geometry_ch -> captured_ch`).
+- `--mic-preset auto|default|uma16|uma16-mirrored|square4`: microphone geometry preset for DoA/beamforming.
+- `--doa-offset-deg D`: rotate DoA before display/output (aligns "forward" with your mount orientation).
+- `--doa-smooth-alpha A`: DoA EMA smoothing on the unit circle (`0` disables, `0.8` stable, `0.95` very stable).
 - `--num-beams`: number of steered beams to infer and fuse (effective beams is `1` when spatial is disabled).
 - `--max7219-frame-file /tmp/max7219_frame.txt`: write arrow frames for a 2x2 MAX7219 matrix scaffold.
 

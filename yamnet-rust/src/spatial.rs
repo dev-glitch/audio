@@ -9,6 +9,18 @@ pub struct MicPosition {
     pub y_m: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum MicPreset {
+    /// A generic fallback geometry (square for 4ch, otherwise a circle).
+    Default,
+    /// miniDSP UMA-16 MEMS array geometry (from Acoular `minidsp_uma-16.xml`).
+    Uma16,
+    /// miniDSP UMA-16 MEMS array mirrored geometry (from Acoular `minidsp_uma-16_mirrored.xml`).
+    Uma16Mirrored,
+    /// 4-channel square array with ~5cm spacing.
+    Square4,
+}
+
 impl MicPosition {
     fn pair_distance_m(self, other: Self) -> f32 {
         let dx = self.x_m - other.x_m;
@@ -37,6 +49,12 @@ impl SpatialFilterScaffold {
     pub fn from_channels(num_beams: usize, sample_rate: u32, channels: usize) -> Self {
         let ch = channels.max(1);
         let mic_positions = default_geometry(ch);
+        Self::with_geometry(num_beams, sample_rate, mic_positions)
+    }
+
+    pub fn from_preset(num_beams: usize, sample_rate: u32, channels: usize, preset: MicPreset) -> Self {
+        let ch = channels.max(1);
+        let mic_positions = geometry_for_preset(preset, ch);
         Self::with_geometry(num_beams, sample_rate, mic_positions)
     }
 
@@ -367,6 +385,76 @@ fn default_geometry(channels: usize) -> Vec<MicPosition> {
         .collect()
 }
 
+fn geometry_for_preset(preset: MicPreset, channels: usize) -> Vec<MicPosition> {
+    match preset {
+        MicPreset::Default => default_geometry(channels),
+        MicPreset::Square4 => {
+            // Preserve prior semantics: if someone selects Square4 but has != 4 channels,
+            // fall back to default geometry so things still run.
+            if channels != 4 {
+                return default_geometry(channels);
+            }
+            default_geometry(4)
+        }
+        MicPreset::Uma16 | MicPreset::Uma16Mirrored => {
+            let full = if matches!(preset, MicPreset::Uma16Mirrored) {
+                uma16_geometry_mirrored()
+            } else {
+                uma16_geometry()
+            };
+            if channels <= full.len() {
+                full.into_iter().take(channels).collect()
+            } else {
+                default_geometry(channels)
+            }
+        }
+    }
+}
+
+fn uma16_geometry() -> Vec<MicPosition> {
+    // Source: Acoular mic geometry XML `minidsp_uma-16.xml` (units: meters).
+    vec![
+        MicPosition { x_m: 0.021, y_m: -0.063 },
+        MicPosition { x_m: 0.063, y_m: -0.063 },
+        MicPosition { x_m: 0.021, y_m: -0.021 },
+        MicPosition { x_m: 0.063, y_m: -0.021 },
+        MicPosition { x_m: 0.021, y_m: 0.021 },
+        MicPosition { x_m: 0.063, y_m: 0.021 },
+        MicPosition { x_m: 0.021, y_m: 0.063 },
+        MicPosition { x_m: 0.063, y_m: 0.063 },
+        MicPosition { x_m: -0.063, y_m: 0.063 },
+        MicPosition { x_m: -0.021, y_m: 0.063 },
+        MicPosition { x_m: -0.063, y_m: 0.021 },
+        MicPosition { x_m: -0.021, y_m: 0.021 },
+        MicPosition { x_m: -0.063, y_m: -0.021 },
+        MicPosition { x_m: -0.021, y_m: -0.021 },
+        MicPosition { x_m: -0.063, y_m: -0.063 },
+        MicPosition { x_m: -0.021, y_m: -0.063 },
+    ]
+}
+
+fn uma16_geometry_mirrored() -> Vec<MicPosition> {
+    // Source: Acoular mic geometry XML `minidsp_uma-16_mirrored.xml` (units: meters).
+    vec![
+        MicPosition { x_m: -0.021, y_m: -0.063 },
+        MicPosition { x_m: -0.063, y_m: -0.063 },
+        MicPosition { x_m: -0.021, y_m: -0.021 },
+        MicPosition { x_m: -0.063, y_m: -0.021 },
+        MicPosition { x_m: -0.021, y_m: 0.021 },
+        MicPosition { x_m: -0.063, y_m: 0.021 },
+        MicPosition { x_m: -0.021, y_m: 0.063 },
+        MicPosition { x_m: -0.063, y_m: 0.063 },
+        MicPosition { x_m: 0.063, y_m: 0.063 },
+        MicPosition { x_m: 0.021, y_m: 0.063 },
+        MicPosition { x_m: 0.063, y_m: 0.021 },
+        MicPosition { x_m: 0.021, y_m: 0.021 },
+        MicPosition { x_m: 0.063, y_m: -0.021 },
+        MicPosition { x_m: 0.021, y_m: -0.021 },
+        MicPosition { x_m: 0.063, y_m: -0.063 },
+        MicPosition { x_m: 0.021, y_m: -0.063 },
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::{normalize_angle_deg, sample_linear, SpatialFilterScaffold};
@@ -403,4 +491,3 @@ mod tests {
         assert_eq!(seen, 3);
     }
 }
-

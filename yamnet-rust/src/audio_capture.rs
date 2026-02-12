@@ -10,6 +10,22 @@ use std::sync::{
     Arc,
 };
 
+#[derive(Clone, Debug)]
+pub struct InputDeviceInfo {
+    pub name: String,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub sample_format: SampleFormat,
+}
+
+impl InputDeviceInfo {
+    pub fn looks_like_uma16(&self) -> bool {
+        let n = self.name.to_lowercase();
+        // Keep this permissive; users may see "miniDSP UMA-16", "UMA16", etc.
+        n.contains("uma-16") || n.contains("uma16") || n.contains("minidsp")
+    }
+}
+
 /// Channel selection strategy for multi-channel devices
 #[derive(Clone, Copy, Debug)]
 pub enum ChannelMode {
@@ -34,6 +50,7 @@ pub struct AudioCapture {
     pub actual_channels: u16,
     /// Number of channels stored in `interleaved_queue` (0 when disabled).
     pub interleaved_channels: u16,
+    pub device_name: String,
 }
 
 impl AudioCapture {
@@ -71,6 +88,28 @@ impl AudioCapture {
         Ok(())
     }
 
+    pub fn probe_input_device(
+        device_query: Option<&str>,
+        prefer_uma16: bool,
+    ) -> Result<InputDeviceInfo> {
+        let host = cpal::default_host();
+        let device = pick_input_device_auto(&host, device_query, prefer_uma16)?;
+
+        let name = device
+            .name()
+            .context("Failed to query input device name")?;
+        let default_config = device
+            .default_input_config()
+            .context("No default input config")?;
+
+        Ok(InputDeviceInfo {
+            name,
+            channels: default_config.channels(),
+            sample_rate: default_config.sample_rate().0,
+            sample_format: default_config.sample_format(),
+        })
+    }
+
     pub fn new(buffer_size: usize) -> Result<Self> {
         Self::with_channel_mode(buffer_size, ChannelMode::Average)
     }
@@ -103,13 +142,27 @@ impl AudioCapture {
         device_query: Option<&str>,
         interleaved_channels_limit: Option<usize>,
     ) -> Result<Self> {
+        Self::with_device_and_channel_mode_and_interleaved_prefer(
+            buffer_size,
+            channel_mode,
+            device_query,
+            interleaved_channels_limit,
+            false,
+        )
+    }
+
+    /// Same as `with_device_and_channel_mode_and_interleaved`, but if `prefer_uma16` is true and
+    /// `device_query` is None, attempts to select a UMA-16 device by name before falling back to
+    /// the system default input device.
+    pub fn with_device_and_channel_mode_and_interleaved_prefer(
+        buffer_size: usize,
+        channel_mode: ChannelMode,
+        device_query: Option<&str>,
+        interleaved_channels_limit: Option<usize>,
+        prefer_uma16: bool,
+    ) -> Result<Self> {
         let host = cpal::default_host();
-        let device = match device_query {
-            Some(query) => pick_input_device(&host, query)?,
-            None => host
-                .default_input_device()
-                .context("No input device available")?,
-        };
+        let device = pick_input_device_auto(&host, device_query, prefer_uma16)?;
 
         let device_name = device
             .name()
@@ -246,12 +299,35 @@ impl AudioCapture {
             actual_sample_rate: sample_rate,
             actual_channels: channels,
             interleaved_channels,
+            device_name,
         })
     }
 
     pub fn take_dropped_samples(&self) -> u64 {
         self.dropped_samples.swap(0, Ordering::Relaxed)
     }
+}
+
+fn pick_input_device_auto(
+    host: &cpal::Host,
+    device_query: Option<&str>,
+    prefer_uma16: bool,
+) -> Result<cpal::Device> {
+    if let Some(query) = device_query {
+        return pick_input_device(host, query);
+    }
+
+    if prefer_uma16 {
+        // Best-effort: try likely substrings without failing the run.
+        for q in ["uma-16", "uma16", "minidsp"] {
+            if let Ok(dev) = pick_input_device(host, q) {
+                return Ok(dev);
+            }
+        }
+    }
+
+    host.default_input_device()
+        .context("No input device available")
 }
 
 fn pick_input_device(host: &cpal::Host, query: &str) -> Result<cpal::Device> {
