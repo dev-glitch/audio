@@ -2,6 +2,10 @@
 //! Supports UMA-16 (16ch @ 48kHz) and other audio devices.
 
 use clap::{ArgAction, Parser, ValueEnum};
+use smallvec::SmallVec;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -97,9 +101,27 @@ struct Args {
     #[arg(long)]
     ort_threads: Option<usize>,
 
+    /// Runtime profile for target hardware tuning.
+    #[arg(long, value_enum, default_value_t = RuntimeProfileArg::Auto)]
+    runtime_profile: RuntimeProfileArg,
+
     /// Enable performance profiling output
     #[arg(long, default_value_t = false)]
     profile: bool,
+
+    /// Optional CSV file path for per-frame latency debug logs.
+    ///
+    /// If set, timing capture is enabled even when `--profile` is off.
+    #[arg(long)]
+    latency_log_file: Option<String>,
+
+    /// Seconds between aggregated latency summary prints.
+    #[arg(long, default_value_t = 5.0)]
+    latency_report_sec: f32,
+
+    /// Number of recent frames used for latency summary statistics.
+    #[arg(long, default_value_t = 256)]
+    latency_report_window: usize,
 
     /// Channel processing mode for multi-channel capture
     #[arg(long, value_enum, default_value_t = ChannelArg::First)]
@@ -120,6 +142,14 @@ struct Args {
     /// Apply gain to captured audio before inference/spatial processing.
     #[arg(long, default_value_t = 1.0)]
     input_gain: f32,
+
+    /// Capture queue capacity (mono and interleaved queues). Overrides profile defaults.
+    #[arg(long)]
+    capture_queue_capacity: Option<usize>,
+
+    /// Capture pool capacity (mono and interleaved pools). Overrides profile defaults.
+    #[arg(long)]
+    capture_pool_capacity: Option<usize>,
 
     /// Allow startup fallbacks (instead of failing fast on channel/silence checks).
     #[arg(long, default_value_t = false)]
@@ -180,6 +210,10 @@ struct Args {
     /// Optional health status output file for MAX7219 runtime path.
     #[arg(long)]
     max7219_health_file: Option<String>,
+
+    /// Consecutive RKNN inference failure threshold before auto-fallback to ONNX in --backend auto mode.
+    #[arg(long, default_value_t = 5)]
+    backend_fallback_threshold: u32,
 }
 
 /// Fast linear interpolation resampling (e.g., 48kHz -> 16kHz)
@@ -220,10 +254,89 @@ enum MicPresetArg {
     Square4,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum RuntimeProfileArg {
+    Auto,
+    Orangepi,
+    M4,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RuntimeProfile {
+    OrangePi,
+    M4,
+    Generic,
+}
+
 enum ModelRuntime {
     Onnx(YamnetModel),
     #[cfg(feature = "rknn")]
     Rknn(RKNNRuntime),
+}
+
+fn detect_runtime_profile(requested: RuntimeProfileArg) -> RuntimeProfile {
+    match requested {
+        RuntimeProfileArg::Orangepi => RuntimeProfile::OrangePi,
+        RuntimeProfileArg::M4 => RuntimeProfile::M4,
+        RuntimeProfileArg::Auto => {
+            if cfg!(target_os = "linux") && std::env::consts::ARCH == "aarch64" {
+                let candidates = [
+                    "/proc/device-tree/model",
+                    "/sys/firmware/devicetree/base/model",
+                ];
+                for path in candidates {
+                    if let Ok(model) = std::fs::read_to_string(path) {
+                        let lower = model.to_lowercase();
+                        if lower.contains("orange pi")
+                            || lower.contains("rk3588")
+                            || lower.contains("rockchip")
+                        {
+                            return RuntimeProfile::OrangePi;
+                        }
+                    }
+                }
+            }
+            if cfg!(target_os = "macos") && std::env::consts::ARCH == "aarch64" {
+                return RuntimeProfile::M4;
+            }
+            RuntimeProfile::Generic
+        }
+    }
+}
+
+fn default_ort_threads(profile: RuntimeProfile, user_override: Option<usize>) -> usize {
+    if let Some(v) = user_override {
+        return v.max(1);
+    }
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    match profile {
+        RuntimeProfile::OrangePi => 2usize.min(avail).max(1),
+        RuntimeProfile::M4 => 6usize.min(avail).max(1),
+        RuntimeProfile::Generic => 4usize.min(avail).max(1),
+    }
+}
+
+fn default_capture_capacities(
+    profile: RuntimeProfile,
+    queue_override: Option<usize>,
+    pool_override: Option<usize>,
+) -> (usize, usize) {
+    let default_queue = match profile {
+        RuntimeProfile::OrangePi => 128,
+        RuntimeProfile::M4 => 64,
+        RuntimeProfile::Generic => 64,
+    };
+    let queue = queue_override.unwrap_or(default_queue).max(4);
+    let default_pool = match profile {
+        RuntimeProfile::OrangePi => queue.saturating_mul(3),
+        RuntimeProfile::M4 => queue.saturating_mul(2),
+        RuntimeProfile::Generic => queue.saturating_mul(2),
+    }
+    .max(8);
+    let pool = pool_override.unwrap_or(default_pool).max(queue);
+    (queue, pool)
 }
 
 impl ModelRuntime {
@@ -280,6 +393,206 @@ struct InterleavedRingBuffer {
 struct DoaSmoother {
     alpha: f32,
     state_xy: Option<(f32, f32)>,
+}
+
+#[derive(Clone, Copy)]
+struct LatencySample {
+    fft_ms: f32,
+    inference_ms: f32,
+    stage_ms: f32,
+    loop_ms: f32,
+    frame_period_ms: f32,
+}
+
+struct LatencyRecordInput<'a> {
+    frame_start: Instant,
+    frame_done: Instant,
+    backend: &'a str,
+    ok_beams: usize,
+    rms: f32,
+    total_fft: Duration,
+    total_inference: Duration,
+}
+
+struct LatencyDebug {
+    samples: VecDeque<LatencySample>,
+    window_cap: usize,
+    report_interval: Duration,
+    last_report: Instant,
+    last_frame_start: Option<Instant>,
+    start_time: Instant,
+    writer: Option<BufWriter<File>>,
+}
+
+impl LatencyDebug {
+    fn maybe_new(
+        enabled: bool,
+        log_path: Option<&str>,
+        report_interval_sec: f32,
+        window_cap: usize,
+    ) -> anyhow::Result<Option<Self>> {
+        if !enabled {
+            return Ok(None);
+        }
+
+        let mut writer = if let Some(path) = log_path {
+            let file = File::create(path).map_err(|err| {
+                anyhow::anyhow!("failed to create latency log file '{}': {}", path, err)
+            })?;
+            Some(BufWriter::new(file))
+        } else {
+            None
+        };
+
+        if let Some(w) = writer.as_mut() {
+            writeln!(
+                w,
+                "t_sec,backend,ok_beams,rms,fft_ms,inference_ms,stage_ms,loop_ms,frame_period_ms"
+            )
+            .map_err(|err| anyhow::anyhow!("failed to write latency CSV header: {}", err))?;
+            w.flush()
+                .map_err(|err| anyhow::anyhow!("failed to flush latency CSV header: {}", err))?;
+        }
+
+        let interval = Duration::from_secs_f32(report_interval_sec.clamp(0.1, 120.0));
+        let now = Instant::now();
+        Ok(Some(Self {
+            samples: VecDeque::with_capacity(window_cap.max(16)),
+            window_cap: window_cap.max(16),
+            report_interval: interval,
+            last_report: now,
+            last_frame_start: None,
+            start_time: now,
+            writer,
+        }))
+    }
+
+    fn record(&mut self, input: LatencyRecordInput<'_>) {
+        let fft_ms = input.total_fft.as_secs_f32() * 1000.0;
+        let inference_ms = input.total_inference.as_secs_f32() * 1000.0;
+        let stage_ms = fft_ms + inference_ms;
+        let loop_ms = input
+            .frame_done
+            .duration_since(input.frame_start)
+            .as_secs_f32()
+            * 1000.0;
+        let frame_period_ms = self
+            .last_frame_start
+            .map(|prev| input.frame_start.duration_since(prev).as_secs_f32() * 1000.0)
+            .unwrap_or(f32::NAN);
+        self.last_frame_start = Some(input.frame_start);
+
+        if self.samples.len() == self.window_cap {
+            let _ = self.samples.pop_front();
+        }
+        self.samples.push_back(LatencySample {
+            fft_ms,
+            inference_ms,
+            stage_ms,
+            loop_ms,
+            frame_period_ms,
+        });
+
+        if let Some(w) = self.writer.as_mut() {
+            let t_sec = input.frame_done.duration_since(self.start_time).as_secs_f32();
+            if let Err(err) = writeln!(
+                w,
+                "{:.3},{},{},{:.6},{:.3},{:.3},{:.3},{:.3},{:.3}",
+                t_sec,
+                input.backend,
+                input.ok_beams,
+                input.rms,
+                fft_ms,
+                inference_ms,
+                stage_ms,
+                loop_ms,
+                frame_period_ms
+            ) {
+                eprintln!(
+                    "Latency debug warning: disabling CSV logging after write failure: {}",
+                    err
+                );
+                self.writer = None;
+            }
+        }
+
+        self.maybe_report(input.frame_done);
+    }
+
+    fn maybe_report(&mut self, now: Instant) {
+        if now.duration_since(self.last_report) < self.report_interval {
+            return;
+        }
+        self.last_report = now;
+
+        let (fft_mean, fft_p50, fft_p95) = match self.stats(|s| s.fft_ms) {
+            Some(v) => v,
+            None => return,
+        };
+        let (inf_mean, inf_p50, inf_p95) = match self.stats(|s| s.inference_ms) {
+            Some(v) => v,
+            None => return,
+        };
+        let (stage_mean, stage_p50, stage_p95) = match self.stats(|s| s.stage_ms) {
+            Some(v) => v,
+            None => return,
+        };
+        let (loop_mean, loop_p50, loop_p95) = match self.stats(|s| s.loop_ms) {
+            Some(v) => v,
+            None => return,
+        };
+        let (period_mean, period_p50, period_p95) = self
+            .stats(|s| s.frame_period_ms)
+            .unwrap_or((f32::NAN, f32::NAN, f32::NAN));
+
+        eprintln!(
+            "Latency stats (n={}): fft ms mean/p50/p95={:.2}/{:.2}/{:.2} | inf ms mean/p50/p95={:.2}/{:.2}/{:.2} | stage ms mean/p50/p95={:.2}/{:.2}/{:.2} | loop ms mean/p50/p95={:.2}/{:.2}/{:.2} | frame_period ms mean/p50/p95={:.2}/{:.2}/{:.2}",
+            self.samples.len(),
+            fft_mean,
+            fft_p50,
+            fft_p95,
+            inf_mean,
+            inf_p50,
+            inf_p95,
+            stage_mean,
+            stage_p50,
+            stage_p95,
+            loop_mean,
+            loop_p50,
+            loop_p95,
+            period_mean,
+            period_p50,
+            period_p95
+        );
+
+        if let Some(w) = self.writer.as_mut() {
+            let _ = w.flush();
+        }
+    }
+
+    fn stats<F>(&self, map: F) -> Option<(f32, f32, f32)>
+    where
+        F: Fn(&LatencySample) -> f32,
+    {
+        let mut values: Vec<f32> = self
+            .samples
+            .iter()
+            .map(map)
+            .filter(|v| v.is_finite())
+            .collect();
+        if values.is_empty() {
+            return None;
+        }
+        values.sort_by(f32::total_cmp);
+        let len = values.len();
+        let mean = values.iter().sum::<f32>() / len as f32;
+        let p50 = values[len / 2];
+        let p95_idx = ((len as f32 * 0.95).ceil() as usize)
+            .saturating_sub(1)
+            .min(len.saturating_sub(1));
+        let p95 = values[p95_idx];
+        Some((mean, p50, p95))
+    }
 }
 
 impl DoaSmoother {
@@ -677,13 +990,16 @@ fn main() -> anyhow::Result<()> {
     let r = running.clone();
     ctrlc::set_handler(move || r.store(false, Ordering::SeqCst))?;
 
-    let ort_threads = args.ort_threads.unwrap_or_else(|| {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(4)
-    });
+    let runtime_profile = detect_runtime_profile(args.runtime_profile);
+    let ort_threads = default_ort_threads(runtime_profile, args.ort_threads);
+    let (capture_queue_capacity, capture_pool_capacity) = default_capture_capacities(
+        runtime_profile,
+        args.capture_queue_capacity,
+        args.capture_pool_capacity,
+    );
 
+    #[allow(unused_variables)]
+    let backend_auto = matches!(args.backend, BackendArg::Auto);
     let mut model = match args.backend {
         BackendArg::Onnx => ModelRuntime::Onnx(YamnetModel::new(&args.model, ort_threads)?),
         BackendArg::Auto => {
@@ -786,7 +1102,23 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
             args.input_gain
         );
     }
+    if args.backend_fallback_threshold == 0 {
+        anyhow::bail!("--backend-fallback-threshold must be >= 1");
+    }
+    if args.latency_report_sec <= 0.0 {
+        anyhow::bail!("--latency-report-sec must be > 0.0");
+    }
+    if args.latency_report_window == 0 {
+        anyhow::bail!("--latency-report-window must be >= 1");
+    }
     let input_gain = args.input_gain;
+    let latency_enabled = args.profile || args.latency_log_file.is_some();
+    let mut latency_debug = LatencyDebug::maybe_new(
+        latency_enabled,
+        args.latency_log_file.as_deref(),
+        args.latency_report_sec,
+        args.latency_report_window,
+    )?;
 
     // If we're doing spatial processing (multi-channel) and the user didn't pin an input device,
     // prefer UMA-16 by name when present (common deployment target), otherwise fall back to default.
@@ -798,14 +1130,17 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
             ));
 
     // Initialize audio. If spatial is requested, also enable interleaved capture.
-    let capture = AudioCapture::with_device_and_channel_mode_and_interleaved_prefer_and_gain(
-        64,
+    let capture =
+        AudioCapture::with_device_and_channel_mode_and_interleaved_prefer_and_gain_with_capacities(
+        capture_queue_capacity,
         channel_mode,
         args.input_device.as_deref(),
         if want_spatial { Some(args.spatial_channels) } else { None },
         prefer_uma16,
         input_gain,
         if want_spatial { Some(args.spatial_channels) } else { None },
+        Some(capture_queue_capacity),
+        Some(capture_pool_capacity),
     )
     .map_err(|err| {
         // Provide a more actionable error on macOS where CoreAudio errors can be vague.
@@ -929,18 +1264,25 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     }
 
     println!(
-        "Startup summary: backend={} device='{}' capture={}ch@{}Hz spatial(requested/resolved)={}/{} strict_startup={} input_gain={:.2}",
+        "Startup summary: backend={} profile={:?} device='{}' capture={}ch@{}Hz spatial(requested/resolved)={}/{} strict_startup={} input_gain={:.2} queue_cap={} pool_cap={} fallback_threshold={}",
         model.backend_name(),
+        runtime_profile,
         device_name,
         channels,
         device_rate,
         args.spatial_channels,
         spatial_channels,
         strict_startup,
-        input_gain
+        input_gain,
+        capture_queue_capacity,
+        capture_pool_capacity,
+        args.backend_fallback_threshold
     );
     if !startup_fallbacks.is_empty() {
         println!("Startup fallbacks: {}", startup_fallbacks.join(", "));
+    }
+    if let Some(path) = args.latency_log_file.as_deref() {
+        println!("Latency CSV logging: {}", path);
     }
 
     let startup_rms = run_startup_silence_check(
@@ -962,6 +1304,17 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     let mut last_no_audio_warn = Instant::now();
     let mut low_rms_streak = 0u32;
     let mut last_low_rms_warn = Instant::now();
+    let mut last_runtime_stats_log = Instant::now();
+    let mut onnx_inference_failures = 0u64;
+    #[allow(unused_mut)]
+    let mut rknn_inference_failures = 0u64;
+    #[allow(unused_mut)]
+    let mut backend_fallbacks = 0u64;
+    #[allow(unused_mut, unused_variables)]
+    let mut consecutive_rknn_failures = 0u32;
+    let mut last_inference_error_log = Instant::now() - Duration::from_secs(60);
+    let mut last_successful_inference = Instant::now();
+    let mut missing_embeddings_once = false;
     let min_rms = args.min_rms.max(0.0);
     let mut doa_smoother = DoaSmoother::new(args.doa_smooth_alpha);
 
@@ -999,29 +1352,44 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         if received_any {
             last_audio_rx = Instant::now();
         }
-        // Periodically check for dropped audio samples (queue overflow)
         frame_counter += 1;
-        if frame_counter % 100 == 0 {
-            let dropped = capture.take_dropped_samples();
-            if dropped > 0 {
-                eprintln!(
-                    "⚠ Warning: Dropped {} audio samples in last 100 frames",
-                    dropped
-                );
-                eprintln!(
-                    "   Consider: reducing --hop-sec, lowering --ort-threads, or increasing capture queue capacity"
-                );
-                if dropped >= (device_chunk as u64).saturating_mul(4) {
-                    eprintln!(
-                        "   Drop spike detected (>{} samples): audio callback is likely outrunning processing",
-                        (device_chunk as u64).saturating_mul(4)
-                    );
-                }
-            }
-        }
 
         let now = Instant::now();
         let available = audio_ring.len();
+
+        if now.duration_since(last_runtime_stats_log) >= Duration::from_secs(5) {
+            let dropped_mono = capture.take_dropped_mono_samples();
+            let dropped_interleaved = capture.take_dropped_interleaved_samples();
+            if dropped_mono > 0
+                || dropped_interleaved > 0
+                || onnx_inference_failures > 0
+                || rknn_inference_failures > 0
+                || backend_fallbacks > 0
+            {
+                eprintln!(
+                    "Runtime stats: dropped_mono={} dropped_interleaved={} onnx_failures={} rknn_failures={} fallbacks={} last_success_age={:.1}s",
+                    dropped_mono,
+                    dropped_interleaved,
+                    onnx_inference_failures,
+                    rknn_inference_failures,
+                    backend_fallbacks,
+                    now.duration_since(last_successful_inference).as_secs_f32(),
+                );
+            }
+            if dropped_mono >= (device_chunk as u64).saturating_mul(4) {
+                eprintln!(
+                    "⚠ Mono drop spike detected (>{} samples): callback may be outrunning processing",
+                    (device_chunk as u64).saturating_mul(4)
+                );
+            }
+            if dropped_interleaved >= (device_chunk as u64).saturating_mul(4) {
+                eprintln!(
+                    "⚠ Interleaved drop spike detected (>{} samples): callback may be outrunning processing",
+                    (device_chunk as u64).saturating_mul(4)
+                );
+            }
+            last_runtime_stats_log = now;
+        }
 
         if now.duration_since(last_audio_rx) > Duration::from_secs(2)
             && now.duration_since(last_no_audio_warn) > Duration::from_secs(5)
@@ -1034,6 +1402,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         }
 
         if available >= device_chunk && now >= next_process {
+            let frame_start = now;
             audio_ring.latest_into(device_chunk, &mut latest_device_audio);
             let device_audio = latest_device_audio.as_slice();
             let rms = compute_rms(device_audio);
@@ -1049,179 +1418,248 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 fused_scores.clear();
                 fused_custom_probs.fill(None);
                 let mut ok_beams = 0usize;
-                let mut missing_embeddings_once = false;
                 let mut doa_deg: Option<f32> = None;
+                #[allow(unused_mut)]
+                let mut fallback_requested = false;
 
                 let mut total_fft_time = Duration::default();
                 let mut total_inference_time = Duration::default();
 
-                let mut infer_on_16k = |beam_samples_16k: &[f32]| {
-                    let spec = if args.profile {
-                        let t_fft_start = Instant::now();
-                        let spec = feature_extractor.compute_log_mel_spectrogram(beam_samples_16k);
-                        total_fft_time += t_fft_start.elapsed();
-                        spec
-                    } else {
-                        feature_extractor.compute_log_mel_spectrogram(beam_samples_16k)
-                    };
+                {
+                    let mut infer_on_16k = |beam_samples_16k: &[f32]| {
+                        let spec = if latency_enabled {
+                            let t_fft_start = Instant::now();
+                            let spec =
+                                feature_extractor.compute_log_mel_spectrogram(beam_samples_16k);
+                            total_fft_time += t_fft_start.elapsed();
+                            spec
+                        } else {
+                            feature_extractor.compute_log_mel_spectrogram(beam_samples_16k)
+                        };
 
-                    let t_inf_start = if args.profile {
-                        Some(Instant::now())
-                    } else {
-                        None
-                    };
+                        let t_inf_start = if latency_enabled {
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
 
-                    match &mut model {
-                        ModelRuntime::Onnx(onnx_model) => {
-                            if let Ok(pred_view) = onnx_model.predict_with_embeddings(spec) {
-                                if fused_scores.len() != pred_view.scores.len() {
-                                    fused_scores.clear();
-                                    fused_scores.resize(pred_view.scores.len(), 0.0);
-                                }
+                        match &mut model {
+                            ModelRuntime::Onnx(onnx_model) => {
+                                match onnx_model.predict_with_embeddings(spec) {
+                                    Ok(pred_view) => {
+                                        last_successful_inference = Instant::now();
+                                        if fused_scores.len() != pred_view.scores.len() {
+                                            fused_scores.clear();
+                                            fused_scores.resize(pred_view.scores.len(), 0.0);
+                                        }
 
-                                for (dst, src) in
-                                    fused_scores.iter_mut().zip(pred_view.scores.iter())
-                                {
-                                    if *src > *dst {
-                                        *dst = *src;
-                                    }
-                                }
+                                        for (dst, src) in
+                                            fused_scores.iter_mut().zip(pred_view.scores.iter())
+                                        {
+                                            if *src > *dst {
+                                                *dst = *src;
+                                            }
+                                        }
 
-                                if !custom_heads.is_empty() {
-                                    match pred_view.embeddings {
-                                        Some(embeddings) => {
-                                            for (idx, runtime) in
-                                                custom_heads.iter_mut().enumerate()
-                                            {
-                                                if !runtime.enabled {
-                                                    continue;
-                                                }
-                                                match runtime.head.score_prob(embeddings) {
-                                                    Ok(mut prob) => {
-                                                        // Optionally OR-in specific base YAMNet class scores (e.g., stomach rumble)
-                                                        // into the head probability. This lets a head be "embedding-trained" while
-                                                        // still hard-linking to a few canonical YAMNet classes.
-                                                        if !runtime
-                                                            .head
-                                                            .extra_yamnet_class_ids()
-                                                            .is_empty()
-                                                        {
-                                                            let mut extra = 0.0f32;
-                                                            for &class_id in runtime
-                                                                .head
-                                                                .extra_yamnet_class_ids()
-                                                            {
-                                                                if let Some(&score) =
-                                                                    pred_view.scores.get(class_id)
-                                                                {
-                                                                    extra = extra.max(score);
-                                                                }
-                                                            }
-                                                            prob = prob.max(extra);
+                                        if !custom_heads.is_empty() {
+                                            match pred_view.embeddings {
+                                                Some(embeddings) => {
+                                                    for (idx, runtime) in
+                                                        custom_heads.iter_mut().enumerate()
+                                                    {
+                                                        if !runtime.enabled {
+                                                            continue;
                                                         }
-                                                        fused_custom_probs[idx] =
-                                                            Some(match fused_custom_probs[idx] {
-                                                                Some(prev) => prev.max(prob),
-                                                                None => prob,
-                                                            });
+                                                        match runtime.head.score_prob(embeddings) {
+                                                            Ok(mut prob) => {
+                                                                // Optionally OR-in specific base YAMNet class scores (e.g., stomach rumble)
+                                                                // into the head probability. This lets a head be "embedding-trained" while
+                                                                // still hard-linking to a few canonical YAMNet classes.
+                                                                if !runtime
+                                                                    .head
+                                                                    .extra_yamnet_class_ids()
+                                                                    .is_empty()
+                                                                {
+                                                                    let mut extra = 0.0f32;
+                                                                    for &class_id in runtime
+                                                                        .head
+                                                                        .extra_yamnet_class_ids()
+                                                                    {
+                                                                        if let Some(&score) =
+                                                                            pred_view
+                                                                                .scores
+                                                                                .get(class_id)
+                                                                        {
+                                                                            extra =
+                                                                                extra.max(score);
+                                                                        }
+                                                                    }
+                                                                    prob = prob.max(extra);
+                                                                }
+                                                                fused_custom_probs[idx] =
+                                                                    Some(match fused_custom_probs
+                                                                        [idx]
+                                                                    {
+                                                                        Some(prev) => {
+                                                                            prev.max(prob)
+                                                                        }
+                                                                        None => prob,
+                                                                    });
+                                                            }
+                                                            Err(err) => {
+                                                                eprintln!(
+                                                                    "Disabling custom head '{}': {}",
+                                                                    runtime.head.positive_label(),
+                                                                    err
+                                                                );
+                                                                runtime.enabled = false;
+                                                            }
+                                                        }
                                                     }
-                                                    Err(err) => {
+                                                }
+                                                None => {
+                                                    if !missing_embeddings_once {
                                                         eprintln!(
-                                                            "Disabling custom head '{}': {}",
-                                                            runtime.head.positive_label(),
-                                                            err
+                                                            "Disabling all custom heads: model output missing embeddings"
                                                         );
+                                                        missing_embeddings_once = true;
+                                                    }
+                                                    for runtime in &mut custom_heads {
                                                         runtime.enabled = false;
                                                     }
                                                 }
                                             }
                                         }
-                                        None => {
-                                            if !missing_embeddings_once {
-                                                eprintln!(
-                                                    "Disabling all custom heads: model output missing embeddings"
-                                                );
-                                                missing_embeddings_once = true;
-                                            }
-                                            for runtime in &mut custom_heads {
-                                                runtime.enabled = false;
-                                            }
+
+                                        ok_beams += 1;
+                                    }
+                                    Err(err) => {
+                                        onnx_inference_failures =
+                                            onnx_inference_failures.saturating_add(1);
+                                        if Instant::now().duration_since(last_inference_error_log)
+                                            >= Duration::from_secs(5)
+                                        {
+                                            eprintln!("ONNX inference error: {}", err);
+                                            last_inference_error_log = Instant::now();
                                         }
                                     }
                                 }
-
-                                ok_beams += 1;
                             }
-                        }
-                        #[cfg(feature = "rknn")]
-                        ModelRuntime::Rknn(rknn_model) => {
-                            if let Ok(scores) = rknn_model.predict(spec) {
-                                if fused_scores.len() != scores.len() {
-                                    fused_scores.clear();
-                                    fused_scores.resize(scores.len(), 0.0);
-                                }
+                            #[cfg(feature = "rknn")]
+                            ModelRuntime::Rknn(rknn_model) => {
+                                match rknn_model.predict(spec) {
+                                    Ok(scores) => {
+                                        last_successful_inference = Instant::now();
+                                        consecutive_rknn_failures = 0;
+                                        if fused_scores.len() != scores.len() {
+                                            fused_scores.clear();
+                                            fused_scores.resize(scores.len(), 0.0);
+                                        }
 
-                                for (dst, src) in fused_scores.iter_mut().zip(scores.iter()) {
-                                    if *src > *dst {
-                                        *dst = *src;
+                                        for (dst, src) in fused_scores.iter_mut().zip(scores.iter())
+                                        {
+                                            if *src > *dst {
+                                                *dst = *src;
+                                            }
+                                        }
+                                        ok_beams += 1;
+                                    }
+                                    Err(err) => {
+                                        rknn_inference_failures =
+                                            rknn_inference_failures.saturating_add(1);
+                                        consecutive_rknn_failures =
+                                            consecutive_rknn_failures.saturating_add(1);
+                                        if Instant::now().duration_since(last_inference_error_log)
+                                            >= Duration::from_secs(5)
+                                        {
+                                            eprintln!("RKNN inference error: {}", err);
+                                            last_inference_error_log = Instant::now();
+                                        }
+                                        if backend_auto
+                                            && consecutive_rknn_failures
+                                                >= args.backend_fallback_threshold
+                                        {
+                                            fallback_requested = true;
+                                        }
                                     }
                                 }
-                                ok_beams += 1;
+                            }
+                        }
+
+                        if let Some(t0) = t_inf_start {
+                            total_inference_time += t0.elapsed();
+                        }
+                    };
+
+                    let spatial_ready = spatial_enabled
+                        && spatial_ring
+                            .as_ref()
+                            .is_some_and(|r| r.len_frames() >= device_chunk);
+
+                    if spatial_ready {
+                        let ring = spatial_ring.as_ref().expect("spatial_ring must exist");
+                        ring.latest_into_frames(device_chunk, &mut latest_interleaved);
+
+                        // Convert to planar [ch][t] for the spatial scaffold.
+                        planar_channels.resize(device_chunk * spatial_channels, 0.0);
+                        for t in 0..device_chunk {
+                            let base = t * spatial_channels;
+                            for ch in 0..spatial_channels {
+                                planar_channels[ch * device_chunk + t] =
+                                    latest_interleaved[base + ch];
+                            }
+                        }
+
+                        let mut channel_views: SmallVec<[&[f32]; 16]> = SmallVec::new();
+                        for geom_ch in 0..spatial_channels {
+                            let audio_ch = spatial_channel_map
+                                .get(geom_ch)
+                                .copied()
+                                .unwrap_or(geom_ch)
+                                .min(spatial_channels.saturating_sub(1));
+                            channel_views.push(
+                                &planar_channels
+                                    [audio_ch * device_chunk..(audio_ch + 1) * device_chunk],
+                            );
+                        }
+
+                        doa_deg = spatial.process_multichannel(
+                            &channel_views,
+                            |_beam_id, _steer_deg, beam_device| {
+                                let beam_16k = resampler.process(beam_device, &mut resampled_buf);
+                                infer_on_16k(beam_16k);
+                            },
+                        );
+                        if let Some(raw) = doa_deg {
+                            let smoothed = doa_smoother.update_deg(raw);
+                            doa_deg = Some(normalize_angle_deg(smoothed + args.doa_offset_deg));
+                        }
+                    } else {
+                        // Fallback: single mono inference (no duplicate work across beams).
+                        let audio_16k = resampler.process(device_audio, &mut resampled_buf);
+                        infer_on_16k(audio_16k);
+                    }
+                }
+
+                if fallback_requested {
+                    #[cfg(feature = "rknn")]
+                    {
+                        eprintln!(
+                            "RKNN unhealthy ({} consecutive failures). Attempting fallback to ONNX...",
+                            consecutive_rknn_failures
+                        );
+                        match YamnetModel::new(&args.model, ort_threads) {
+                            Ok(onnx_model) => {
+                                model = ModelRuntime::Onnx(onnx_model);
+                                backend_fallbacks = backend_fallbacks.saturating_add(1);
+                                consecutive_rknn_failures = 0;
+                                eprintln!("Backend fallback complete: using ONNX.");
+                            }
+                            Err(err) => {
+                                eprintln!("Backend fallback failed: could not initialize ONNX ({err})");
                             }
                         }
                     }
-
-                    if let Some(t0) = t_inf_start {
-                        total_inference_time += t0.elapsed();
-                    }
-                };
-
-                let spatial_ready = spatial_enabled
-                    && spatial_ring
-                        .as_ref()
-                        .is_some_and(|r| r.len_frames() >= device_chunk);
-
-                if spatial_ready {
-                    let ring = spatial_ring.as_ref().expect("spatial_ring must exist");
-                    ring.latest_into_frames(device_chunk, &mut latest_interleaved);
-
-                    // Convert to planar [ch][t] for the spatial scaffold.
-                    planar_channels.resize(device_chunk * spatial_channels, 0.0);
-                    for t in 0..device_chunk {
-                        let base = t * spatial_channels;
-                        for ch in 0..spatial_channels {
-                            planar_channels[ch * device_chunk + t] = latest_interleaved[base + ch];
-                        }
-                    }
-
-                    let mut channel_views: Vec<&[f32]> = Vec::with_capacity(spatial_channels);
-                    for geom_ch in 0..spatial_channels {
-                        let audio_ch = spatial_channel_map
-                            .get(geom_ch)
-                            .copied()
-                            .unwrap_or(geom_ch)
-                            .min(spatial_channels.saturating_sub(1));
-                        channel_views.push(
-                            &planar_channels
-                                [audio_ch * device_chunk..(audio_ch + 1) * device_chunk],
-                        );
-                    }
-
-                    doa_deg = spatial.process_multichannel(
-                        &channel_views,
-                        |_beam_id, _steer_deg, beam_device| {
-                            let beam_16k = resampler.process(beam_device, &mut resampled_buf);
-                            infer_on_16k(beam_16k);
-                        },
-                    );
-                    if let Some(raw) = doa_deg {
-                        let smoothed = doa_smoother.update_deg(raw);
-                        doa_deg = Some(normalize_angle_deg(smoothed + args.doa_offset_deg));
-                    }
-                } else {
-                    // Fallback: single mono inference (no duplicate work across beams).
-                    let audio_16k = resampler.process(device_audio, &mut resampled_buf);
-                    infer_on_16k(audio_16k);
                 }
 
                 if ok_beams > 0 {
@@ -1278,6 +1716,18 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 } else {
                     eprintln!("Inference warning: no beam produced a valid prediction");
                 }
+
+                if let Some(debug) = latency_debug.as_mut() {
+                    debug.record(LatencyRecordInput {
+                        frame_start,
+                        frame_done: Instant::now(),
+                        backend: model.backend_name(),
+                        ok_beams,
+                        rms,
+                        total_fft: total_fft_time,
+                        total_inference: total_inference_time,
+                    });
+                }
             } else {
                 low_rms_streak = low_rms_streak.saturating_add(1);
                 if low_rms_streak >= 25
@@ -1291,7 +1741,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 }
             }
 
-            if rms < min_rms && frame_counter % 20 == 0 {
+            if rms < min_rms && frame_counter.is_multiple_of(20) {
                 // Throttle: print roughly once every ~20 loops when skipping inference.
                 eprintln!(
                     "Audio RMS {:.5} below --min-rms {:.5}; skipping inference",

@@ -44,7 +44,8 @@ pub struct AudioCapture {
     pub buffer_queue: Arc<ArrayQueue<Vec<f32>>>,
     /// Optional interleaved multi-channel capture queue (frame-major, channel-minor).
     pub interleaved_queue: Option<Arc<ArrayQueue<Vec<f32>>>>,
-    dropped_samples: Arc<AtomicU64>,
+    dropped_mono_samples: Arc<AtomicU64>,
+    dropped_interleaved_samples: Arc<AtomicU64>,
     pub actual_sample_rate: u32,
     pub actual_channels: u16,
     /// Number of channels stored in `interleaved_queue` (0 when disabled).
@@ -52,6 +53,20 @@ pub struct AudioCapture {
     pub device_name: String,
     buffer_pool: Arc<ArrayQueue<Vec<f32>>>,
     interleaved_pool: Option<Arc<ArrayQueue<Vec<f32>>>>,
+}
+
+struct CallbackContext {
+    channel_mode: ChannelMode,
+    channel_count: usize,
+    queue: Arc<ArrayQueue<Vec<f32>>>,
+    queue_pool: Arc<ArrayQueue<Vec<f32>>>,
+    interleaved_queue: Option<Arc<ArrayQueue<Vec<f32>>>>,
+    interleaved_pool: Option<Arc<ArrayQueue<Vec<f32>>>>,
+    interleaved_channels: usize,
+    input_gain: f32,
+    dropped_mono_samples: Arc<AtomicU64>,
+    dropped_interleaved_samples: Arc<AtomicU64>,
+    auto_energy: Vec<f32>,
 }
 
 impl AudioCapture {
@@ -170,7 +185,7 @@ impl AudioCapture {
         interleaved_channels_limit: Option<usize>,
         prefer_uma16: bool,
     ) -> Result<Self> {
-        Self::with_device_and_channel_mode_and_interleaved_prefer_and_gain(
+        Self::with_device_and_channel_mode_and_interleaved_prefer_and_gain_with_capacities(
             buffer_size,
             channel_mode,
             device_query,
@@ -178,6 +193,8 @@ impl AudioCapture {
             prefer_uma16,
             1.0,
             interleaved_channels_limit,
+            None,
+            None,
         )
     }
 
@@ -189,6 +206,31 @@ impl AudioCapture {
         prefer_uma16: bool,
         input_gain: f32,
         desired_min_channels: Option<usize>,
+    ) -> Result<Self> {
+        Self::with_device_and_channel_mode_and_interleaved_prefer_and_gain_with_capacities(
+            buffer_size,
+            channel_mode,
+            device_query,
+            interleaved_channels_limit,
+            prefer_uma16,
+            input_gain,
+            desired_min_channels,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_device_and_channel_mode_and_interleaved_prefer_and_gain_with_capacities(
+        buffer_size: usize,
+        channel_mode: ChannelMode,
+        device_query: Option<&str>,
+        interleaved_channels_limit: Option<usize>,
+        prefer_uma16: bool,
+        input_gain: f32,
+        desired_min_channels: Option<usize>,
+        queue_capacity_override: Option<usize>,
+        pool_capacity_override: Option<usize>,
     ) -> Result<Self> {
         let host = cpal::default_host();
         let desired_channels = desired_min_channels
@@ -218,8 +260,10 @@ impl AudioCapture {
             buffer_size: cpal::BufferSize::Default,
         };
 
-        let queue_capacity = buffer_size.max(4);
-        let pool_capacity = queue_capacity.saturating_mul(2).max(8);
+        let queue_capacity = queue_capacity_override.unwrap_or(buffer_size).max(4);
+        let pool_capacity = pool_capacity_override
+            .unwrap_or_else(|| queue_capacity.saturating_mul(2))
+            .max(8);
 
         let queue = Arc::new(ArrayQueue::new(queue_capacity));
         let queue_pool = Arc::new(ArrayQueue::new(pool_capacity));
@@ -238,7 +282,8 @@ impl AudioCapture {
                 (None, None, 0u16)
             };
 
-        let dropped_samples = Arc::new(AtomicU64::new(0));
+        let dropped_mono_samples = Arc::new(AtomicU64::new(0));
+        let dropped_interleaved_samples = Arc::new(AtomicU64::new(0));
         let ch_count = channels as usize;
         let gain = sanitize_input_gain(input_gain);
 
@@ -246,106 +291,138 @@ impl AudioCapture {
             SampleFormat::F32 => build_input_stream::<f32>(
                 &device,
                 &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                queue_pool.clone(),
-                interleaved_queue.clone(),
-                interleaved_pool.clone(),
-                interleaved_channels as usize,
-                gain,
-                dropped_samples.clone(),
+                CallbackContext {
+                    channel_mode,
+                    channel_count: ch_count,
+                    queue: queue.clone(),
+                    queue_pool: queue_pool.clone(),
+                    interleaved_queue: interleaved_queue.clone(),
+                    interleaved_pool: interleaved_pool.clone(),
+                    interleaved_channels: interleaved_channels as usize,
+                    input_gain: gain,
+                    dropped_mono_samples: dropped_mono_samples.clone(),
+                    dropped_interleaved_samples: dropped_interleaved_samples.clone(),
+                    auto_energy: vec![0.0; ch_count.max(1)],
+                },
             )?,
             SampleFormat::I16 => build_input_stream::<i16>(
                 &device,
                 &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                queue_pool.clone(),
-                interleaved_queue.clone(),
-                interleaved_pool.clone(),
-                interleaved_channels as usize,
-                gain,
-                dropped_samples.clone(),
+                CallbackContext {
+                    channel_mode,
+                    channel_count: ch_count,
+                    queue: queue.clone(),
+                    queue_pool: queue_pool.clone(),
+                    interleaved_queue: interleaved_queue.clone(),
+                    interleaved_pool: interleaved_pool.clone(),
+                    interleaved_channels: interleaved_channels as usize,
+                    input_gain: gain,
+                    dropped_mono_samples: dropped_mono_samples.clone(),
+                    dropped_interleaved_samples: dropped_interleaved_samples.clone(),
+                    auto_energy: vec![0.0; ch_count.max(1)],
+                },
             )?,
             SampleFormat::U16 => build_input_stream::<u16>(
                 &device,
                 &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                queue_pool.clone(),
-                interleaved_queue.clone(),
-                interleaved_pool.clone(),
-                interleaved_channels as usize,
-                gain,
-                dropped_samples.clone(),
+                CallbackContext {
+                    channel_mode,
+                    channel_count: ch_count,
+                    queue: queue.clone(),
+                    queue_pool: queue_pool.clone(),
+                    interleaved_queue: interleaved_queue.clone(),
+                    interleaved_pool: interleaved_pool.clone(),
+                    interleaved_channels: interleaved_channels as usize,
+                    input_gain: gain,
+                    dropped_mono_samples: dropped_mono_samples.clone(),
+                    dropped_interleaved_samples: dropped_interleaved_samples.clone(),
+                    auto_energy: vec![0.0; ch_count.max(1)],
+                },
             )?,
             SampleFormat::I8 => build_input_stream::<i8>(
                 &device,
                 &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                queue_pool.clone(),
-                interleaved_queue.clone(),
-                interleaved_pool.clone(),
-                interleaved_channels as usize,
-                gain,
-                dropped_samples.clone(),
+                CallbackContext {
+                    channel_mode,
+                    channel_count: ch_count,
+                    queue: queue.clone(),
+                    queue_pool: queue_pool.clone(),
+                    interleaved_queue: interleaved_queue.clone(),
+                    interleaved_pool: interleaved_pool.clone(),
+                    interleaved_channels: interleaved_channels as usize,
+                    input_gain: gain,
+                    dropped_mono_samples: dropped_mono_samples.clone(),
+                    dropped_interleaved_samples: dropped_interleaved_samples.clone(),
+                    auto_energy: vec![0.0; ch_count.max(1)],
+                },
             )?,
             SampleFormat::U8 => build_input_stream::<u8>(
                 &device,
                 &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                queue_pool.clone(),
-                interleaved_queue.clone(),
-                interleaved_pool.clone(),
-                interleaved_channels as usize,
-                gain,
-                dropped_samples.clone(),
+                CallbackContext {
+                    channel_mode,
+                    channel_count: ch_count,
+                    queue: queue.clone(),
+                    queue_pool: queue_pool.clone(),
+                    interleaved_queue: interleaved_queue.clone(),
+                    interleaved_pool: interleaved_pool.clone(),
+                    interleaved_channels: interleaved_channels as usize,
+                    input_gain: gain,
+                    dropped_mono_samples: dropped_mono_samples.clone(),
+                    dropped_interleaved_samples: dropped_interleaved_samples.clone(),
+                    auto_energy: vec![0.0; ch_count.max(1)],
+                },
             )?,
             SampleFormat::I32 => build_input_stream::<i32>(
                 &device,
                 &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                queue_pool.clone(),
-                interleaved_queue.clone(),
-                interleaved_pool.clone(),
-                interleaved_channels as usize,
-                gain,
-                dropped_samples.clone(),
+                CallbackContext {
+                    channel_mode,
+                    channel_count: ch_count,
+                    queue: queue.clone(),
+                    queue_pool: queue_pool.clone(),
+                    interleaved_queue: interleaved_queue.clone(),
+                    interleaved_pool: interleaved_pool.clone(),
+                    interleaved_channels: interleaved_channels as usize,
+                    input_gain: gain,
+                    dropped_mono_samples: dropped_mono_samples.clone(),
+                    dropped_interleaved_samples: dropped_interleaved_samples.clone(),
+                    auto_energy: vec![0.0; ch_count.max(1)],
+                },
             )?,
             SampleFormat::U32 => build_input_stream::<u32>(
                 &device,
                 &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                queue_pool.clone(),
-                interleaved_queue.clone(),
-                interleaved_pool.clone(),
-                interleaved_channels as usize,
-                gain,
-                dropped_samples.clone(),
+                CallbackContext {
+                    channel_mode,
+                    channel_count: ch_count,
+                    queue: queue.clone(),
+                    queue_pool: queue_pool.clone(),
+                    interleaved_queue: interleaved_queue.clone(),
+                    interleaved_pool: interleaved_pool.clone(),
+                    interleaved_channels: interleaved_channels as usize,
+                    input_gain: gain,
+                    dropped_mono_samples: dropped_mono_samples.clone(),
+                    dropped_interleaved_samples: dropped_interleaved_samples.clone(),
+                    auto_energy: vec![0.0; ch_count.max(1)],
+                },
             )?,
             SampleFormat::F64 => build_input_stream::<f64>(
                 &device,
                 &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                queue_pool.clone(),
-                interleaved_queue.clone(),
-                interleaved_pool.clone(),
-                interleaved_channels as usize,
-                gain,
-                dropped_samples.clone(),
+                CallbackContext {
+                    channel_mode,
+                    channel_count: ch_count,
+                    queue: queue.clone(),
+                    queue_pool: queue_pool.clone(),
+                    interleaved_queue: interleaved_queue.clone(),
+                    interleaved_pool: interleaved_pool.clone(),
+                    interleaved_channels: interleaved_channels as usize,
+                    input_gain: gain,
+                    dropped_mono_samples: dropped_mono_samples.clone(),
+                    dropped_interleaved_samples: dropped_interleaved_samples.clone(),
+                    auto_energy: vec![0.0; ch_count.max(1)],
+                },
             )?,
             other => anyhow::bail!("Unsupported input sample format: {other}"),
         };
@@ -356,7 +433,8 @@ impl AudioCapture {
             stream,
             buffer_queue: queue,
             interleaved_queue,
-            dropped_samples,
+            dropped_mono_samples,
+            dropped_interleaved_samples,
             actual_sample_rate: sample_rate,
             actual_channels: channels,
             interleaved_channels,
@@ -367,7 +445,15 @@ impl AudioCapture {
     }
 
     pub fn take_dropped_samples(&self) -> u64 {
-        self.dropped_samples.swap(0, Ordering::Relaxed)
+        self.take_dropped_mono_samples() + self.take_dropped_interleaved_samples()
+    }
+
+    pub fn take_dropped_mono_samples(&self) -> u64 {
+        self.dropped_mono_samples.swap(0, Ordering::Relaxed)
+    }
+
+    pub fn take_dropped_interleaved_samples(&self) -> u64 {
+        self.dropped_interleaved_samples.swap(0, Ordering::Relaxed)
     }
 
     pub fn recycle_mono_chunk(&self, chunk: Vec<f32>) {
@@ -519,15 +605,7 @@ fn pick_input_device(host: &cpal::Host, query: &str) -> Result<cpal::Device> {
 fn build_input_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
-    channel_mode: ChannelMode,
-    channel_count: usize,
-    queue: Arc<ArrayQueue<Vec<f32>>>,
-    queue_pool: Arc<ArrayQueue<Vec<f32>>>,
-    interleaved_queue: Option<Arc<ArrayQueue<Vec<f32>>>>,
-    interleaved_pool: Option<Arc<ArrayQueue<Vec<f32>>>>,
-    interleaved_channels: usize,
-    input_gain: f32,
-    dropped_samples: Arc<AtomicU64>,
+    mut callback_ctx: CallbackContext,
 ) -> Result<cpal::Stream>
 where
     T: Sample + SizedSample,
@@ -536,18 +614,7 @@ where
     let stream = device.build_input_stream(
         config,
         move |data: &[T], _: &_| {
-            process_input_data::<T>(
-                data,
-                channel_mode,
-                channel_count,
-                &queue,
-                &queue_pool,
-                interleaved_queue.as_deref(),
-                interleaved_pool.as_deref(),
-                interleaved_channels,
-                input_gain,
-                &dropped_samples,
-            );
+            process_input_data::<T>(data, &mut callback_ctx);
         },
         |err| eprintln!("Audio error: {err}"),
         None,
@@ -558,40 +625,37 @@ where
 
 fn process_input_data<T>(
     data: &[T],
-    channel_mode: ChannelMode,
-    channel_count: usize,
-    queue: &ArrayQueue<Vec<f32>>,
-    queue_pool: &ArrayQueue<Vec<f32>>,
-    interleaved_queue: Option<&ArrayQueue<Vec<f32>>>,
-    interleaved_pool: Option<&ArrayQueue<Vec<f32>>>,
-    interleaved_channels: usize,
-    input_gain: f32,
-    dropped_samples: &AtomicU64,
+    ctx: &mut CallbackContext,
 ) where
     T: Sample,
     f32: FromSample<T>,
 {
+    let channel_count = ctx.channel_count;
     let frame_count = data.len() / channel_count.max(1);
     if frame_count == 0 {
         return;
     }
 
-    let gain = sanitize_input_gain(input_gain);
-    let maybe_interleaved_queue_pool = interleaved_queue.zip(interleaved_pool);
-    let want_interleaved = maybe_interleaved_queue_pool.is_some() && interleaved_channels > 0;
+    let gain = ctx.input_gain;
+    let maybe_interleaved_queue_pool = ctx
+        .interleaved_queue
+        .as_deref()
+        .zip(ctx.interleaved_pool.as_deref());
+    let want_interleaved = maybe_interleaved_queue_pool.is_some() && ctx.interleaved_channels > 0;
 
-    let mut out = take_buffer(queue_pool, frame_count);
+    let mut out = take_buffer(ctx.queue_pool.as_ref(), frame_count);
     let mut interleaved = if let Some((_, pool)) = maybe_interleaved_queue_pool {
-        take_buffer(pool, frame_count * interleaved_channels)
+        take_buffer(pool, frame_count * ctx.interleaved_channels)
     } else {
         Vec::new()
     };
 
-    match channel_mode {
+    match ctx.channel_mode {
         ChannelMode::First => {
             for chunk in data.chunks_exact(channel_count) {
                 if want_interleaved {
-                    for (ch_idx, &sample) in chunk.iter().enumerate().take(interleaved_channels) {
+                    for (ch_idx, &sample) in chunk.iter().enumerate().take(ctx.interleaved_channels)
+                    {
                         let v = f32::from_sample(sample) * gain;
                         interleaved.push(v);
                         if ch_idx == 0 {
@@ -608,7 +672,8 @@ fn process_input_data<T>(
             for chunk in data.chunks_exact(channel_count) {
                 if want_interleaved {
                     let mut selected = 0.0f32;
-                    for (ch_idx, &sample) in chunk.iter().enumerate().take(interleaved_channels) {
+                    for (ch_idx, &sample) in chunk.iter().enumerate().take(ctx.interleaved_channels)
+                    {
                         let v = f32::from_sample(sample) * gain;
                         interleaved.push(v);
                         if ch_idx == idx {
@@ -616,7 +681,7 @@ fn process_input_data<T>(
                         }
                     }
                     // If selected channel is outside the interleaved subset, fall back to direct read.
-                    if idx >= interleaved_channels {
+                    if idx >= ctx.interleaved_channels {
                         selected = f32::from_sample(chunk[idx]) * gain;
                     }
                     out.push(selected);
@@ -637,7 +702,7 @@ fn process_input_data<T>(
                     for (ch_idx, &sample) in chunk.iter().enumerate() {
                         let v = f32::from_sample(sample) * gain;
                         sum += v;
-                        if ch_idx < interleaved_channels {
+                        if ch_idx < ctx.interleaved_channels {
                             interleaved.push(v);
                         }
                     }
@@ -646,13 +711,12 @@ fn process_input_data<T>(
             }
         }
         ChannelMode::Auto => {
-            // First pass: channel energies (and optional interleaved capture subset).
-            let mut energy = vec![0.0f32; channel_count.max(1)];
+            ctx.auto_energy.fill(0.0);
             for chunk in data.chunks_exact(channel_count) {
                 for (ch_idx, &sample) in chunk.iter().enumerate() {
                     let v = f32::from_sample(sample) * gain;
-                    energy[ch_idx] += v * v;
-                    if want_interleaved && ch_idx < interleaved_channels {
+                    ctx.auto_energy[ch_idx] += v * v;
+                    if want_interleaved && ch_idx < ctx.interleaved_channels {
                         interleaved.push(v);
                     }
                 }
@@ -660,7 +724,7 @@ fn process_input_data<T>(
 
             let mut best_idx = 0usize;
             let mut best_e = f32::NEG_INFINITY;
-            for (i, &e) in energy.iter().enumerate() {
+            for (i, &e) in ctx.auto_energy.iter().enumerate() {
                 if e > best_e {
                     best_e = e;
                     best_idx = i;
@@ -674,10 +738,15 @@ fn process_input_data<T>(
         }
     }
 
-    push_chunk(queue, queue_pool, dropped_samples, out);
+    push_chunk(
+        ctx.queue.as_ref(),
+        ctx.queue_pool.as_ref(),
+        &ctx.dropped_mono_samples,
+        out,
+    );
     if let Some((q, pool)) = maybe_interleaved_queue_pool {
         if want_interleaved && !interleaved.is_empty() {
-            push_chunk(q, pool, dropped_samples, interleaved);
+            push_chunk(q, pool, &ctx.dropped_interleaved_samples, interleaved);
         } else {
             recycle_chunk_internal(pool, interleaved);
         }
@@ -728,9 +797,40 @@ fn sanitize_input_gain(input_gain: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{process_input_data, ChannelMode};
+    use super::{process_input_data, CallbackContext, ChannelMode};
     use crossbeam::queue::ArrayQueue;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_ctx(
+        channel_mode: ChannelMode,
+        channel_count: usize,
+        queue: Arc<ArrayQueue<Vec<f32>>>,
+        queue_pool: Arc<ArrayQueue<Vec<f32>>>,
+        inter_q: Option<Arc<ArrayQueue<Vec<f32>>>>,
+        inter_pool: Option<Arc<ArrayQueue<Vec<f32>>>>,
+        inter_channels: usize,
+        gain: f32,
+        dropped_mono: Arc<AtomicU64>,
+        dropped_inter: Arc<AtomicU64>,
+    ) -> CallbackContext {
+        CallbackContext {
+            channel_mode,
+            channel_count,
+            queue,
+            queue_pool,
+            interleaved_queue: inter_q,
+            interleaved_pool: inter_pool,
+            interleaved_channels: inter_channels,
+            input_gain: gain,
+            dropped_mono_samples: dropped_mono,
+            dropped_interleaved_samples: dropped_inter,
+            auto_energy: vec![0.0; channel_count.max(1)],
+        }
+    }
 
     #[test]
     fn interleaved_capture_works_in_first_mode() {
@@ -740,24 +840,25 @@ mod tests {
             0.0, 1.0, 2.0, 3.0, 10.0, 11.0, 12.0, 13.0, 20.0, 21.0, 22.0, 23.0,
         ];
 
-        let mono_q: ArrayQueue<Vec<f32>> = ArrayQueue::new(4);
-        let mono_pool: ArrayQueue<Vec<f32>> = ArrayQueue::new(8);
-        let inter_q: ArrayQueue<Vec<f32>> = ArrayQueue::new(4);
-        let inter_pool: ArrayQueue<Vec<f32>> = ArrayQueue::new(8);
-        let dropped = AtomicU64::new(0);
-
-        process_input_data::<f32>(
-            &data,
+        let mono_q: Arc<ArrayQueue<Vec<f32>>> = Arc::new(ArrayQueue::new(4));
+        let mono_pool: Arc<ArrayQueue<Vec<f32>>> = Arc::new(ArrayQueue::new(8));
+        let inter_q: Arc<ArrayQueue<Vec<f32>>> = Arc::new(ArrayQueue::new(4));
+        let inter_pool: Arc<ArrayQueue<Vec<f32>>> = Arc::new(ArrayQueue::new(8));
+        let dropped_mono = Arc::new(AtomicU64::new(0));
+        let dropped_inter = Arc::new(AtomicU64::new(0));
+        let mut ctx = make_ctx(
             ChannelMode::First,
             4,
-            &mono_q,
-            &mono_pool,
-            Some(&inter_q),
-            Some(&inter_pool),
+            mono_q.clone(),
+            mono_pool,
+            Some(inter_q.clone()),
+            Some(inter_pool),
             2,
             1.0,
-            &dropped,
+            dropped_mono.clone(),
+            dropped_inter.clone(),
         );
+        process_input_data::<f32>(&data, &mut ctx);
 
         let mono = mono_q.pop().expect("mono chunk should be produced");
         assert_eq!(mono, vec![0.0, 10.0, 20.0]);
@@ -769,7 +870,8 @@ mod tests {
             "expected first 2 channels interleaved per frame"
         );
 
-        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(dropped_mono.load(Ordering::Relaxed), 0);
+        assert_eq!(dropped_inter.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -777,56 +879,60 @@ mod tests {
         // 4-channel, 2 frames, select ch3 while interleaving only first 2 channels.
         let data: Vec<f32> = vec![0.0, 1.0, 2.0, 3.0, 10.0, 11.0, 12.0, 13.0];
 
-        let mono_q: ArrayQueue<Vec<f32>> = ArrayQueue::new(4);
-        let mono_pool: ArrayQueue<Vec<f32>> = ArrayQueue::new(8);
-        let inter_q: ArrayQueue<Vec<f32>> = ArrayQueue::new(4);
-        let inter_pool: ArrayQueue<Vec<f32>> = ArrayQueue::new(8);
-        let dropped = AtomicU64::new(0);
-
-        process_input_data::<f32>(
-            &data,
+        let mono_q: Arc<ArrayQueue<Vec<f32>>> = Arc::new(ArrayQueue::new(4));
+        let mono_pool: Arc<ArrayQueue<Vec<f32>>> = Arc::new(ArrayQueue::new(8));
+        let inter_q: Arc<ArrayQueue<Vec<f32>>> = Arc::new(ArrayQueue::new(4));
+        let inter_pool: Arc<ArrayQueue<Vec<f32>>> = Arc::new(ArrayQueue::new(8));
+        let dropped_mono = Arc::new(AtomicU64::new(0));
+        let dropped_inter = Arc::new(AtomicU64::new(0));
+        let mut ctx = make_ctx(
             ChannelMode::Select(3),
             4,
-            &mono_q,
-            &mono_pool,
-            Some(&inter_q),
-            Some(&inter_pool),
+            mono_q.clone(),
+            mono_pool,
+            Some(inter_q.clone()),
+            Some(inter_pool),
             2,
             1.0,
-            &dropped,
+            dropped_mono.clone(),
+            dropped_inter.clone(),
         );
+        process_input_data::<f32>(&data, &mut ctx);
 
         let mono = mono_q.pop().expect("mono chunk should be produced");
         assert_eq!(mono, vec![3.0, 13.0]);
 
         let inter = inter_q.pop().expect("interleaved chunk should be produced");
         assert_eq!(inter, vec![0.0, 1.0, 10.0, 11.0]);
-        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(dropped_mono.load(Ordering::Relaxed), 0);
+        assert_eq!(dropped_inter.load(Ordering::Relaxed), 0);
     }
 
     #[test]
     fn input_gain_is_applied() {
         let data: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
 
-        let mono_q: ArrayQueue<Vec<f32>> = ArrayQueue::new(4);
-        let mono_pool: ArrayQueue<Vec<f32>> = ArrayQueue::new(8);
-        let dropped = AtomicU64::new(0);
-
-        process_input_data::<f32>(
-            &data,
+        let mono_q: Arc<ArrayQueue<Vec<f32>>> = Arc::new(ArrayQueue::new(4));
+        let mono_pool: Arc<ArrayQueue<Vec<f32>>> = Arc::new(ArrayQueue::new(8));
+        let dropped_mono = Arc::new(AtomicU64::new(0));
+        let dropped_inter = Arc::new(AtomicU64::new(0));
+        let mut ctx = make_ctx(
             ChannelMode::First,
             2,
-            &mono_q,
-            &mono_pool,
+            mono_q.clone(),
+            mono_pool,
             None,
             None,
             0,
             2.0,
-            &dropped,
+            dropped_mono.clone(),
+            dropped_inter.clone(),
         );
+        process_input_data::<f32>(&data, &mut ctx);
 
         let mono = mono_q.pop().expect("mono chunk should be produced");
         assert_eq!(mono, vec![2.0, 6.0]);
-        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(dropped_mono.load(Ordering::Relaxed), 0);
+        assert_eq!(dropped_inter.load(Ordering::Relaxed), 0);
     }
 }

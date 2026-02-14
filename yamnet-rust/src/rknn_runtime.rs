@@ -5,7 +5,6 @@ use anyhow::{Context, Result};
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::path::Path;
 
-// RKNN C API bindings (minimal subset)
 #[link(name = "rknnrt")]
 extern "C" {
     fn rknn_init(
@@ -15,35 +14,31 @@ extern "C" {
         flag: c_uint,
         extend: *mut rknn_init_extend,
     ) -> c_int;
-    
+
     fn rknn_destroy(ctx: rknn_context) -> c_int;
-    
+
     fn rknn_set_core_mask(ctx: rknn_context, core_mask: rknn_core_mask) -> c_int;
-    
-    fn rknn_inputs_set(
-        ctx: rknn_context,
-        n_inputs: c_uint,
-        inputs: *const rknn_input,
-    ) -> c_int;
-    
+
+    fn rknn_inputs_set(ctx: rknn_context, n_inputs: c_uint, inputs: *const rknn_input) -> c_int;
+
     fn rknn_run(ctx: rknn_context, extend: *mut rknn_run_extend) -> c_int;
-    
+
     fn rknn_outputs_get(
         ctx: rknn_context,
         n_outputs: c_uint,
         outputs: *mut rknn_output,
         extend: *mut rknn_output_extend,
     ) -> c_int;
-    
-    fn rknn_outputs_release(
-        ctx: rknn_context,
-        n_outputs: c_uint,
-        outputs: *mut rknn_output,
-    ) -> c_int;
+
+    fn rknn_outputs_release(ctx: rknn_context, n_outputs: c_uint, outputs: *mut rknn_output)
+    -> c_int;
 }
 
+#[allow(non_camel_case_types)]
 type rknn_context = u64;
 
+#[allow(non_camel_case_types)]
+#[allow(dead_code)]
 #[repr(C)]
 enum rknn_core_mask {
     RKNN_NPU_CORE_AUTO = 0,
@@ -55,6 +50,7 @@ enum rknn_core_mask {
         Self::RKNN_NPU_CORE_0 as isize | Self::RKNN_NPU_CORE_1 as isize | Self::RKNN_NPU_CORE_2 as isize,
 }
 
+#[allow(non_camel_case_types)]
 #[repr(C)]
 struct rknn_init_extend {
     ctx_name: [c_char; 32],
@@ -63,6 +59,7 @@ struct rknn_init_extend {
     reserved: [c_char; 120],
 }
 
+#[allow(non_camel_case_types)]
 #[repr(C)]
 struct rknn_run_extend {
     frame_id: u64,
@@ -71,6 +68,7 @@ struct rknn_run_extend {
     fence_fd: c_int,
 }
 
+#[allow(non_camel_case_types)]
 #[repr(C)]
 struct rknn_input {
     index: c_uint,
@@ -81,6 +79,7 @@ struct rknn_input {
     fmt: c_int,
 }
 
+#[allow(non_camel_case_types)]
 #[repr(C)]
 struct rknn_output {
     want_float: c_int,
@@ -90,52 +89,91 @@ struct rknn_output {
     size: c_uint,
 }
 
+#[allow(non_camel_case_types)]
 #[repr(C)]
 struct rknn_output_extend {
     frame_id: u64,
+}
+
+struct OutputReleaseGuard {
+    context: rknn_context,
+    outputs: *mut rknn_output,
+    output_count: c_uint,
+    active: bool,
+}
+
+impl OutputReleaseGuard {
+    fn new(context: rknn_context, outputs: &mut [rknn_output]) -> Self {
+        Self {
+            context,
+            outputs: outputs.as_mut_ptr(),
+            output_count: outputs.len() as c_uint,
+            active: true,
+        }
+    }
+}
+
+impl Drop for OutputReleaseGuard {
+    fn drop(&mut self) {
+        if self.active {
+            // Safety: `outputs` is owned by caller slice and stays valid while guard is alive.
+            unsafe {
+                rknn_outputs_release(self.context, self.output_count, self.outputs);
+            }
+        }
+    }
 }
 
 pub struct RKNNRuntime {
     context: rknn_context,
     input_buffer: Vec<f32>,
     scores_buffer: Vec<f32>,
-    embedding_buffer: Vec<f32>,
+    outputs: Vec<rknn_output>,
 }
 
 impl RKNNRuntime {
     pub fn new<P: AsRef<Path>>(model_path: P) -> Result<Self> {
-        let model_data = std::fs::read(model_path.as_ref())
-            .context("Failed to read RKNN model file")?;
-        
+        let model_data =
+            std::fs::read(model_path.as_ref()).context("Failed to read RKNN model file")?;
+
         let mut context: rknn_context = 0;
+        // Safety: FFI call with pointers into stable buffers for call duration.
         let ret = unsafe {
             rknn_init(
                 &mut context,
                 model_data.as_ptr() as *const c_void,
                 model_data.len() as c_uint,
-                0, // flags
+                0,
                 std::ptr::null_mut(),
             )
         };
-        
+
         if ret != 0 {
             anyhow::bail!("Failed to initialize RKNN context: error code {}", ret);
         }
-        
-        // Use all NPU cores for maximum performance
+
+        // Safety: valid RKNN context returned by rknn_init.
         let ret = unsafe { rknn_set_core_mask(context, rknn_core_mask::RKNN_NPU_CORE_0_1_2) };
         if ret != 0 {
             eprintln!("Warning: Failed to set NPU core mask (error: {})", ret);
         }
-        
+
+        let outputs = vec![rknn_output {
+            want_float: 1,
+            is_prealloc: 0,
+            index: 0,
+            buf: std::ptr::null_mut(),
+            size: 0,
+        }];
+
         Ok(RKNNRuntime {
             context,
-            input_buffer: vec![0.0; 96 * 64], // YAMNet input shape
+            input_buffer: vec![0.0; 96 * 64],
             scores_buffer: Vec::with_capacity(521),
-            embedding_buffer: Vec::with_capacity(1024),
+            outputs,
         })
     }
-    
+
     pub fn predict(&mut self, spectrogram: &[f32]) -> Result<&[f32]> {
         if spectrogram.len() != self.input_buffer.len() {
             anyhow::bail!(
@@ -144,10 +182,9 @@ impl RKNNRuntime {
                 spectrogram.len()
             );
         }
-        
+
         self.input_buffer.copy_from_slice(spectrogram);
-        
-        // Set inputs
+
         let input = rknn_input {
             index: 0,
             buf: self.input_buffer.as_mut_ptr() as *mut c_void,
@@ -156,59 +193,66 @@ impl RKNNRuntime {
             type_: 1, // RKNN_TENSOR_FLOAT32
             fmt: 0,   // RKNN_TENSOR_NHWC
         };
-        
+
+        // Safety: context and input pointer are valid for call duration.
         let ret = unsafe { rknn_inputs_set(self.context, 1, &input) };
         if ret != 0 {
             anyhow::bail!("Failed to set inputs: error code {}", ret);
         }
-        
-        // Run inference
+
+        // Safety: valid context, synchronous call.
         let ret = unsafe { rknn_run(self.context, std::ptr::null_mut()) };
         if ret != 0 {
             anyhow::bail!("Failed to run inference: error code {}", ret);
         }
-        
-        // Get outputs
-        let mut outputs = vec![
-            rknn_output {
-                want_float: 1,
-                is_prealloc: 0,
-                index: 0,
-                buf: std::ptr::null_mut(),
-                size: 0,
-            }
-        ];
-        
+
+        for (idx, out) in self.outputs.iter_mut().enumerate() {
+            out.want_float = 1;
+            out.is_prealloc = 0;
+            out.index = idx as c_uint;
+            out.buf = std::ptr::null_mut();
+            out.size = 0;
+        }
+
+        // Safety: outputs buffer is valid and mutable for call duration.
         let ret = unsafe {
             rknn_outputs_get(
                 self.context,
-                outputs.len() as c_uint,
-                outputs.as_mut_ptr(),
+                self.outputs.len() as c_uint,
+                self.outputs.as_mut_ptr(),
                 std::ptr::null_mut(),
             )
         };
-        
         if ret != 0 {
             anyhow::bail!("Failed to get outputs: error code {}", ret);
         }
-        
-        // Copy scores to buffer
+        let _guard = OutputReleaseGuard::new(self.context, &mut self.outputs);
+
+        let out = &self.outputs[0];
+        if out.buf.is_null() {
+            anyhow::bail!("RKNN output buffer is null");
+        }
+        let byte_len = out.size as usize;
+        if byte_len == 0 {
+            anyhow::bail!("RKNN output buffer has zero bytes");
+        }
+        if !byte_len.is_multiple_of(std::mem::size_of::<f32>()) {
+            anyhow::bail!("RKNN output byte size {} is not aligned to f32", byte_len);
+        }
+        let score_len = byte_len / std::mem::size_of::<f32>();
+
         self.scores_buffer.clear();
-        let scores_ptr = outputs[0].buf as *const f32;
-        let scores_len = outputs[0].size as usize / std::mem::size_of::<f32>();
-        self.scores_buffer.extend_from_slice(unsafe {
-            std::slice::from_raw_parts(scores_ptr, scores_len)
-        });
-        
-        // Release outputs
-        unsafe { rknn_outputs_release(self.context, outputs.len() as c_uint, outputs.as_mut_ptr()) };
-        
+        // Safety: output ptr and len were validated above; guard keeps output allocated until copy finishes.
+        let scores_slice = unsafe { std::slice::from_raw_parts(out.buf as *const f32, score_len) };
+        self.scores_buffer.extend_from_slice(scores_slice);
+
         Ok(&self.scores_buffer)
     }
 }
 
 impl Drop for RKNNRuntime {
     fn drop(&mut self) {
+        // Safety: context is owned by this instance and destroyed once on drop.
         unsafe {
             rknn_destroy(self.context);
         }
@@ -218,7 +262,7 @@ impl Drop for RKNNRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    
+
     #[test]
     #[ignore] // Only runs on Orange Pi with RKNN runtime installed
     fn test_rknn_inference() {

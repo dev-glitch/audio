@@ -1,6 +1,6 @@
 [package]
 name = "yamnet-rust"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [features]
@@ -13,6 +13,7 @@ cpal = "0.15"
 
 # DSP
 rustfft = "6.1"
+realfft = "3.4"
 # Removed blas-src dep as it causes build issues on macOS ARM without Fortran
 # ndarray will use pure Rust fallback which is fast enough for this application size, or we can use "matrixmultiply-threading"
 
@@ -29,6 +30,9 @@ clap = { version = "4.4", features = ["derive"] }
 anyhow = "1.0"
 console = "0.15"
 chrono = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+smallvec = "1.13"
 
 [profile.release]
 opt-level = 3

@@ -1,4 +1,5 @@
 use crate::SAMPLE_RATE;
+use smallvec::SmallVec;
 
 const TDOA_CORR_MAX_SAMPLES: usize = 4096;
 const TDOA_CORR_STRIDE: usize = 2;
@@ -39,8 +40,9 @@ pub struct SpatialFilterScaffold {
     beam_delays: Vec<f32>,
     steer_angles_deg: Vec<f32>,
     doa_delay_samples: Vec<f32>,
+    pair_meta_sorted: Vec<PairMeta>,
     pair_lags: Vec<PairLag>,
-    angle_grid_deg: Vec<f32>,
+    coarse_angle_grid_deg: Vec<f32>,
 }
 
 impl SpatialFilterScaffold {
@@ -74,6 +76,7 @@ impl SpatialFilterScaffold {
         let delay_len = mic_positions.len().max(1);
         let pair_lag_capacity = delay_len.saturating_sub(1) * delay_len / 2;
         let beam_delay_capacity = n.saturating_mul(delay_len);
+        let pair_meta_sorted = build_pair_meta_sorted(&mic_positions);
         Self {
             num_beams: n,
             sample_rate: sample_rate.max(1),
@@ -84,8 +87,9 @@ impl SpatialFilterScaffold {
             beam_delays: Vec::with_capacity(beam_delay_capacity),
             steer_angles_deg: Vec::with_capacity(n),
             doa_delay_samples: vec![0.0; delay_len],
+            pair_meta_sorted,
             pair_lags: Vec::with_capacity(pair_lag_capacity),
-            angle_grid_deg: build_angle_grid_deg(4.0),
+            coarse_angle_grid_deg: build_angle_grid_deg(8.0),
         }
     }
 
@@ -143,14 +147,14 @@ impl SpatialFilterScaffold {
             channels,
             used_channels,
             max_lag,
-            &self.mic_positions,
+            &self.pair_meta_sorted,
         );
-        let primary_doa = estimate_doa_from_lags(
+        let primary_doa = estimate_doa_two_stage(
             self.sample_rate,
             self.sound_speed_mps,
             &self.mic_positions,
             &mut self.doa_delay_samples,
-            &self.angle_grid_deg,
+            &self.coarse_angle_grid_deg,
             &self.pair_lags,
         );
 
@@ -167,12 +171,9 @@ impl SpatialFilterScaffold {
 
     fn max_tdoa_lag_samples(&self, used_channels: usize) -> i32 {
         let mut max_dist = 0.0f32;
-        for i in 0..used_channels {
-            for j in (i + 1)..used_channels {
-                let dist = self.mic_positions[i].pair_distance_m(self.mic_positions[j]);
-                if dist > max_dist {
-                    max_dist = dist;
-                }
+        for meta in &self.pair_meta_sorted {
+            if meta.i < used_channels && meta.j < used_channels && meta.distance_m > max_dist {
+                max_dist = meta.distance_m;
             }
         }
         let lag = (max_dist * self.sample_rate as f32 / self.sound_speed_mps).ceil() as i32;
@@ -247,28 +248,99 @@ struct PairLag {
     weight: f32,
 }
 
+#[derive(Clone, Copy)]
+struct PairMeta {
+    i: usize,
+    j: usize,
+    weight: f32,
+    distance_m: f32,
+}
+
+fn build_pair_meta_sorted(mic_positions: &[MicPosition]) -> Vec<PairMeta> {
+    let mut out = Vec::new();
+    for i in 0..mic_positions.len() {
+        for j in (i + 1)..mic_positions.len() {
+            let distance_m = mic_positions[i].pair_distance_m(mic_positions[j]);
+            out.push(PairMeta {
+                i,
+                j,
+                weight: distance_m.max(0.01),
+                distance_m,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        b.weight
+            .partial_cmp(&a.weight)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out
+}
+
 fn estimate_pairwise_lags_into(
     out: &mut Vec<PairLag>,
     channels: &[&[f32]],
     used_channels: usize,
     max_lag: i32,
-    mic_positions: &[MicPosition],
+    pair_meta_sorted: &[PairMeta],
 ) {
     let pairs = used_channels.saturating_sub(1) * used_channels / 2;
     out.clear();
     out.reserve(pairs.saturating_sub(out.capacity()));
-    for i in 0..used_channels {
-        for j in (i + 1)..used_channels {
-            let lag = estimate_lag_normalized(channels[i], channels[j], max_lag);
-            let weight = mic_positions[i].pair_distance_m(mic_positions[j]).max(0.01);
-            out.push(PairLag {
-                i,
-                j,
-                lag_samples: lag,
-                weight,
-            });
+
+    let pair_cap = if used_channels >= 8 { 40usize } else { usize::MAX };
+    for meta in pair_meta_sorted {
+        if meta.i >= used_channels || meta.j >= used_channels {
+            continue;
+        }
+        let lag = estimate_lag_normalized(channels[meta.i], channels[meta.j], max_lag);
+        out.push(PairLag {
+            i: meta.i,
+            j: meta.j,
+            lag_samples: lag,
+            weight: meta.weight,
+        });
+        if out.len() >= pair_cap {
+            break;
         }
     }
+}
+
+fn estimate_doa_two_stage(
+    sample_rate: u32,
+    sound_speed_mps: f32,
+    mic_positions: &[MicPosition],
+    doa_delay_samples: &mut Vec<f32>,
+    coarse_angle_grid_deg: &[f32],
+    observed: &[PairLag],
+) -> f32 {
+    let coarse_best = estimate_doa_from_lags(
+        sample_rate,
+        sound_speed_mps,
+        mic_positions,
+        doa_delay_samples,
+        coarse_angle_grid_deg,
+        observed,
+    );
+
+    // Fine local search around the best coarse angle.
+    let fine_step = 2.0f32;
+    let fine_radius = 12.0f32;
+    let mut fine_grid: SmallVec<[f32; 16]> = SmallVec::new();
+    let mut angle = coarse_best - fine_radius;
+    while angle <= coarse_best + fine_radius {
+        fine_grid.push(normalize_angle_deg(angle));
+        angle += fine_step;
+    }
+
+    estimate_doa_from_lags(
+        sample_rate,
+        sound_speed_mps,
+        mic_positions,
+        doa_delay_samples,
+        &fine_grid,
+        observed,
+    )
 }
 
 fn estimate_doa_from_lags(

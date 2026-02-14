@@ -231,6 +231,10 @@ Helper scripts:
 - door_wood_knock, door_wood_creaks
 - clapping, footsteps
 - stomach rumble (YAMNet class id 52, OR'd into the head at runtime)
+- chopping/thwack family via YAMNet class ids:
+  - 360: Chopping (food)
+  - 432: Chop
+  - 462: Whack, thwack
 
 ## Re-Train Custom Heads
 

@@ -1,0 +1,153 @@
+Feature output: embeddings (dim=1024)
+Loaded ESC-50 labels: 50
+Loaded speech rows: 3000 from ../data/mini_speech_commands/mini_speech_commands
+Loaded extra labeled rows: 429 from ../data/fsd50k_subset
+Fire patch pool size: 360
+
+=== Head: distress_proxy ===
+positive labels: ['crying_baby']
+positives=40 negatives=2789 hard_neg=400
+  ... feature extraction: mels=2000 train=1767 val=153 elapsed=6.6s
+feature sets: train=(2246, 1024) val=(216, 1024) pos_train=1728 neg_train=518
+              precision    recall  f1-score   support
+
+           0     0.9658    0.7847    0.8659       144
+           1     0.6869    0.9444    0.7953        72
+
+    accuracy                         0.8380       216
+   macro avg     0.8263    0.8646    0.8306       216
+weighted avg     0.8728    0.8380    0.8424       216
+
+saved head: models/retrained_seed1337/distress_proxy_head.json
+
+=== Head: human_vocalization_strict ===
+positive labels: ['crying_baby', 'laughing']
+positives=3080 negatives=2749 hard_neg=400
+  ... feature extraction: mels=2000 train=1677 val=243 elapsed=6.2s
+  ... feature extraction: mels=4000 train=3505 val=463 elapsed=12.8s
+  ... feature extraction: mels=6000 train=5161 val=727 elapsed=19.1s
+  ... feature extraction: mels=8000 train=6970 val=966 elapsed=25.8s
+  ... feature extraction: mels=10000 train=8771 val=1213 elapsed=32.4s
+  ... feature extraction: mels=12000 train=10481 val=1423 elapsed=38.8s
+  ... feature extraction: mels=14000 train=12297 val=1655 elapsed=45.5s
+  ... feature extraction: mels=16000 train=14074 val=1926 elapsed=52.3s
+  ... feature extraction: mels=18000 train=15778 val=2142 elapsed=58.8s
+  ... feature extraction: mels=20000 train=17571 val=2397 elapsed=65.7s
+  ... feature extraction: mels=22000 train=19238 val=2650 elapsed=72.4s
+  ... feature extraction: mels=24000 train=21111 val=2825 elapsed=81.1s
+  ... feature extraction: mels=26000 train=22805 val=3179 elapsed=89.4s
+  ... feature extraction: mels=28000 train=24469 val=3435 elapsed=97.4s
+  ... feature extraction: mels=30000 train=26229 val=3723 elapsed=104.3s
+  ... feature extraction: mels=32000 train=28070 val=3930 elapsed=111.2s
+  ... feature extraction: mels=34000 train=29845 val=4075 elapsed=117.8s
+  ... feature extraction: mels=36000 train=31578 val=4390 elapsed=124.8s
+  ... feature extraction: mels=38000 train=33276 val=4612 elapsed=131.7s
+  ... feature extraction: mels=40000 train=35092 val=4844 elapsed=139.1s
+  ... feature extraction: mels=42000 train=36887 val=5097 elapsed=146.1s
+feature sets: train=(36959, 1024) val=(5098, 1024) pos_train=18810 neg_train=18149
+              precision    recall  f1-score   support
+
+           0     0.9884    0.9590    0.9735      4513
+           1     0.7427    0.9128    0.8190       585
+
+    accuracy                         0.9537      5098
+   macro avg     0.8655    0.9359    0.8962      5098
+weighted avg     0.9602    0.9537    0.9557      5098
+
+saved head: models/retrained_seed1337/human_vocalization_strict_head.json
+
+=== Head: human_presence_nonresp ===
+positive labels: ['clapping', 'crying_baby', 'footsteps', 'laughing']
+positives=3160 negatives=2669 hard_neg=400
+  ... feature extraction: mels=2000 train=1685 val=235 elapsed=6.9s
+  ... feature extraction: mels=4000 train=3488 val=480 elapsed=14.1s
+  ... feature extraction: mels=6000 train=5227 val=661 elapsed=20.8s
+  ... feature extraction: mels=8000 train=6986 val=950 elapsed=27.9s
+  ... feature extraction: mels=10000 train=8837 val=1147 elapsed=35.0s
+  ... feature extraction: mels=12000 train=10521 val=1383 elapsed=41.8s
+  ... feature extraction: mels=14000 train=12415 val=1537 elapsed=48.9s
+  ... feature extraction: mels=16000 train=14171 val=1829 elapsed=55.9s
+  ... feature extraction: mels=18000 train=15854 val=2066 elapsed=62.7s
+  ... feature extraction: mels=20000 train=17660 val=2308 elapsed=69.7s
+  ... feature extraction: mels=22000 train=19350 val=2538 elapsed=76.4s
+  ... feature extraction: mels=24000 train=21148 val=2788 elapsed=83.3s
+  ... feature extraction: mels=26000 train=23007 val=2977 elapsed=90.3s
+  ... feature extraction: mels=28000 train=24795 val=3109 elapsed=96.8s
+  ... feature extraction: mels=30000 train=26683 val=3269 elapsed=103.9s
+  ... feature extraction: mels=32000 train=28513 val=3487 elapsed=110.8s
+  ... feature extraction: mels=34000 train=30184 val=3736 elapsed=117.6s
+  ... feature extraction: mels=36000 train=31974 val=3994 elapsed=124.7s
+  ... feature extraction: mels=38000 train=33671 val=4217 elapsed=131.4s
+  ... feature extraction: mels=40000 train=35525 val=4411 elapsed=138.6s
+  ... feature extraction: mels=42000 train=37304 val=4680 elapsed=145.5s
+  ... feature extraction: mels=44000 train=38987 val=4917 elapsed=154.2s
+feature sets: train=(39839, 1024) val=(5098, 1024) pos_train=22266 neg_train=17573
+              precision    recall  f1-score   support
+
+           0     0.9744    0.9412    0.9575      4369
+           1     0.7073    0.8519    0.7729       729
+
+    accuracy                         0.9284      5098
+   macro avg     0.8408    0.8965    0.8652      5098
+weighted avg     0.9362    0.9284    0.9311      5098
+
+saved head: models/retrained_seed1337/human_presence_nonresp_head.json
+
+=== Head: knock_tap_door ===
+positive labels: ['door_wood_creaks', 'door_wood_knock']
+positives=80 negatives=2749 hard_neg=400
+  ... feature extraction: mels=2000 train=1690 val=230 elapsed=11.0s
+  ... feature extraction: mels=4000 train=3610 val=358 elapsed=21.1s
+feature sets: train=(4522, 1024) val=(419, 1024) pos_train=3456 neg_train=1066
+              precision    recall  f1-score   support
+
+           0     0.9231    0.7418    0.8226       275
+           1     0.6414    0.8819    0.7427       144
+
+    accuracy                         0.7900       419
+   macro avg     0.7822    0.8119    0.7826       419
+weighted avg     0.8263    0.7900    0.7951       419
+
+saved head: models/retrained_seed1337/knock_tap_door_head.json
+
+=== Head: rescue_combined ===
+positive labels: ['chant', 'clapping', 'crying_baby', 'door_wood_creaks', 'door_wood_knock', 'footsteps', 'gasp', 'laughing', 'mantra', 'sigh', 'speech', 'whispering']
+positives=3669 negatives=2160 hard_neg=400
+  ... feature extraction: mels=2000 train=1698 val=222 elapsed=7.1s
+  ... feature extraction: mels=4000 train=3572 val=396 elapsed=14.1s
+  ... feature extraction: mels=6000 train=5307 val=581 elapsed=20.9s
+  ... feature extraction: mels=8000 train=7158 val=778 elapsed=27.9s
+  ... feature extraction: mels=10000 train=8989 val=995 elapsed=34.8s
+  ... feature extraction: mels=12000 train=10780 val=1124 elapsed=41.4s
+  ... feature extraction: mels=14000 train=12627 val=1325 elapsed=48.4s
+  ... feature extraction: mels=16000 train=14550 val=1450 elapsed=55.5s
+  ... feature extraction: mels=18000 train=16274 val=1646 elapsed=65.2s
+  ... feature extraction: mels=20000 train=18133 val=1835 elapsed=73.7s
+  ... feature extraction: mels=22000 train=19871 val=2017 elapsed=84.0s
+  ... feature extraction: mels=24000 train=21783 val=2153 elapsed=92.7s
+  ... feature extraction: mels=26000 train=23644 val=2340 elapsed=99.6s
+  ... feature extraction: mels=28000 train=25291 val=2613 elapsed=106.4s
+  ... feature extraction: mels=30000 train=27142 val=2810 elapsed=113.4s
+  ... feature extraction: mels=32000 train=29062 val=2938 elapsed=120.3s
+  ... feature extraction: mels=34000 train=30840 val=3080 elapsed=126.9s
+  ... feature extraction: mels=36000 train=32658 val=3310 elapsed=133.9s
+  ... feature extraction: mels=38000 train=34452 val=3436 elapsed=140.5s
+  ... feature extraction: mels=40000 train=36280 val=3656 elapsed=147.5s
+  ... feature extraction: mels=42000 train=38188 val=3796 elapsed=154.4s
+  ... feature extraction: mels=44000 train=39927 val=3977 elapsed=161.2s
+  ... feature extraction: mels=46000 train=41741 val=4211 elapsed=168.0s
+  ... feature extraction: mels=48000 train=43537 val=4463 elapsed=175.0s
+  ... feature extraction: mels=50000 train=45257 val=4663 elapsed=181.4s
+  ... feature extraction: mels=52000 train=47120 val=4848 elapsed=188.5s
+  ... feature extraction: mels=54000 train=48882 val=5006 elapsed=195.1s
+feature sets: train=(49944, 1024) val=(5098, 1024) pos_train=34392 neg_train=15552
+              precision    recall  f1-score   support
+
+           0     0.9318    0.8992    0.9152      3888
+           1     0.7088    0.7884    0.7465      1210
+
+    accuracy                         0.8729      5098
+   macro avg     0.8203    0.8438    0.8308      5098
+weighted avg     0.8788    0.8729    0.8751      5098
+
+saved head: models/retrained_seed1337/rescue_combined_head.json

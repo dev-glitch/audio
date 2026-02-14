@@ -1,7 +1,7 @@
-//! Feature extraction: STFT + Mel spectrogram
+//! Feature extraction: STFT + Mel spectrogram.
 //! Optimized for low-allocation hot-loop execution.
 
-use rustfft::{num_complex::Complex, num_traits::Zero, FftPlanner};
+use realfft::{num_complex::Complex32, RealFftPlanner, RealToComplex};
 use std::sync::Arc;
 
 use crate::{
@@ -9,21 +9,21 @@ use crate::{
     WIN_LENGTH,
 };
 
-struct MelBandFilter {
-    start_bin: usize,
+struct MelFilterbankFlat {
+    row_offsets: Vec<usize>,
+    start_bins: Vec<usize>,
     weights: Vec<f32>,
 }
 
 pub struct FeatureExtractor {
-    fft: Arc<dyn rustfft::Fft<f32>>,
-    fft_scratch: Vec<Complex<f32>>,
+    rfft: Arc<dyn RealToComplex<f32>>,
+    fft_input: Vec<f32>,
+    fft_output: Vec<Complex32>,
+    fft_scratch: Vec<Complex32>,
+    frame_spectrum: Vec<f32>,
     window: Vec<f32>,
-    mel_filterbank: Vec<MelBandFilter>,
-    // Pre-allocated buffers to avoid allocation in hot path
-    input_buffer: Vec<Complex<f32>>,
-    output_buffer: Vec<Complex<f32>>,
+    mel_filterbank: MelFilterbankFlat,
     padded_waveform: Vec<f32>,
-    spectrogram: Vec<f32>,
     mel_linear: Vec<f32>,
     mel_band_means: Vec<f32>,
     log_mel: Vec<f32>,
@@ -49,25 +49,26 @@ impl FeatureExtractor {
         noise_reduction: f32,
         noise_update_rms: f32,
     ) -> Self {
-        let mut planner = FftPlanner::new();
-        let fft = planner.plan_fft_forward(N_FFT);
-        let fft_scratch = vec![Complex::zero(); fft.get_outofplace_scratch_len()];
+        let mut planner = RealFftPlanner::<f32>::new();
+        let rfft = planner.plan_fft_forward(N_FFT);
+        let fft_input = rfft.make_input_vec();
+        let fft_output = rfft.make_output_vec();
+        let fft_scratch = rfft.make_scratch_vec();
         let window = hann_window(WIN_LENGTH);
-        let mel_filterbank = create_mel_filterbank();
+        let mel_filterbank = create_mel_filterbank_flat();
 
-        // YAMNet patch expects 96 STFT frames with 10ms hop and 25ms window.
         let patch_waveform_len = WIN_LENGTH + HOP_LENGTH * (PATCH_FRAMES - 1);
         let fft_bins = N_FFT / 2 + 1;
 
         FeatureExtractor {
-            fft,
+            rfft,
+            fft_input,
+            fft_output,
             fft_scratch,
+            frame_spectrum: vec![0.0; fft_bins],
             window,
             mel_filterbank,
-            input_buffer: vec![Complex::zero(); N_FFT],
-            output_buffer: vec![Complex::zero(); N_FFT],
             padded_waveform: vec![0.0; patch_waveform_len],
-            spectrogram: vec![0.0; PATCH_FRAMES * fft_bins],
             mel_linear: vec![0.0; PATCH_FRAMES * MEL_BANDS],
             mel_band_means: vec![0.0; MEL_BANDS],
             log_mel: vec![0.0; PATCH_FRAMES * MEL_BANDS],
@@ -85,25 +86,19 @@ impl FeatureExtractor {
             return &self.log_mel;
         }
 
-        // Remove DC per chunk for improved robustness in noisy USB audio paths.
-        let waveform_mean = waveform.iter().sum::<f32>() / waveform.len() as f32;
-        let waveform_rms = (waveform
-            .iter()
-            .map(|x| {
-                let y = *x - waveform_mean;
-                y * y
-            })
-            .sum::<f32>()
-            / waveform.len() as f32)
-            .sqrt();
-
-        let fft_bins = N_FFT / 2 + 1;
-        let patch_waveform_len = WIN_LENGTH + HOP_LENGTH * (PATCH_FRAMES - 1);
-        if self.padded_waveform.len() != patch_waveform_len {
-            self.padded_waveform.resize(patch_waveform_len, 0.0);
+        let mut sum = 0.0f32;
+        let mut sum_sq = 0.0f32;
+        for &x in waveform {
+            sum += x;
+            sum_sq += x * x;
         }
+        let n_inv = 1.0 / waveform.len() as f32;
+        let waveform_mean = sum * n_inv;
+        let mean_sq = waveform_mean * waveform_mean;
+        let waveform_rms = (sum_sq * n_inv - mean_sq).max(0.0).sqrt();
+
         self.padded_waveform.fill(0.0);
-        let copy_len = waveform.len().min(patch_waveform_len);
+        let copy_len = waveform.len().min(self.padded_waveform.len());
         for (dst, src) in self.padded_waveform[..copy_len]
             .iter_mut()
             .zip(waveform.iter().take(copy_len))
@@ -111,60 +106,51 @@ impl FeatureExtractor {
             *dst = *src - waveform_mean;
         }
 
-        // STFT + magnitude.
         for frame_idx in 0..PATCH_FRAMES {
             let start = frame_idx * HOP_LENGTH;
             let end = start + WIN_LENGTH;
-            if end > patch_waveform_len {
+            if end > self.padded_waveform.len() {
                 break;
             }
 
             for j in 0..WIN_LENGTH {
-                let windowed = self.padded_waveform[start + j] * self.window[j];
-                self.input_buffer[j] = Complex::new(windowed, 0.0);
+                self.fft_input[j] = self.padded_waveform[start + j] * self.window[j];
             }
-            for j in WIN_LENGTH..N_FFT {
-                self.input_buffer[j] = Complex::zero();
-            }
+            self.fft_input[WIN_LENGTH..N_FFT].fill(0.0);
 
-            self.fft.process_outofplace_with_scratch(
-                &mut self.input_buffer,
-                &mut self.output_buffer,
-                &mut self.fft_scratch,
-            );
-
-            let spec_row =
-                &mut self.spectrogram[(frame_idx * fft_bins)..((frame_idx + 1) * fft_bins)];
-            for (dst, src) in spec_row
-                .iter_mut()
-                .zip(self.output_buffer.iter().take(fft_bins))
+            if self
+                .rfft
+                .process_with_scratch(
+                    &mut self.fft_input,
+                    &mut self.fft_output,
+                    &mut self.fft_scratch,
+                )
+                .is_ok()
             {
-                let norm = src.norm();
-                // Guard against NaN/Inf from numerical instability
-                *dst = if norm.is_finite() { norm } else { 0.0 };
+                for (dst, src) in self.frame_spectrum.iter_mut().zip(self.fft_output.iter()) {
+                    let norm = src.norm();
+                    *dst = if norm.is_finite() { norm } else { 0.0 };
+                }
+            } else {
+                self.frame_spectrum.fill(0.0);
             }
-        }
 
-        // Mel projection.
-        for frame_idx in 0..PATCH_FRAMES {
-            let spec_row = &self.spectrogram[(frame_idx * fft_bins)..((frame_idx + 1) * fft_bins)];
             let mel_row =
                 &mut self.mel_linear[(frame_idx * MEL_BANDS)..((frame_idx + 1) * MEL_BANDS)];
-
             for (mel_idx, mel_dst) in mel_row.iter_mut().enumerate().take(MEL_BANDS) {
-                let filter_row = &self.mel_filterbank[mel_idx];
-                let filter_start = filter_row.start_bin;
-                let filter_end = filter_start + filter_row.weights.len();
-                let spec_slice = &spec_row[filter_start..filter_end];
+                let start_bin = self.mel_filterbank.start_bins[mel_idx];
+                let w_start = self.mel_filterbank.row_offsets[mel_idx];
+                let w_end = self.mel_filterbank.row_offsets[mel_idx + 1];
+                let weights = &self.mel_filterbank.weights[w_start..w_end];
+                let spec_slice = &self.frame_spectrum[start_bin..start_bin + weights.len()];
                 let mut acc = 0.0f32;
-                for (spec, weight) in spec_slice.iter().zip(filter_row.weights.iter()) {
+                for (spec, weight) in spec_slice.iter().zip(weights.iter()) {
                     acc += *spec * *weight;
                 }
                 *mel_dst = acc;
             }
         }
 
-        // Update running noise floor only on low-RMS chunks.
         if waveform_rms <= self.noise_update_rms && waveform_rms.is_finite() {
             self.mel_band_means.fill(0.0);
             for frame_idx in 0..PATCH_FRAMES {
@@ -186,7 +172,6 @@ impl FeatureExtractor {
             }
         }
 
-        // Mild spectral subtraction + log compression.
         for frame_idx in 0..PATCH_FRAMES {
             let mel_row = &self.mel_linear[(frame_idx * MEL_BANDS)..((frame_idx + 1) * MEL_BANDS)];
             let out_row = &mut self.log_mel[(frame_idx * MEL_BANDS)..((frame_idx + 1) * MEL_BANDS)];
@@ -219,19 +204,21 @@ fn mel_to_hz(mel: f32) -> f32 {
     700.0 * (10.0_f32.powf(mel / 2595.0) - 1.0)
 }
 
-fn create_mel_filterbank() -> Vec<MelBandFilter> {
+fn create_mel_filterbank_flat() -> MelFilterbankFlat {
     let num_fft_bins = N_FFT / 2 + 1;
     let mel_min = hz_to_mel(MEL_MIN_HZ);
     let mel_max = hz_to_mel(MEL_MAX_HZ);
     let mel_step = (mel_max - mel_min) / (MEL_BANDS + 1) as f32;
-
     let hz_points: Vec<f32> = (0..(MEL_BANDS + 2))
         .map(|i| mel_to_hz(mel_min + mel_step * i as f32))
         .collect();
 
     let freq_step = SAMPLE_RATE as f32 / N_FFT as f32;
-    let mut filterbank = Vec::with_capacity(MEL_BANDS);
+    let mut row_offsets = Vec::with_capacity(MEL_BANDS + 1);
+    let mut start_bins = Vec::with_capacity(MEL_BANDS);
+    let mut weights = Vec::new();
 
+    row_offsets.push(0);
     for mel_idx in 0..MEL_BANDS {
         let lower = hz_points[mel_idx];
         let center = hz_points[mel_idx + 1];
@@ -258,12 +245,45 @@ fn create_mel_filterbank() -> Vec<MelBandFilter> {
             }
         }
 
-        let (start_bin, weights) = match row_start {
+        let (start_bin, row_weights) = match row_start {
             Some(start) => (start, dense_row[start..row_end].to_vec()),
             None => (0usize, Vec::new()),
         };
-        filterbank.push(MelBandFilter { start_bin, weights });
+        start_bins.push(start_bin);
+        weights.extend_from_slice(&row_weights);
+        row_offsets.push(weights.len());
     }
 
-    filterbank
+    MelFilterbankFlat {
+        row_offsets,
+        start_bins,
+        weights,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FeatureExtractor;
+    use crate::CHUNK_SAMPLES;
+
+    #[test]
+    fn extraction_is_finite_and_stable_shape() {
+        let mut extractor = FeatureExtractor::new();
+        let waveform = vec![0.0f32; CHUNK_SAMPLES];
+        let spec = extractor.compute_log_mel_spectrogram(&waveform);
+        assert_eq!(spec.len(), 96 * 64);
+        assert!(spec.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn steady_state_keeps_buffer_capacities() {
+        let mut extractor = FeatureExtractor::new();
+        let waveform = vec![0.01f32; CHUNK_SAMPLES];
+        let base_cap = extractor.log_mel.capacity();
+        for _ in 0..8 {
+            let spec = extractor.compute_log_mel_spectrogram(&waveform);
+            assert!(spec.iter().all(|v| v.is_finite()));
+            assert_eq!(extractor.log_mel.capacity(), base_cap);
+        }
+    }
 }

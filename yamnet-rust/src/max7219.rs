@@ -209,10 +209,10 @@ fn set_px(canvas: &mut [[u8; 16]; 16], x: i32, y: i32) {
 
 fn split_2x2_modules(canvas: &[[u8; 16]; 16]) -> [[u8; 8]; 4] {
     let mut out = [[0u8; 8]; 4];
-    for module_idx in 0..4 {
+    for (module_idx, module) in out.iter_mut().enumerate() {
         let module_x = if module_idx % 2 == 0 { 0 } else { 8 };
         let module_y = if module_idx < 2 { 0 } else { 8 };
-        for row in 0..8 {
+        for (row, slot) in module.iter_mut().enumerate() {
             let mut row_bits = 0u8;
             for col in 0..8 {
                 let x = module_x + col;
@@ -221,7 +221,7 @@ fn split_2x2_modules(canvas: &[[u8; 16]; 16]) -> [[u8; 8]; 4] {
                     row_bits |= 1 << (7 - col);
                 }
             }
-            out[module_idx][row] = row_bits;
+            *slot = row_bits;
         }
     }
     out

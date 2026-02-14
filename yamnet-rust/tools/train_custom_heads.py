@@ -92,9 +92,12 @@ HEAD_DEFS = {
         ],
         "class_names": ["background", "rescue_combined"],
         "use_speech_data": True,
-        # No FSD50K label for stomach rumble, but YAMNet has it (class id 52).
-        # We can optionally OR-in the base class score at runtime.
-        "extra_yamnet_class_ids": [52],
+        # Additional YAMNet classes OR-ed at runtime for behaviors not covered by local labels.
+        # 52: Stomach rumble
+        # 360: Chopping (food)
+        # 432: Chop
+        # 462: Whack, thwack
+        "extra_yamnet_class_ids": [52, 360, 432, 462],
     },
 }
 

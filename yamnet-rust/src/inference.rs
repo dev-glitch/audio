@@ -35,14 +35,7 @@ impl YamnetModel {
             .commit_from_file(model_path)
             .context("Failed to load ONNX model")?;
 
-        let outputs = session.outputs();
-        let scores_output_idx = outputs
-            .iter()
-            .position(|o| tensor_last_dim(o.dtype()) == Some(521))
-            .unwrap_or(0);
-        let embedding_output_idx = outputs
-            .iter()
-            .position(|o| tensor_last_dim(o.dtype()) == Some(1024));
+        let (scores_output_idx, embedding_output_idx) = detect_outputs(&session)?;
 
         Ok(YamnetModel {
             session,
@@ -127,4 +120,62 @@ fn tensor_last_dim(dtype: &ValueType) -> Option<i64> {
         ValueType::Tensor { shape, .. } => shape.iter().last().copied(),
         _ => None,
     }
+}
+
+fn detect_outputs(session: &Session) -> Result<(usize, Option<usize>)> {
+    let outputs = session.outputs();
+    let mut score_matches: Vec<usize> = Vec::new();
+    let mut embedding_matches: Vec<usize> = Vec::new();
+
+    for (idx, out) in outputs.iter().enumerate() {
+        match tensor_last_dim(out.dtype()) {
+            Some(521) => score_matches.push(idx),
+            Some(1024) => embedding_matches.push(idx),
+            _ => {}
+        }
+    }
+
+    let scores_output_idx = match score_matches.len() {
+        1 => score_matches[0],
+        0 => {
+            let details = outputs
+                .iter()
+                .map(|o| format!("{}: {}", o.name(), o.dtype()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!(
+                "Model output validation failed: no tensor with last dimension 521 found. Outputs: {}",
+                details
+            )
+        }
+        _ => {
+            let names = score_matches
+                .iter()
+                .map(|&idx| outputs[idx].name().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!(
+                "Model output validation failed: multiple score candidates (dim 521): {}",
+                names
+            )
+        }
+    };
+
+    let embedding_output_idx = match embedding_matches.len() {
+        0 => None,
+        1 => Some(embedding_matches[0]),
+        _ => {
+            let names = embedding_matches
+                .iter()
+                .map(|&idx| outputs[idx].name().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!(
+                "Model output validation failed: multiple embedding candidates (dim 1024): {}",
+                names
+            )
+        }
+    };
+
+    Ok((scores_output_idx, embedding_output_idx))
 }

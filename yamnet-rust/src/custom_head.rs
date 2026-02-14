@@ -1,14 +1,21 @@
 use anyhow::{bail, Context, Result};
+use serde::Deserialize;
 use std::path::Path;
 
+#[derive(Debug, Deserialize)]
 struct CustomHeadArtifact {
+    #[serde(default)]
+    version: Option<u32>,
+    #[serde(rename = "type")]
     artifact_type: String,
+    #[serde(default)]
     class_names: Vec<String>,
     feature_dim: usize,
     scaler_mean: Vec<f32>,
     scaler_std: Vec<f32>,
     weights: Vec<f32>,
     bias: f32,
+    #[serde(default)]
     extra_yamnet_class_ids: Vec<usize>,
 }
 
@@ -27,7 +34,12 @@ impl CustomHead {
             .with_context(|| format!("Failed to read custom head JSON at {}", path.display()))?;
         let artifact = parse_artifact(&raw)
             .with_context(|| format!("Failed to parse custom head JSON at {}", path.display()))?;
-        Self::from_artifact(artifact)
+        Self::from_artifact(artifact).with_context(|| {
+            format!(
+                "Invalid custom head artifact at {} (schema or numeric validation failed)",
+                path.display()
+            )
+        })
     }
 
     pub fn feature_dim(&self) -> usize {
@@ -51,14 +63,11 @@ impl CustomHead {
             );
         }
 
-        // Runtime uses precomputed raw linear form:
-        // z = dot(raw_weights, features) + raw_bias
         let mut z = self.raw_bias;
         for (&feature, &weight) in features.iter().zip(self.raw_weights.iter()) {
             z += feature * weight;
         }
 
-        // Stable sigmoid for large |z|.
         let prob = if z >= 0.0 {
             let ez = (-z).exp();
             1.0 / (1.0 + ez)
@@ -71,54 +80,66 @@ impl CustomHead {
 
     fn from_artifact(artifact: CustomHeadArtifact) -> Result<Self> {
         if artifact.feature_dim == 0 {
-            bail!("Invalid custom head: feature_dim must be > 0");
+            bail!("feature_dim must be > 0");
         }
 
         if artifact.artifact_type != "binary_logreg" {
             bail!(
-                "Unsupported custom head type: {} (expected binary_logreg)",
+                "Unsupported custom head type '{}' (expected 'binary_logreg')",
                 artifact.artifact_type
             );
         }
 
         if artifact.scaler_mean.len() != artifact.feature_dim {
             bail!(
-                "Invalid custom head: scaler_mean len {} != feature_dim {}",
+                "scaler_mean len {} != feature_dim {}",
                 artifact.scaler_mean.len(),
                 artifact.feature_dim
             );
         }
         if artifact.scaler_std.len() != artifact.feature_dim {
             bail!(
-                "Invalid custom head: scaler_std len {} != feature_dim {}",
+                "scaler_std len {} != feature_dim {}",
                 artifact.scaler_std.len(),
                 artifact.feature_dim
             );
         }
         if artifact.weights.len() != artifact.feature_dim {
             bail!(
-                "Invalid custom head: weights len {} != feature_dim {}",
+                "weights len {} != feature_dim {}",
                 artifact.weights.len(),
                 artifact.feature_dim
             );
         }
 
-        // Convert standardized logistic model to raw-feature-space linear model:
-        // z = sum_j (((x_j - mean_j) / std_j) * w_j) + b
-        //   = sum_j (x_j * (w_j / std_j)) + (b - sum_j(mean_j * w_j / std_j))
+        if !artifact.bias.is_finite() {
+            bail!("bias must be finite");
+        }
+        ensure_finite_array("scaler_mean", &artifact.scaler_mean)?;
+        ensure_finite_array("scaler_std", &artifact.scaler_std)?;
+        ensure_finite_array("weights", &artifact.weights)?;
+
         let mut raw_weights = vec![0.0f32; artifact.feature_dim];
         let mut raw_bias = artifact.bias;
-        for j in 0..artifact.feature_dim {
-            let std = if artifact.scaler_std[j].abs() < 1e-6 {
+        for (idx, dst) in raw_weights.iter_mut().enumerate() {
+            let std = if artifact.scaler_std[idx].abs() < 1e-6 {
                 1.0
             } else {
-                artifact.scaler_std[j]
+                artifact.scaler_std[idx]
             };
-            let alpha = artifact.weights[j] / std;
-            raw_weights[j] = alpha;
-            raw_bias -= artifact.scaler_mean[j] * alpha;
+            let alpha = artifact.weights[idx] / std;
+            if !alpha.is_finite() {
+                bail!("derived raw weight at index {} is not finite", idx);
+            }
+            *dst = alpha;
+            raw_bias -= artifact.scaler_mean[idx] * alpha;
+        }
+        if !raw_bias.is_finite() {
+            bail!("derived raw bias is not finite");
         }
 
+        // Keep behavior stable with current artifacts (version 2/3).
+        let _version = artifact.version.unwrap_or(2);
         let positive_label = artifact
             .class_names
             .get(1)
@@ -136,210 +157,25 @@ impl CustomHead {
 }
 
 fn parse_artifact(raw: &str) -> Result<CustomHeadArtifact> {
-    Ok(CustomHeadArtifact {
-        artifact_type: extract_string(raw, "type")?,
-        class_names: extract_string_array(raw, "class_names").unwrap_or_default(),
-        feature_dim: extract_usize(raw, "feature_dim")?,
-        scaler_mean: extract_f32_array(raw, "scaler_mean")?,
-        scaler_std: extract_f32_array(raw, "scaler_std")?,
-        weights: extract_f32_array(raw, "weights")?,
-        bias: extract_f32(raw, "bias")?,
-        extra_yamnet_class_ids: extract_usize_array(raw, "extra_yamnet_class_ids")
-            .unwrap_or_default(),
-    })
+    serde_json::from_str::<CustomHeadArtifact>(raw)
+        .context("serde_json failed to deserialize custom head artifact")
 }
 
-fn extract_string(raw: &str, key: &str) -> Result<String> {
-    let start = find_value_start(raw, key)?;
-    let (value, _) = parse_json_string(raw, start)?;
-    Ok(value)
-}
-
-fn extract_usize(raw: &str, key: &str) -> Result<usize> {
-    let start = find_value_start(raw, key)?;
-    let (token, _) = parse_number_token(raw, start)?;
-    token
-        .parse::<usize>()
-        .with_context(|| format!("Failed to parse key '{}' as usize", key))
-}
-
-fn extract_f32(raw: &str, key: &str) -> Result<f32> {
-    let start = find_value_start(raw, key)?;
-    let (token, _) = parse_number_token(raw, start)?;
-    token
-        .parse::<f32>()
-        .with_context(|| format!("Failed to parse key '{}' as f32", key))
-}
-
-fn extract_f32_array(raw: &str, key: &str) -> Result<Vec<f32>> {
-    let (start, end) = find_array_body(raw, key)?;
-    let mut out = Vec::new();
-    let body = &raw[start..end];
-    for token in body.split(',') {
-        let token = token.trim();
-        if token.is_empty() {
-            continue;
-        }
-        out.push(
-            token.parse::<f32>().with_context(|| {
-                format!("Failed to parse key '{}' array value '{}'", key, token)
-            })?,
-        );
+fn ensure_finite_array(field: &str, values: &[f32]) -> Result<()> {
+    if let Some((idx, _)) = values.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        bail!("{} contains non-finite value at index {}", field, idx);
     }
-    Ok(out)
-}
-
-fn extract_usize_array(raw: &str, key: &str) -> Result<Vec<usize>> {
-    let (start, end) = find_array_body(raw, key)?;
-    let mut out = Vec::new();
-    let body = &raw[start..end];
-    for token in body.split(',') {
-        let token = token.trim();
-        if token.is_empty() {
-            continue;
-        }
-        out.push(token.parse::<usize>().with_context(|| {
-            format!(
-                "Failed to parse key '{}' array value '{}' as usize",
-                key, token
-            )
-        })?);
-    }
-    Ok(out)
-}
-
-fn extract_string_array(raw: &str, key: &str) -> Result<Vec<String>> {
-    let (start, end) = find_array_body(raw, key)?;
-    let mut out = Vec::new();
-    let mut idx = start;
-    while idx < end {
-        idx = skip_ws_commas(raw, idx, end);
-        if idx >= end {
-            break;
-        }
-        let (s, next) = parse_json_string(raw, idx)?;
-        out.push(s);
-        idx = next;
-    }
-    Ok(out)
-}
-
-fn find_value_start(raw: &str, key: &str) -> Result<usize> {
-    let key_pat = format!("\"{}\"", key);
-    let key_pos = raw
-        .find(&key_pat)
-        .with_context(|| format!("Missing key '{}'", key))?;
-    let after_key = key_pos + key_pat.len();
-    let colon_rel = raw[after_key..]
-        .find(':')
-        .with_context(|| format!("Missing ':' after key '{}'", key))?;
-    let mut idx = after_key + colon_rel + 1;
-    while idx < raw.len() && raw.as_bytes()[idx].is_ascii_whitespace() {
-        idx += 1;
-    }
-    if idx >= raw.len() {
-        bail!("Missing value for key '{}'", key);
-    }
-    Ok(idx)
-}
-
-fn parse_number_token(raw: &str, start: usize) -> Result<(&str, usize)> {
-    let mut end = start;
-    while end < raw.len() {
-        let ch = raw.as_bytes()[end];
-        if matches!(ch, b'+' | b'-' | b'.' | b'0'..=b'9' | b'e' | b'E') {
-            end += 1;
-            continue;
-        }
-        break;
-    }
-    if end == start {
-        bail!("Expected number token");
-    }
-    Ok((&raw[start..end], end))
-}
-
-fn parse_json_string(raw: &str, start: usize) -> Result<(String, usize)> {
-    if raw.as_bytes().get(start).copied() != Some(b'"') {
-        bail!("Expected JSON string");
-    }
-
-    let mut out = String::new();
-    let mut i = start + 1;
-    let bytes = raw.as_bytes();
-    while i < raw.len() {
-        let b = bytes[i];
-        if b == b'\\' {
-            i += 1;
-            if i >= raw.len() {
-                bail!("Invalid escape sequence in JSON string");
-            }
-            let esc = bytes[i];
-            match esc {
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'/' => out.push('/'),
-                b'b' => out.push('\u{0008}'),
-                b'f' => out.push('\u{000C}'),
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                _ => bail!("Unsupported escape sequence in JSON string"),
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            return Ok((out, i + 1));
-        }
-        out.push(b as char);
-        i += 1;
-    }
-    bail!("Unterminated JSON string")
-}
-
-fn find_array_body(raw: &str, key: &str) -> Result<(usize, usize)> {
-    let start = find_value_start(raw, key)?;
-    if raw.as_bytes().get(start).copied() != Some(b'[') {
-        bail!("Expected JSON array for key '{}'", key);
-    }
-
-    let mut depth = 0isize;
-    let mut idx = start;
-    while idx < raw.len() {
-        let b = raw.as_bytes()[idx];
-        if b == b'[' {
-            depth += 1;
-        } else if b == b']' {
-            depth -= 1;
-            if depth == 0 {
-                return Ok((start + 1, idx));
-            }
-        }
-        idx += 1;
-    }
-    bail!("Unterminated JSON array for key '{}'", key)
-}
-
-fn skip_ws_commas(raw: &str, mut idx: usize, end: usize) -> usize {
-    while idx < end {
-        let b = raw.as_bytes()[idx];
-        if b.is_ascii_whitespace() || b == b',' {
-            idx += 1;
-        } else {
-            break;
-        }
-    }
-    idx
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_artifact, CustomHead, CustomHeadArtifact};
+    use super::{parse_artifact, CustomHead};
 
     #[test]
     fn artifact_parser_and_scorer_work() {
         let raw = r#"{
+            "version": 2,
             "type": "binary_logreg",
             "class_names": ["background", "human_vocalization"],
             "feature_dim": 2,
@@ -349,13 +185,38 @@ mod tests {
             "bias": 0.0
         }"#;
 
-        let artifact: CustomHeadArtifact = parse_artifact(raw).expect("parse should succeed");
+        let artifact = parse_artifact(raw).expect("parse should succeed");
         let head = CustomHead::from_artifact(artifact).expect("head should build");
         let positive = head.score_prob(&[1.0, -1.0]).expect("score should succeed");
         let negative = head.score_prob(&[-1.0, 1.0]).expect("score should succeed");
 
         assert!(positive > 0.95);
         assert!(negative < 0.05);
+    }
+
+    #[test]
+    fn parser_accepts_v3_artifact_shape() {
+        let raw = r#"{
+            "version": 3,
+            "type": "binary_logreg",
+            "head_name": "rescue_combined",
+            "class_names": ["background", "rescue_combined"],
+            "feature_output": "embeddings",
+            "feature_dim": 3,
+            "positive_labels": ["speech"],
+            "scaler_mean": [0.0, 0.0, 0.0],
+            "scaler_std": [1.0, 1.0, 1.0],
+            "weights": [0.1, -0.2, 0.3],
+            "bias": 0.0,
+            "meta": {"merge_method": "average_raw_logit"},
+            "extra_yamnet_class_ids": [52]
+        }"#;
+
+        let artifact = parse_artifact(raw).expect("parse should succeed");
+        let head = CustomHead::from_artifact(artifact).expect("head should build");
+        assert_eq!(head.feature_dim(), 3);
+        assert_eq!(head.positive_label(), "rescue_combined");
+        assert_eq!(head.extra_yamnet_class_ids(), [52usize].as_ref());
     }
 
     #[test]
@@ -370,7 +231,7 @@ mod tests {
             "bias": 0.1
         }"#;
 
-        let artifact: CustomHeadArtifact = parse_artifact(raw).expect("parse should succeed");
+        let artifact = parse_artifact(raw).expect("parse should succeed");
         let head = CustomHead::from_artifact(artifact).expect("head should build");
         let features = [0.25f32, -0.75, 2.0];
 
