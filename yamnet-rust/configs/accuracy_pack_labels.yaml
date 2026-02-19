@@ -107,6 +107,10 @@ heads:
       - gasp
       - door_wood_knock
       - door_wood_creaks
+      - wood
+      - sawing
+      - hammer
+      - thump_and_thud
       - clapping
       - footsteps
     hard_negatives:
@@ -115,7 +119,6 @@ heads:
       - engine
       - helicopter
       - chainsaw
-      - hand_saw
       - vacuum_cleaner
       - thunderstorm
       - wind

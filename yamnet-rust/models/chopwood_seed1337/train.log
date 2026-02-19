@@ -1,0 +1,89 @@
+Feature output: embeddings (dim=1024)
+Loaded ESC-50 labels: 50
+Loaded speech rows: 3000 from ../data/mini_speech_commands/mini_speech_commands
+Loaded extra labeled rows: 6555 from ../data/fsd50k_subset, ../data/fsd50k_accuracy_pack
+Fire patch pool size: 360
+
+=== Head: rescue_combined ===
+positive labels: ['chant', 'clapping', 'crying_baby', 'door_wood_creaks', 'door_wood_knock', 'footsteps', 'gasp', 'hammer', 'laughing', 'mantra', 'sawing', 'sigh', 'speech', 'thump_and_thud', 'whispering', 'wood']
+positives=5705 negatives=8332 hard_neg=2282 aux_neg=200
+  ... feature extraction: mels=2000 train=1697 val=223 elapsed=7.0s
+  ... feature extraction: mels=4000 train=3600 val=368 elapsed=14.4s
+  ... feature extraction: mels=6000 train=5287 val=601 elapsed=20.9s
+  ... feature extraction: mels=8000 train=7128 val=808 elapsed=27.4s
+  ... feature extraction: mels=10000 train=9009 val=975 elapsed=34.2s
+  ... feature extraction: mels=12000 train=10689 val=1215 elapsed=40.3s
+  ... feature extraction: mels=14000 train=12568 val=1384 elapsed=46.9s
+  ... feature extraction: mels=16000 train=14464 val=1536 elapsed=53.5s
+  ... feature extraction: mels=18000 train=16266 val=1654 elapsed=61.0s
+  ... feature extraction: mels=20000 train=18152 val=1816 elapsed=68.1s
+  ... feature extraction: mels=22000 train=19877 val=2011 elapsed=74.7s
+  ... feature extraction: mels=24000 train=21803 val=2133 elapsed=81.7s
+  ... feature extraction: mels=26000 train=23715 val=2269 elapsed=88.7s
+  ... feature extraction: mels=28000 train=25482 val=2422 elapsed=95.7s
+  ... feature extraction: mels=30000 train=27366 val=2586 elapsed=102.6s
+  ... feature extraction: mels=32000 train=29279 val=2721 elapsed=109.6s
+  ... feature extraction: mels=34000 train=31065 val=2855 elapsed=117.0s
+  ... feature extraction: mels=36000 train=32998 val=2970 elapsed=123.7s
+  ... feature extraction: mels=38000 train=34762 val=3126 elapsed=130.3s
+  ... feature extraction: mels=40000 train=36608 val=3328 elapsed=138.1s
+  ... feature extraction: mels=42000 train=38481 val=3503 elapsed=145.5s
+  ... feature extraction: mels=44000 train=40282 val=3622 elapsed=152.8s
+  ... feature extraction: mels=46000 train=42160 val=3792 elapsed=168.1s
+  ... feature extraction: mels=48000 train=44042 val=3958 elapsed=175.7s
+  ... feature extraction: mels=50000 train=45774 val=4146 elapsed=184.8s
+  ... feature extraction: mels=52000 train=47675 val=4293 elapsed=192.7s
+  ... feature extraction: mels=54000 train=49438 val=4450 elapsed=199.9s
+  ... feature extraction: mels=56000 train=51271 val=4665 elapsed=207.5s
+  ... feature extraction: mels=58000 train=53122 val=4862 elapsed=215.1s
+  ... feature extraction: mels=60000 train=54880 val=5024 elapsed=222.6s
+  ... feature extraction: mels=62000 train=56771 val=5181 elapsed=230.4s
+  ... feature extraction: mels=64000 train=58660 val=5340 elapsed=238.0s
+  ... feature extraction: mels=66000 train=60436 val=5484 elapsed=245.5s
+  ... feature extraction: mels=68000 train=62281 val=5687 elapsed=252.7s
+  ... feature extraction: mels=70000 train=63974 val=5914 elapsed=260.0s
+  ... feature extraction: mels=72000 train=65816 val=6120 elapsed=267.7s
+  ... feature extraction: mels=74000 train=67651 val=6333 elapsed=275.1s
+  ... feature extraction: mels=76000 train=69347 val=6557 elapsed=281.6s
+  ... feature extraction: mels=78000 train=71236 val=6716 elapsed=288.7s
+  ... feature extraction: mels=80000 train=73122 val=6878 elapsed=295.8s
+  ... feature extraction: mels=82000 train=74915 val=7005 elapsed=302.7s
+  ... feature extraction: mels=84000 train=76819 val=7149 elapsed=310.7s
+  ... feature extraction: mels=86000 train=78523 val=7365 elapsed=318.2s
+  ... feature extraction: mels=88000 train=80381 val=7555 elapsed=325.2s
+  ... feature extraction: mels=90000 train=82274 val=7710 elapsed=332.6s
+  ... feature extraction: mels=92000 train=83992 val=7912 elapsed=339.6s
+  ... feature extraction: mels=94000 train=85872 val=8080 elapsed=347.1s
+  ... feature extraction: mels=96000 train=87771 val=8229 elapsed=354.7s
+  ... feature extraction: mels=98000 train=89573 val=8347 elapsed=361.8s
+  ... feature extraction: mels=100000 train=91448 val=8520 elapsed=369.5s
+  ... feature extraction: mels=102000 train=93172 val=8716 elapsed=376.8s
+  ... feature extraction: mels=104000 train=95046 val=8890 elapsed=384.7s
+  ... feature extraction: mels=106000 train=96933 val=9051 elapsed=392.9s
+  ... feature extraction: mels=108000 train=98629 val=9275 elapsed=400.6s
+  ... feature extraction: mels=110000 train=100546 val=9406 elapsed=408.5s
+  ... feature extraction: mels=112000 train=102462 val=9538 elapsed=416.7s
+  ... feature extraction: mels=114000 train=104265 val=9655 elapsed=424.4s
+  ... feature extraction: mels=116000 train=106151 val=9817 elapsed=431.6s
+  ... feature extraction: mels=118000 train=107783 val=10105 elapsed=438.6s
+  ... feature extraction: mels=120000 train=109640 val=10296 elapsed=446.1s
+  ... feature extraction: mels=122000 train=111500 val=10484 elapsed=453.4s
+  ... feature extraction: mels=124000 train=113209 val=10695 elapsed=461.1s
+  ... feature extraction: mels=126000 train=115057 val=10895 elapsed=468.8s
+  ... feature extraction: mels=128000 train=117001 val=10999 elapsed=476.2s
+  ... feature extraction: mels=130000 train=118770 val=11150 elapsed=484.9s
+  ... feature extraction: mels=132000 train=120673 val=11295 elapsed=493.6s
+  ... feature extraction: mels=134000 train=122402 val=11486 elapsed=501.4s
+  ... feature extraction: mels=136000 train=124290 val=11646 elapsed=509.2s
+feature sets: train=(125300, 1024) val=(11807, 1024) pos_train=76590 neg_train=48710
+              precision    recall  f1-score   support
+
+           0     0.8946    0.8795    0.8870      9165
+           1     0.6052    0.6404    0.6223      2642
+
+    accuracy                         0.8260     11807
+   macro avg     0.7499    0.7600    0.7546     11807
+weighted avg     0.8298    0.8260    0.8278     11807
+
+threshold objective=balanced_f1 best_on=0.3350 recommended_off=0.2150 balanced_f1=0.7546 f1_pos=0.6223
+saved head: models/chopwood_seed1337/rescue_combined_head.json

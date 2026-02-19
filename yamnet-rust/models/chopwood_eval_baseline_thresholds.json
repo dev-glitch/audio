@@ -1,0 +1,7 @@
+{
+  "rescue_combined": {
+    "on": 0.6399999856948853,
+    "off": 0.5199999856948853,
+    "objective": "balanced_f1"
+  }
+}

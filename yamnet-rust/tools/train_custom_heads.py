@@ -88,12 +88,16 @@ HEAD_DEFS = {
             "gasp",
             "door_wood_knock",
             "door_wood_creaks",
+            "wood",
+            "sawing",
+            "hammer",
+            "thump_and_thud",
             "clapping",
             "footsteps",
         ],
         "class_names": ["background", "rescue_combined"],
         "use_speech_data": True,
-        # Additional YAMNet classes OR-ed at runtime for behaviors not covered by local labels.
+        # Additional YAMNet classes OR-ed at runtime for behavior cues not reliably present in local labels.
         # 52: Stomach rumble
         # 360: Chopping (food)
         # 432: Chop
