@@ -92,6 +92,10 @@ HEAD_DEFS = {
             "sawing",
             "hammer",
             "thump_and_thud",
+            "scratching_performance_technique",
+            "breathing",
+            "sniff",
+            "scratch",
             "stomach_rumble",
             "heart_sounds_heartbeat",
             "heart_murmur",
@@ -103,15 +107,20 @@ HEAD_DEFS = {
         "class_names": ["background", "rescue_combined"],
         "use_speech_data": True,
         # Additional YAMNet classes OR-ed at runtime for behavior cues not reliably present in local labels.
+        # 36: Breathing
+        # 41: Snort
+        # 45: Sniff
         # 52: Stomach rumble
         # 59: Heart sounds, heartbeat
         # 60: Heart murmur
+        # 210: Scratching (performance technique)
         # 360: Chopping (food)
         # 432: Chop
         # 499: Pulse
         # 516: Throbbing
+        # 468: Scratch
         # 462: Whack, thwack
-        "extra_yamnet_class_ids": [52, 59, 60, 360, 432, 462, 499, 516],
+        "extra_yamnet_class_ids": [36, 41, 45, 52, 59, 60, 210, 360, 432, 462, 468, 499, 516],
     },
 }
 
