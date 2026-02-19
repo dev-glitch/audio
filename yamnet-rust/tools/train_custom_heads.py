@@ -99,10 +99,15 @@ HEAD_DEFS = {
         "use_speech_data": True,
         # Additional YAMNet classes OR-ed at runtime for behavior cues not reliably present in local labels.
         # 52: Stomach rumble
+        # 59: Heart sounds, heartbeat
+        # 60: Heart murmur
         # 360: Chopping (food)
         # 432: Chop
+        # 487: Rumble
+        # 499: Pulse
+        # 516: Throbbing
         # 462: Whack, thwack
-        "extra_yamnet_class_ids": [52, 360, 432, 462],
+        "extra_yamnet_class_ids": [52, 59, 60, 360, 432, 462, 487, 499, 516],
     },
 }
 

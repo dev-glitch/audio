@@ -75,7 +75,8 @@ Detailed report artifact:
   - `hammer`
   - `thump_and_thud`
 - Runtime OR safety net retained:
-  - `extra_yamnet_class_ids = [52, 360, 432, 462]` (`chopping/chop/whack` still OR-ed at inference).
+  - `extra_yamnet_class_ids = [52, 59, 60, 360, 432, 462, 487, 499, 516]`
+  - Coverage includes stomach/heart/throbbing-related YAMNet classes in addition to chopping cues.
 
 ### Training Command
 ```bash
