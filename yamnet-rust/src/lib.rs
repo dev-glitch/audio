@@ -8,6 +8,7 @@ pub mod inference;
 pub mod latency;
 pub mod max7219;
 pub mod mel_filterbank_data;
+pub mod pipeline;
 pub mod resampler;
 pub mod ring_buffer;
 #[cfg(feature = "rknn")]

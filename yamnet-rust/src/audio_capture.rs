@@ -623,10 +623,8 @@ where
     Ok(stream)
 }
 
-fn process_input_data<T>(
-    data: &[T],
-    ctx: &mut CallbackContext,
-) where
+fn process_input_data<T>(data: &[T], ctx: &mut CallbackContext)
+where
     T: Sample,
     f32: FromSample<T>,
 {

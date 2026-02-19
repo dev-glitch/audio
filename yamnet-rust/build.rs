@@ -1,6 +1,5 @@
 /// Build script: precomputes the mel filterbank weights at compile time.
 /// Generates `src/mel_filterbank_data.rs` with const arrays.
-
 use std::fs;
 use std::io::Write;
 
@@ -76,9 +75,16 @@ fn main() {
     writeln!(f).unwrap();
 
     // ROW_OFFSETS: [usize; MEL_BANDS + 1]
-    write!(f, "pub const ROW_OFFSETS: [usize; {}] = [", row_offsets.len()).unwrap();
+    write!(
+        f,
+        "pub const ROW_OFFSETS: [usize; {}] = [",
+        row_offsets.len()
+    )
+    .unwrap();
     for (i, v) in row_offsets.iter().enumerate() {
-        if i > 0 { write!(f, ", ").unwrap(); }
+        if i > 0 {
+            write!(f, ", ").unwrap();
+        }
         write!(f, "{}", v).unwrap();
     }
     writeln!(f, "];").unwrap();
@@ -86,7 +92,9 @@ fn main() {
     // START_BINS: [usize; MEL_BANDS]
     write!(f, "pub const START_BINS: [usize; {}] = [", start_bins.len()).unwrap();
     for (i, v) in start_bins.iter().enumerate() {
-        if i > 0 { write!(f, ", ").unwrap(); }
+        if i > 0 {
+            write!(f, ", ").unwrap();
+        }
         write!(f, "{}", v).unwrap();
     }
     writeln!(f, "];").unwrap();
@@ -94,7 +102,9 @@ fn main() {
     // WEIGHTS: [f32; N]
     write!(f, "pub const WEIGHTS: [f32; {}] = [", weights.len()).unwrap();
     for (i, v) in weights.iter().enumerate() {
-        if i > 0 { write!(f, ", ").unwrap(); }
+        if i > 0 {
+            write!(f, ", ").unwrap();
+        }
         // Use enough precision for bit-exact reproduction
         write!(f, "{:.10}", v).unwrap();
     }

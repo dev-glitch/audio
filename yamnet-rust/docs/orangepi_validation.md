@@ -78,3 +78,17 @@ Verify:
 - RKNN run is functional on target runtime
 - `FFT`/`Inference` timing lines are produced for both backends
 - throughput and drop behavior are acceptable for deployment mode
+
+## 6) Mode Matrix (Baseline vs Batched vs Pipeline)
+
+Use script:
+```bash
+cd yamnet-rust
+tools/benchmark_modes.sh
+```
+
+Verify:
+- `onnx_batched_spatial` shows lower or equal p95 inference vs `onnx_baseline_spatial`
+- no sustained increase in `onnx_failures` after batching is enabled
+- `onnx_mono_pipeline` keeps `pipeline_submit_drops=0` and `pipeline_invalid_results=0`
+- logs are captured per mode in the script output directory

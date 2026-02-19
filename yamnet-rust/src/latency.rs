@@ -1,5 +1,4 @@
 /// Latency profiling and CSV logging.
-
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -104,7 +103,10 @@ impl LatencyDebug {
         });
 
         if let Some(w) = self.writer.as_mut() {
-            let t_sec = input.frame_done.duration_since(self.start_time).as_secs_f32();
+            let t_sec = input
+                .frame_done
+                .duration_since(self.start_time)
+                .as_secs_f32();
             if let Err(err) = writeln!(
                 w,
                 "{:.3},{},{},{:.6},{:.3},{:.3},{:.3},{:.3},{:.3}",
@@ -151,9 +153,9 @@ impl LatencyDebug {
             Some(v) => v,
             None => return,
         };
-        let (period_mean, period_p50, period_p95) = self
-            .stats(|s| s.frame_period_ms)
-            .unwrap_or((f32::NAN, f32::NAN, f32::NAN));
+        let (period_mean, period_p50, period_p95) =
+            self.stats(|s| s.frame_period_ms)
+                .unwrap_or((f32::NAN, f32::NAN, f32::NAN));
 
         eprintln!(
             "Latency stats (n={}): fft ms mean/p50/p95={:.2}/{:.2}/{:.2} | inf ms mean/p50/p95={:.2}/{:.2}/{:.2} | stage ms mean/p50/p95={:.2}/{:.2}/{:.2} | loop ms mean/p50/p95={:.2}/{:.2}/{:.2} | frame_period ms mean/p50/p95={:.2}/{:.2}/{:.2}",

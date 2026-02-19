@@ -10,6 +10,39 @@ pub struct PredictionView<'a> {
     pub embeddings: Option<&'a [f32]>,
 }
 
+pub struct BatchPredictionView<'a> {
+    batch_size: usize,
+    score_stride: usize,
+    embedding_stride: usize,
+    pub scores: &'a [f32],
+    pub embeddings: Option<&'a [f32]>,
+}
+
+impl<'a> BatchPredictionView<'a> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.batch_size
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.batch_size == 0
+    }
+
+    #[inline]
+    pub fn scores_at(&self, idx: usize) -> &'a [f32] {
+        let start = idx * self.score_stride;
+        &self.scores[start..start + self.score_stride]
+    }
+
+    #[inline]
+    pub fn embeddings_at(&self, idx: usize) -> Option<&'a [f32]> {
+        let all = self.embeddings?;
+        let start = idx * self.embedding_stride;
+        Some(&all[start..start + self.embedding_stride])
+    }
+}
+
 pub struct YamnetModel {
     session: Session,
     scores_output_idx: usize,
@@ -21,6 +54,10 @@ pub struct YamnetModel {
 const INPUT_FRAMES: usize = 96;
 const INPUT_BANDS: usize = 64;
 const INPUT_LEN: usize = INPUT_FRAMES * INPUT_BANDS;
+const SCORES_LEN: usize = 521;
+const EMBEDDING_LEN: usize = 1024;
+const SCORES_LEN_I64: i64 = SCORES_LEN as i64;
+const EMBEDDING_LEN_I64: i64 = EMBEDDING_LEN as i64;
 
 impl YamnetModel {
     pub fn new<P: AsRef<Path>>(model_path: P, intra_threads: usize) -> Result<Self> {
@@ -41,8 +78,8 @@ impl YamnetModel {
             session,
             scores_output_idx,
             embedding_output_idx,
-            scores_buffer: Vec::with_capacity(521),
-            embedding_buffer: Vec::with_capacity(1024),
+            scores_buffer: Vec::with_capacity(SCORES_LEN),
+            embedding_buffer: Vec::with_capacity(EMBEDDING_LEN),
         })
     }
 
@@ -77,30 +114,61 @@ impl YamnetModel {
     }
 
     pub fn predict(&mut self, spectrogram: &[f32]) -> Result<&[f32]> {
-        let pred = self.predict_with_embeddings(spectrogram)?;
-        Ok(pred.scores)
+        self.predict_batch_scores(spectrogram, 1)
     }
 
     pub fn predict_with_embeddings(&mut self, spectrogram: &[f32]) -> Result<PredictionView<'_>> {
-        if spectrogram.len() != INPUT_LEN {
+        let batch = self.predict_batch_with_embeddings(spectrogram, 1)?;
+        Ok(PredictionView {
+            scores: batch.scores_at(0),
+            embeddings: batch.embeddings_at(0),
+        })
+    }
+
+    pub fn predict_batch_with_embeddings(
+        &mut self,
+        spectrogram_batch: &[f32],
+        batch_size: usize,
+    ) -> Result<BatchPredictionView<'_>> {
+        if batch_size == 0 {
+            anyhow::bail!("Batch size must be >= 1");
+        }
+        let expected = batch_size * INPUT_LEN;
+        if spectrogram_batch.len() != expected {
             anyhow::bail!(
-                "Invalid spectrogram length: expected {}, got {}",
+                "Invalid spectrogram batch length: expected {} (batch {} x {}), got {}",
+                expected,
+                batch_size,
                 INPUT_LEN,
-                spectrogram.len()
+                spectrogram_batch.len()
             );
         }
 
-        let input_value =
-            TensorRef::from_array_view(([1_usize, INPUT_FRAMES, INPUT_BANDS], spectrogram))?;
+        let input_value = TensorRef::from_array_view((
+            [batch_size, INPUT_FRAMES, INPUT_BANDS],
+            spectrogram_batch,
+        ))?;
         let inputs = ort::inputs![input_value];
-
         let outputs = self.session.run(inputs)?;
-        let (_, score_data) = outputs[self.scores_output_idx].try_extract_tensor::<f32>()?;
-        self.scores_buffer.resize(score_data.len(), 0.0);
-        self.scores_buffer.copy_from_slice(score_data);
+        extract_scores_from_outputs(
+            &outputs,
+            self.scores_output_idx,
+            &mut self.scores_buffer,
+            batch_size,
+        )?;
 
         let embeddings = if let Some(idx) = self.embedding_output_idx {
             let (_, emb_data) = outputs[idx].try_extract_tensor::<f32>()?;
+            let expected_embeddings = batch_size * EMBEDDING_LEN;
+            if emb_data.len() != expected_embeddings {
+                anyhow::bail!(
+                    "Unexpected embeddings output length: expected {} (batch {} x {}), got {}",
+                    expected_embeddings,
+                    batch_size,
+                    EMBEDDING_LEN,
+                    emb_data.len()
+                );
+            }
             self.embedding_buffer.resize(emb_data.len(), 0.0);
             self.embedding_buffer.copy_from_slice(emb_data);
             Some(self.embedding_buffer.as_slice())
@@ -108,11 +176,70 @@ impl YamnetModel {
             None
         };
 
-        Ok(PredictionView {
+        Ok(BatchPredictionView {
+            batch_size,
+            score_stride: SCORES_LEN,
+            embedding_stride: EMBEDDING_LEN,
             scores: self.scores_buffer.as_slice(),
             embeddings,
         })
     }
+
+    pub fn predict_batch_scores(
+        &mut self,
+        spectrogram_batch: &[f32],
+        batch_size: usize,
+    ) -> Result<&[f32]> {
+        if batch_size == 0 {
+            anyhow::bail!("Batch size must be >= 1");
+        }
+        let expected = batch_size * INPUT_LEN;
+        if spectrogram_batch.len() != expected {
+            anyhow::bail!(
+                "Invalid spectrogram batch length: expected {} (batch {} x {}), got {}",
+                expected,
+                batch_size,
+                INPUT_LEN,
+                spectrogram_batch.len()
+            );
+        }
+
+        let input_value = TensorRef::from_array_view((
+            [batch_size, INPUT_FRAMES, INPUT_BANDS],
+            spectrogram_batch,
+        ))?;
+        let inputs = ort::inputs![input_value];
+        let outputs = self.session.run(inputs)?;
+        extract_scores_from_outputs(
+            &outputs,
+            self.scores_output_idx,
+            &mut self.scores_buffer,
+            batch_size,
+        )?;
+        Ok(self.scores_buffer.as_slice())
+    }
+}
+
+fn extract_scores_from_outputs(
+    outputs: &ort::session::SessionOutputs<'_>,
+    scores_output_idx: usize,
+    scores_buffer: &mut Vec<f32>,
+    batch_size: usize,
+) -> Result<()> {
+    let (_, score_data) = outputs[scores_output_idx].try_extract_tensor::<f32>()?;
+    let expected_scores = batch_size * SCORES_LEN;
+    if score_data.len() != expected_scores {
+        anyhow::bail!(
+            "Unexpected score output length: expected {} (batch {} x {}), got {}",
+            expected_scores,
+            batch_size,
+            SCORES_LEN,
+            score_data.len()
+        );
+    }
+    scores_buffer.resize(score_data.len(), 0.0);
+    scores_buffer.copy_from_slice(score_data);
+    Ok(())
 }
 
 fn tensor_last_dim(dtype: &ValueType) -> Option<i64> {
@@ -129,8 +256,8 @@ fn detect_outputs(session: &Session) -> Result<(usize, Option<usize>)> {
 
     for (idx, out) in outputs.iter().enumerate() {
         match tensor_last_dim(out.dtype()) {
-            Some(521) => score_matches.push(idx),
-            Some(1024) => embedding_matches.push(idx),
+            Some(SCORES_LEN_I64) => score_matches.push(idx),
+            Some(EMBEDDING_LEN_I64) => embedding_matches.push(idx),
             _ => {}
         }
     }
@@ -178,4 +305,29 @@ fn detect_outputs(session: &Session) -> Result<(usize, Option<usize>)> {
     };
 
     Ok((scores_output_idx, embedding_output_idx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BatchPredictionView;
+
+    #[test]
+    fn batch_prediction_view_indexes_rows() {
+        let scores = vec![0.1f32, 0.2, 0.3, 0.4];
+        let embeddings = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let view = BatchPredictionView {
+            batch_size: 2,
+            score_stride: 2,
+            embedding_stride: 3,
+            scores: &scores,
+            embeddings: Some(&embeddings),
+        };
+
+        assert_eq!(view.len(), 2);
+        assert!(!view.is_empty());
+        assert_eq!(view.scores_at(0), &[0.1, 0.2]);
+        assert_eq!(view.scores_at(1), &[0.3, 0.4]);
+        assert_eq!(view.embeddings_at(0).unwrap(), &[1.0, 2.0, 3.0]);
+        assert_eq!(view.embeddings_at(1).unwrap(), &[4.0, 5.0, 6.0]);
+    }
 }

@@ -1,5 +1,4 @@
 /// Audio resampling: FIR decimation and linear interpolation.
-
 use crate::{CHUNK_SAMPLES, SAMPLE_RATE};
 
 pub enum ResamplerMode {

@@ -10,6 +10,13 @@ CLASS_MAP="${CLASS_MAP:-../yamnet_class_map.csv}"
 CUSTOM_HEAD="${CUSTOM_HEAD:-models/rescue_combined_head.json}"
 HOP_SEC="${HOP_SEC:-0.48}"
 RUN_SEC="${RUN_SEC:-20}"
+BEAM_BATCH="${BEAM_BATCH:-off}"
+PIPELINE="${PIPELINE:-off}"
+
+PIPELINE_ARG=()
+if [[ "$PIPELINE" == "on" ]]; then
+  PIPELINE_ARG+=(--pipeline)
+fi
 
 BIN="./target/release/yamnet-rust"
 if [[ ! -x "$BIN" ]]; then
@@ -28,6 +35,8 @@ timeout "$RUN_SEC" "$BIN" \
   --class-map "$CLASS_MAP" \
   --custom-head "$CUSTOM_HEAD" \
   --hop-sec "$HOP_SEC" \
+  --beam-batch "$BEAM_BATCH" \
+  "${PIPELINE_ARG[@]}" \
   --profile >"$ONNX_LOG" 2>&1 || true
 
 echo "[2/2] running RKNN for ${RUN_SEC}s ..."
@@ -36,6 +45,7 @@ timeout "$RUN_SEC" "$BIN" \
   --rknn-model "$MODEL_RKNN" \
   --class-map "$CLASS_MAP" \
   --hop-sec "$HOP_SEC" \
+  --beam-batch off \
   --profile >"$RKNN_LOG" 2>&1 || true
 
 echo

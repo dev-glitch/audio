@@ -163,10 +163,18 @@ impl CustomHead {
             );
         }
 
+        let dim = self.feature_dim;
         let score_single = |linear: &RawLinearModel| -> f32 {
             let mut z = linear.raw_bias;
-            for (&feature, &weight) in features.iter().zip(linear.raw_weights.iter()) {
-                z += feature * weight;
+            let feat_ptr = features.as_ptr();
+            let w_ptr = linear.raw_weights.as_ptr();
+            let mut i = 0usize;
+            while i < dim {
+                // Safety: `features` and `raw_weights` lengths were validated to `feature_dim`.
+                let f = unsafe { *feat_ptr.add(i) };
+                let w = unsafe { *w_ptr.add(i) };
+                z = f.mul_add(w, z);
+                i += 1;
             }
             z
         };
@@ -456,7 +464,9 @@ mod tests {
         let artifact = parse_artifact(raw).expect("parse should succeed");
         let head = CustomHead::from_artifact(artifact).expect("head should build");
         assert!(head.has_artifact_calibration());
-        let thresholds = head.recommended_thresholds().expect("thresholds should exist");
+        let thresholds = head
+            .recommended_thresholds()
+            .expect("thresholds should exist");
         assert_eq!(thresholds.0, 0.62);
         assert_eq!(thresholds.1, 0.48);
         assert_eq!(thresholds.2, "balanced_f1");

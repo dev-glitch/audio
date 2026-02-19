@@ -172,6 +172,9 @@ cd yamnet-rust && cargo run --release -- \
 - `--doa-smooth-alpha A`: DoA EMA smoothing on the unit circle (`0` disables, `0.8` stable, `0.95` very stable).
 - `--num-beams`: number of steered beams to infer and fuse (effective beams is `1` when spatial is disabled).
 - `--beam-fusion max|max2mean|mean`: beam fusion strategy before smoothing/hysteresis.
+- `--beam-batch on|off`: ONNX-only beam batching (multi-beam path); auto-disables on runtime/model incompatibility.
+- `--pipeline`: enable mono async pipeline (FFT worker + inference worker) for ONNX non-spatial mode.
+- `--pipeline-queue-depth N`: queue depth per stage when `--pipeline` is enabled.
 - `--max7219-frame-file /tmp/max7219_frame.txt`: write arrow frames for a 2x2 MAX7219 matrix scaffold.
 - `--max7219-bridge-file /path/to/bridge`: optional bridge endpoint (file/FIFO) for external MAX7219 writer process.
 - `--max7219-health-file /tmp/max7219_health.txt`: write health/status counters for MAX7219 runtime path.
@@ -223,6 +226,7 @@ perf report
 Helper scripts:
 - `yamnet-rust/tools/profile_orangepi.sh`: wraps ONNX run with `--profile` and optional `perf stat`/`perf record`.
 - `yamnet-rust/tools/compare_backends.sh`: runs ONNX vs RKNN and prints stage timing summaries (requires RKNN build/runtime on-device).
+- `yamnet-rust/tools/benchmark_modes.sh`: runs baseline/batched/pipeline mode matrix and prints compact summaries.
 - `yamnet-rust/docs/orangepi_validation.md`: reproducible validation checklist and test matrix.
 
 ## Current Heads in `yamnet-rust/models/`

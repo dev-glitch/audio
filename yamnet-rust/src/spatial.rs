@@ -15,7 +15,7 @@ pub enum MicPreset {
     /// A generic fallback geometry (square for 4ch, otherwise a circle).
     Default,
     /// miniDSP UMA-16 MEMS array geometry (from Acoular `minidsp_uma-16.xml`).
-    Uma16, 
+    Uma16,
     /// miniDSP UMA-16 MEMS array mirrored geometry (from Acoular `minidsp_uma-16_mirrored.xml`).
     Uma16Mirrored,
     /// 4-channel square array with ~5cm spacing.
@@ -288,7 +288,11 @@ fn estimate_pairwise_lags_into(
     out.clear();
     out.reserve(pairs.saturating_sub(out.capacity()));
 
-    let pair_cap = if used_channels >= 8 { 40usize } else { usize::MAX };
+    let pair_cap = if used_channels >= 8 {
+        40usize
+    } else {
+        usize::MAX
+    };
     for meta in pair_meta_sorted {
         if meta.i >= used_channels || meta.j >= used_channels {
             continue;

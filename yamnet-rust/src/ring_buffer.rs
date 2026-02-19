@@ -42,12 +42,10 @@ impl AudioRingBuffer {
             (samples, n)
         };
         let first = write_n.min(cap - self.write_idx);
-        self.buffer[self.write_idx..self.write_idx + first]
-            .copy_from_slice(&src[..first]);
+        self.buffer[self.write_idx..self.write_idx + first].copy_from_slice(&src[..first]);
         let remaining = write_n - first;
         if remaining > 0 {
-            self.buffer[..remaining]
-                .copy_from_slice(&src[first..first + remaining]);
+            self.buffer[..remaining].copy_from_slice(&src[first..first + remaining]);
         }
         self.write_idx = (self.write_idx + write_n) % cap;
         self.len = (self.len + n).min(cap);

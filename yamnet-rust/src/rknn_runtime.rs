@@ -30,8 +30,11 @@ extern "C" {
         extend: *mut rknn_output_extend,
     ) -> c_int;
 
-    fn rknn_outputs_release(ctx: rknn_context, n_outputs: c_uint, outputs: *mut rknn_output)
-    -> c_int;
+    fn rknn_outputs_release(
+        ctx: rknn_context,
+        n_outputs: c_uint,
+        outputs: *mut rknn_output,
+    ) -> c_int;
 }
 
 #[allow(non_camel_case_types)]
@@ -46,8 +49,9 @@ enum rknn_core_mask {
     RKNN_NPU_CORE_1 = 2,
     RKNN_NPU_CORE_2 = 4,
     RKNN_NPU_CORE_0_1 = Self::RKNN_NPU_CORE_0 as isize | Self::RKNN_NPU_CORE_1 as isize,
-    RKNN_NPU_CORE_0_1_2 =
-        Self::RKNN_NPU_CORE_0 as isize | Self::RKNN_NPU_CORE_1 as isize | Self::RKNN_NPU_CORE_2 as isize,
+    RKNN_NPU_CORE_0_1_2 = Self::RKNN_NPU_CORE_0 as isize
+        | Self::RKNN_NPU_CORE_1 as isize
+        | Self::RKNN_NPU_CORE_2 as isize,
 }
 
 #[allow(non_camel_case_types)]

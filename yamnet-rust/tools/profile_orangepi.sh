@@ -11,6 +11,8 @@ set -euo pipefail
 #   CLASS_MAP=../yamnet_class_map.csv
 #   CUSTOM_HEAD=models/rescue_combined_head.json
 #   HOP_SEC=0.48
+#   BEAM_BATCH=on|off
+#   PIPELINE=on|off
 #   PERF_TIMEOUT_MS=10000
 #   PERF_RECORD_FREQ=99
 
@@ -19,6 +21,8 @@ MODEL="${MODEL:-../yamnet_with_embeddings.onnx}"
 CLASS_MAP="${CLASS_MAP:-../yamnet_class_map.csv}"
 CUSTOM_HEAD="${CUSTOM_HEAD:-models/rescue_combined_head.json}"
 HOP_SEC="${HOP_SEC:-0.48}"
+BEAM_BATCH="${BEAM_BATCH:-on}"
+PIPELINE="${PIPELINE:-off}"
 PERF_TIMEOUT_MS="${PERF_TIMEOUT_MS:-10000}"
 PERF_RECORD_FREQ="${PERF_RECORD_FREQ:-99}"
 
@@ -32,8 +36,13 @@ BASE_ARGS=(
   --class-map "$CLASS_MAP"
   --custom-head "$CUSTOM_HEAD"
   --hop-sec "$HOP_SEC"
+  --beam-batch "$BEAM_BATCH"
   --profile
 )
+
+if [[ "$PIPELINE" == "on" ]]; then
+  BASE_ARGS+=(--pipeline)
+fi
 
 case "$MODE" in
   profile)

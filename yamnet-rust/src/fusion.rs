@@ -1,5 +1,4 @@
 /// Multi-beam score fusion strategies.
-
 use clap::ValueEnum;
 
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
@@ -127,8 +126,18 @@ mod tests {
         let mut primary = vec![0.0; 3];
         let mut secondary = vec![0.0; 3];
         init_fused_scores(BeamFusionArg::Max2Mean, 3, &mut primary, &mut secondary);
-        fuse_scores_one_beam(BeamFusionArg::Max2Mean, &mut primary, &mut secondary, &[0.8, 0.2, 0.5]);
-        fuse_scores_one_beam(BeamFusionArg::Max2Mean, &mut primary, &mut secondary, &[0.6, 0.4, 0.3]);
+        fuse_scores_one_beam(
+            BeamFusionArg::Max2Mean,
+            &mut primary,
+            &mut secondary,
+            &[0.8, 0.2, 0.5],
+        );
+        fuse_scores_one_beam(
+            BeamFusionArg::Max2Mean,
+            &mut primary,
+            &mut secondary,
+            &[0.6, 0.4, 0.3],
+        );
         finalize_fused_scores(BeamFusionArg::Max2Mean, &mut primary, &secondary, 2);
         assert!((primary[0] - 0.7).abs() < 1e-5);
         assert!((primary[1] - 0.3).abs() < 1e-5);
@@ -140,8 +149,18 @@ mod tests {
         let mut primary = vec![0.0; 2];
         let mut secondary = vec![0.0; 2];
         init_fused_scores(BeamFusionArg::Mean, 2, &mut primary, &mut secondary);
-        fuse_scores_one_beam(BeamFusionArg::Mean, &mut primary, &mut secondary, &[0.8, 0.2]);
-        fuse_scores_one_beam(BeamFusionArg::Mean, &mut primary, &mut secondary, &[0.4, 0.6]);
+        fuse_scores_one_beam(
+            BeamFusionArg::Mean,
+            &mut primary,
+            &mut secondary,
+            &[0.8, 0.2],
+        );
+        fuse_scores_one_beam(
+            BeamFusionArg::Mean,
+            &mut primary,
+            &mut secondary,
+            &[0.4, 0.6],
+        );
         finalize_fused_scores(BeamFusionArg::Mean, &mut primary, &secondary, 2);
         assert!((primary[0] - 0.6).abs() < 1e-5);
         assert!((primary[1] - 0.4).abs() < 1e-5);

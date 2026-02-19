@@ -41,3 +41,18 @@ codegen-units = 1
 panic = "abort"
 strip = true
 overflow-checks = false
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "feature_extraction"
+harness = false
+
+[[bench]]
+name = "ring_buffer"
+harness = false
+
+[[bench]]
+name = "resampler"
+harness = false
