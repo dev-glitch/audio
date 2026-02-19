@@ -18,11 +18,16 @@
     "footsteps",
     "gasp",
     "hammer",
+    "heart_murmur",
+    "heart_sounds_heartbeat",
     "laughing",
     "mantra",
+    "pulse",
     "sawing",
     "sigh",
     "speech",
+    "stomach_rumble",
+    "throbbing",
     "thump_and_thud",
     "whispering",
     "wood"
@@ -3168,7 +3173,6 @@
     360,
     432,
     462,
-    487,
     499,
     516
   ]

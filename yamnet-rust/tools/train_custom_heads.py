@@ -92,6 +92,11 @@ HEAD_DEFS = {
             "sawing",
             "hammer",
             "thump_and_thud",
+            "stomach_rumble",
+            "heart_sounds_heartbeat",
+            "heart_murmur",
+            "pulse",
+            "throbbing",
             "clapping",
             "footsteps",
         ],
@@ -103,11 +108,10 @@ HEAD_DEFS = {
         # 60: Heart murmur
         # 360: Chopping (food)
         # 432: Chop
-        # 487: Rumble
         # 499: Pulse
         # 516: Throbbing
         # 462: Whack, thwack
-        "extra_yamnet_class_ids": [52, 59, 60, 360, 432, 462, 487, 499, 516],
+        "extra_yamnet_class_ids": [52, 59, 60, 360, 432, 462, 499, 516],
     },
 }
 

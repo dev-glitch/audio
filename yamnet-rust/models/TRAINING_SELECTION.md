@@ -74,9 +74,15 @@ Detailed report artifact:
   - `sawing`
   - `hammer`
   - `thump_and_thud`
+  - `stomach_rumble`
+  - `heart_sounds_heartbeat`
+  - `heart_murmur`
+  - `pulse`
+  - `throbbing`
 - Runtime OR safety net retained:
-  - `extra_yamnet_class_ids = [52, 59, 60, 360, 432, 462, 487, 499, 516]`
+  - `extra_yamnet_class_ids = [52, 59, 60, 360, 432, 462, 499, 516]`
   - Coverage includes stomach/heart/throbbing-related YAMNet classes in addition to chopping cues.
+  - General `Rumble` (`487`) is intentionally excluded.
 
 ### Training Command
 ```bash

@@ -111,6 +111,11 @@ heads:
       - sawing
       - hammer
       - thump_and_thud
+      - stomach_rumble
+      - heart_sounds_heartbeat
+      - heart_murmur
+      - pulse
+      - throbbing
       - clapping
       - footsteps
     hard_negatives:
