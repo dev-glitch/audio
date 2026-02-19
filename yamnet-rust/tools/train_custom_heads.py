@@ -16,17 +16,18 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import random
 import time
 from pathlib import Path
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import onnxruntime as ort
 import soundfile as sf
 from scipy import signal
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import classification_report
+from sklearn.metrics import classification_report, precision_recall_fscore_support
 from sklearn.preprocessing import StandardScaler
 
 SAMPLE_RATE = 16000
@@ -143,6 +144,56 @@ def parse_args():
     p.add_argument("--speech-val-ratio", type=float, default=0.15)
     p.add_argument("--mix-fire-aug", type=int, default=1)
     p.add_argument("--seed", type=int, default=1337)
+    p.add_argument(
+        "--calibration",
+        type=str,
+        choices=["off", "platt"],
+        default="platt",
+        help="Probability calibration mode applied to head logits before threshold sweep/export.",
+    )
+    p.add_argument(
+        "--threshold-objective",
+        type=str,
+        choices=["balanced_f1"],
+        default="balanced_f1",
+        help="Objective used for threshold recommendation.",
+    )
+    p.add_argument(
+        "--threshold-grid-points",
+        type=int,
+        default=401,
+        help="Number of candidate thresholds in [0,1] for recommendation sweep.",
+    )
+    p.add_argument(
+        "--hysteresis-gap",
+        type=float,
+        default=0.12,
+        help="Default gap for recommended off-threshold: off=max(0,on-gap).",
+    )
+    p.add_argument(
+        "--ensemble-members",
+        type=int,
+        default=1,
+        help="Number of logistic members to train per head. >1 exports binary_logreg_ensemble.",
+    )
+    p.add_argument(
+        "--ensemble-seed-stride",
+        type=int,
+        default=997,
+        help="Seed stride between ensemble members.",
+    )
+    p.add_argument(
+        "--ensemble-bootstrap-ratio",
+        type=float,
+        default=1.0,
+        help="Bootstrap sample ratio per member. 1.0 samples train size with replacement.",
+    )
+    p.add_argument(
+        "--label-pack-config",
+        type=Path,
+        default=None,
+        help="Optional JSON/YAML file with per-head positives/hard_negatives/aux_negatives overrides.",
+    )
     return p.parse_args()
 
 
@@ -526,10 +577,155 @@ def build_feature_dataset(
     )
 
 
+def logistic_sigmoid(x: np.ndarray) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float64)
+    out = np.empty_like(x, dtype=np.float64)
+    pos = x >= 0
+    neg = ~pos
+    out[pos] = 1.0 / (1.0 + np.exp(-x[pos]))
+    ex = np.exp(x[neg])
+    out[neg] = ex / (1.0 + ex)
+    return out.astype(np.float32)
+
+
+def balanced_f1(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    _, _, f1, _ = precision_recall_fscore_support(
+        y_true, y_pred, labels=[0, 1], zero_division=0
+    )
+    if len(f1) < 2:
+        return 0.0
+    return float((f1[0] + f1[1]) * 0.5)
+
+
+def sweep_thresholds(
+    y_true: np.ndarray, probs: np.ndarray, grid_points: int
+) -> Dict[str, float]:
+    thresholds = np.linspace(0.0, 1.0, max(11, int(grid_points)), dtype=np.float32)
+    best = {
+        "threshold": 0.5,
+        "balanced_f1": -1.0,
+        "f1_pos": 0.0,
+        "precision_pos": 0.0,
+        "recall_pos": 0.0,
+    }
+    for t in thresholds:
+        pred = (probs >= t).astype(np.int64)
+        precision, recall, f1, _ = precision_recall_fscore_support(
+            y_true, pred, labels=[0, 1], zero_division=0
+        )
+        if len(f1) < 2:
+            continue
+        bf1 = float((f1[0] + f1[1]) * 0.5)
+        f1_pos = float(f1[1])
+        if bf1 > best["balanced_f1"] or (math.isclose(bf1, best["balanced_f1"]) and t > best["threshold"]):
+            best = {
+                "threshold": float(t),
+                "balanced_f1": bf1,
+                "f1_pos": f1_pos,
+                "precision_pos": float(precision[1]),
+                "recall_pos": float(recall[1]),
+            }
+    return best
+
+
+def fit_platt_calibration(logits: np.ndarray, y_true: np.ndarray, seed: int) -> Optional[Tuple[float, float]]:
+    if np.unique(y_true).size < 2:
+        return None
+    platt = LogisticRegression(max_iter=2000, solver="lbfgs", random_state=seed)
+    platt.fit(logits.reshape(-1, 1), y_true)
+    a = float(platt.coef_[0][0])
+    b = float(platt.intercept_[0])
+    if not np.isfinite(a) or not np.isfinite(b):
+        return None
+    return a, b
+
+
+def load_label_pack_config(path: Optional[Path]) -> Dict[str, dict]:
+    if path is None:
+        return {}
+    if not path.exists():
+        raise FileNotFoundError(f"label pack config not found: {path}")
+    raw = path.read_text()
+    if path.suffix.lower() == ".json":
+        data = json.loads(raw)
+    else:
+        try:
+            import yaml  # type: ignore
+        except Exception as exc:
+            raise RuntimeError(
+                "YAML label pack requires pyyaml; install it or provide JSON config."
+            ) from exc
+        data = yaml.safe_load(raw)
+    if not isinstance(data, dict):
+        raise ValueError("label pack config must deserialize to a dictionary")
+    if "heads" in data:
+        heads = data.get("heads")
+        if not isinstance(heads, dict):
+            raise ValueError("label pack config key 'heads' must be a dictionary")
+        data = heads
+    return data
+
+
+def resolve_head_overrides(head_name: str, base_spec: dict, label_pack: Dict[str, dict]) -> dict:
+    spec = dict(base_spec)
+    override = label_pack.get(head_name)
+    if not isinstance(override, dict):
+        return spec
+
+    positives = override.get("positives")
+    hard_negatives = override.get("hard_negatives")
+    aux_negatives = override.get("aux_negatives")
+    if positives is not None:
+        spec["positive_labels"] = [str(x) for x in positives]
+    if hard_negatives is not None:
+        spec["hard_negative_labels"] = [str(x) for x in hard_negatives]
+    if aux_negatives is not None:
+        spec["aux_negative_labels"] = [str(x) for x in aux_negatives]
+    if "use_speech_data" in override:
+        spec["use_speech_data"] = bool(override["use_speech_data"])
+    return spec
+
+
+def train_member(
+    train_x: np.ndarray,
+    train_y: np.ndarray,
+    seed: int,
+    bootstrap_ratio: float,
+) -> Tuple[StandardScaler, LogisticRegression]:
+    sample_size = max(1, int(round(len(train_x) * max(0.1, bootstrap_ratio))))
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(train_x), size=sample_size, endpoint=False)
+    x = train_x[idx]
+    y = train_y[idx]
+
+    scaler = StandardScaler()
+    xn = scaler.fit_transform(x)
+    clf = LogisticRegression(
+        max_iter=3000,
+        class_weight="balanced",
+        solver="lbfgs",
+        random_state=seed,
+    )
+    clf.fit(xn, y)
+    return scaler, clf
+
+
+def member_logit(scaler: StandardScaler, clf: LogisticRegression, x: np.ndarray) -> np.ndarray:
+    xn = scaler.transform(x)
+    z = clf.decision_function(xn)
+    return np.asarray(z, dtype=np.float32)
+
+
 def main():
     args = parse_args()
+    if args.ensemble_members < 1:
+        raise ValueError("--ensemble-members must be >= 1")
+    if args.threshold_grid_points < 11:
+        raise ValueError("--threshold-grid-points must be >= 11")
+
     rng = random.Random(args.seed)
     np.random.seed(args.seed)
+    label_pack = load_label_pack_config(args.label_pack_config)
 
     requested_heads = [h.strip() for h in args.heads.split(",") if h.strip()]
     for h in requested_heads:
@@ -559,12 +755,15 @@ def main():
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     for head_name in requested_heads:
-        spec = HEAD_DEFS[head_name]
+        spec = resolve_head_overrides(head_name, HEAD_DEFS[head_name], label_pack)
         positive_labels = set(spec["positive_labels"])
+        hard_negative_labels = set(spec.get("hard_negative_labels", HARD_NEGATIVE_LABELS))
+        aux_negative_labels = set(spec.get("aux_negative_labels", []))
 
         positives: List[dict] = []
         negatives: List[dict] = []
         hard_negatives: List[dict] = []
+        aux_negatives: List[dict] = []
 
         for label, rows in esc_rows_by_label.items():
             for row in rows:
@@ -576,8 +775,10 @@ def main():
                 else:
                     sample["target"] = 0
                     negatives.append(sample)
-                    if label in HARD_NEGATIVE_LABELS:
+                    if label in hard_negative_labels:
                         hard_negatives.append(sample)
+                    if label in aux_negative_labels:
+                        aux_negatives.append(sample)
 
         if spec["use_speech_data"] and speech_rows:
             for row in speech_rows:
@@ -594,6 +795,13 @@ def main():
                 else:
                     sample["target"] = 0
                     negatives.append(sample)
+                    if sample["label"] in hard_negative_labels:
+                        hard_negatives.append(sample)
+                    if sample["label"] in aux_negative_labels:
+                        aux_negatives.append(sample)
+
+        if aux_negatives:
+            negatives.extend(aux_negatives)
 
         boost_copies = max(0, int(round(args.hard_negative_boost)) - 1)
         for _ in range(boost_copies):
@@ -602,7 +810,8 @@ def main():
         print(
             f"\n=== Head: {head_name} ===\n"
             f"positive labels: {sorted(positive_labels)}\n"
-            f"positives={len(positives)} negatives={len(negatives)} hard_neg={len(hard_negatives)}"
+            f"positives={len(positives)} negatives={len(negatives)} "
+            f"hard_neg={len(hard_negatives)} aux_neg={len(aux_negatives)}"
         )
 
         train_x, train_y, val_x, val_y = build_feature_dataset(
@@ -625,50 +834,110 @@ def main():
             f"pos_train={(train_y == 1).sum()} neg_train={(train_y == 0).sum()}"
         )
 
-        scaler = StandardScaler()
-        train_xn = scaler.fit_transform(train_x)
-        val_xn = scaler.transform(val_x)
+        trained_members: List[Tuple[StandardScaler, LogisticRegression, int]] = []
+        val_member_logits: List[np.ndarray] = []
+        for member_idx in range(args.ensemble_members):
+            member_seed = int(args.seed + member_idx * args.ensemble_seed_stride)
+            scaler, clf = train_member(
+                train_x=train_x,
+                train_y=train_y,
+                seed=member_seed,
+                bootstrap_ratio=args.ensemble_bootstrap_ratio,
+            )
+            val_logit = member_logit(scaler, clf, val_x)
+            trained_members.append((scaler, clf, member_seed))
+            val_member_logits.append(val_logit)
 
-        clf = LogisticRegression(
-            max_iter=3000,
-            class_weight="balanced",
-            solver="lbfgs",
-            random_state=args.seed,
-        )
-        clf.fit(train_xn, train_y)
-        val_pred = clf.predict(val_xn)
+        val_logits = np.mean(np.stack(val_member_logits, axis=0), axis=0).astype(np.float32)
+        raw_probs = logistic_sigmoid(val_logits)
+
+        calibration = None
+        calibrated_probs = raw_probs
+        if args.calibration == "platt":
+            calibration = fit_platt_calibration(val_logits, val_y, args.seed)
+            if calibration is not None:
+                a, b = calibration
+                calibrated_probs = logistic_sigmoid((a * val_logits + b).astype(np.float32))
+
+        sweep = sweep_thresholds(val_y, calibrated_probs, args.threshold_grid_points)
+        rec_on = float(sweep["threshold"])
+        rec_off = float(max(0.0, min(rec_on - 1e-4, rec_on - args.hysteresis_gap)))
+        val_pred = (calibrated_probs >= rec_on).astype(np.int64)
+
         print(classification_report(val_y, val_pred, digits=4))
+        print(
+            f"threshold objective={args.threshold_objective} best_on={rec_on:.4f} "
+            f"recommended_off={rec_off:.4f} balanced_f1={sweep['balanced_f1']:.4f} "
+            f"f1_pos={sweep['f1_pos']:.4f}"
+        )
+
+        root_scaler, root_clf, _root_seed = trained_members[0]
+        model_type = (
+            "binary_logreg_ensemble" if args.ensemble_members > 1 else "binary_logreg"
+        )
 
         artifact = {
-            "version": 2,
+            "version": 4,
             "type": "binary_logreg",
+            "model_type": model_type,
             "head_name": head_name,
             "class_names": spec["class_names"],
             "feature_output": out_name,
             "feature_dim": int(train_x.shape[1]),
             "positive_labels": sorted(positive_labels),
             "uses_speech_data": bool(spec["use_speech_data"] and speech_rows),
-            "scaler_mean": scaler.mean_.astype(float).tolist(),
-            "scaler_std": scaler.scale_.astype(float).tolist(),
-            "weights": clf.coef_[0].astype(float).tolist(),
-            "bias": float(clf.intercept_[0]),
+            "scaler_mean": root_scaler.mean_.astype(float).tolist(),
+            "scaler_std": root_scaler.scale_.astype(float).tolist(),
+            "weights": root_clf.coef_[0].astype(float).tolist(),
+            "bias": float(root_clf.intercept_[0]),
+            "recommended_thresholds": {
+                "on": rec_on,
+                "off": rec_off,
+                "objective": args.threshold_objective,
+            },
             "meta": {
                 "esc50_root": str(args.esc50_root),
                 "speech_root": str(args.speech_root),
                 "extra_audio_roots": [str(p) for p in args.extra_audio_root],
+                "label_pack_config": str(args.label_pack_config) if args.label_pack_config else None,
                 "augment_copies": int(args.augment_copies),
                 "mix_fire_aug": int(args.mix_fire_aug),
                 "negative_ratio": float(args.negative_ratio),
                 "hard_negative_boost": float(args.hard_negative_boost),
+                "hard_negative_labels": sorted(hard_negative_labels),
+                "aux_negative_labels": sorted(aux_negative_labels),
+                "ensemble_members": int(args.ensemble_members),
+                "ensemble_seed_stride": int(args.ensemble_seed_stride),
+                "ensemble_bootstrap_ratio": float(args.ensemble_bootstrap_ratio),
+                "calibration": args.calibration,
+                "threshold_grid_points": int(args.threshold_grid_points),
                 "seed": int(args.seed),
+                "val_metrics": sweep,
             },
         }
+        if calibration is not None:
+            artifact["calibration"] = {
+                "type": "platt",
+                "a": float(calibration[0]),
+                "b": float(calibration[1]),
+            }
+        if args.ensemble_members > 1:
+            artifact["ensemble_members"] = [
+                {
+                    "scaler_mean": scaler.mean_.astype(float).tolist(),
+                    "scaler_std": scaler.scale_.astype(float).tolist(),
+                    "weights": clf.coef_[0].astype(float).tolist(),
+                    "bias": float(clf.intercept_[0]),
+                    "seed": int(member_seed),
+                }
+                for scaler, clf, member_seed in trained_members
+            ]
         if "extra_yamnet_class_ids" in spec:
             artifact["extra_yamnet_class_ids"] = list(spec["extra_yamnet_class_ids"])
 
         out_path = args.output_dir / f"{head_name}_head.json"
         with out_path.open("w") as f:
-            json.dump(artifact, f)
+            json.dump(artifact, f, indent=2)
         print(f"saved head: {out_path}")
 
 

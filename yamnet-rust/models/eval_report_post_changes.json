@@ -1,0 +1,145 @@
+{
+  "seed": 1337,
+  "heads": {
+    "distress_proxy": {
+      "head": "distress_proxy",
+      "validation_shape": [
+        204,
+        1024
+      ],
+      "threshold_sweep": {
+        "threshold": 0.6399999856948853,
+        "balanced_f1": 0.8967088607594937,
+        "f1_pos": 0.8734177215189873,
+        "precision_pos": 0.8023255813953488,
+        "recall_pos": 0.9583333333333334
+      },
+      "recommended_thresholds": {
+        "on": 0.6399999856948853,
+        "off": 0.5199999856948853,
+        "objective": "balanced_f1"
+      },
+      "artifact_thresholds": null,
+      "metrics_at_recommended_on": {
+        "precision_pos": 0.8023255813953488,
+        "recall_pos": 0.9583333333333334,
+        "f1_pos": 0.8734177215189873,
+        "balanced_f1": 0.8967088607594937
+      },
+      "calibration_in_artifact": false,
+      "model_type": "binary_logreg"
+    },
+    "human_vocalization_strict": {
+      "head": "human_vocalization_strict",
+      "validation_shape": [
+        4378,
+        1024
+      ],
+      "threshold_sweep": {
+        "threshold": 0.862500011920929,
+        "balanced_f1": 0.9240224968380308,
+        "f1_pos": 0.8677248677248677,
+        "precision_pos": 0.8961748633879781,
+        "recall_pos": 0.841025641025641
+      },
+      "recommended_thresholds": {
+        "on": 0.862500011920929,
+        "off": 0.742500011920929,
+        "objective": "balanced_f1"
+      },
+      "artifact_thresholds": null,
+      "metrics_at_recommended_on": {
+        "precision_pos": 0.8961748633879781,
+        "recall_pos": 0.841025641025641,
+        "f1_pos": 0.8677248677248677,
+        "balanced_f1": 0.9240224968380308
+      },
+      "calibration_in_artifact": false,
+      "model_type": "binary_logreg"
+    },
+    "human_presence_nonresp": {
+      "head": "human_presence_nonresp",
+      "validation_shape": [
+        4378,
+        1024
+      ],
+      "threshold_sweep": {
+        "threshold": 0.8450000286102295,
+        "balanced_f1": 0.8923160173160174,
+        "f1_pos": 0.8181818181818182,
+        "precision_pos": 0.878740157480315,
+        "recall_pos": 0.7654320987654321
+      },
+      "recommended_thresholds": {
+        "on": 0.8450000286102295,
+        "off": 0.7250000286102295,
+        "objective": "balanced_f1"
+      },
+      "artifact_thresholds": null,
+      "metrics_at_recommended_on": {
+        "precision_pos": 0.878740157480315,
+        "recall_pos": 0.7654320987654321,
+        "f1_pos": 0.8181818181818182,
+        "balanced_f1": 0.8923160173160174
+      },
+      "calibration_in_artifact": false,
+      "model_type": "binary_logreg"
+    },
+    "knock_tap_door": {
+      "head": "knock_tap_door",
+      "validation_shape": [
+        381,
+        1024
+      ],
+      "threshold_sweep": {
+        "threshold": 0.7699999809265137,
+        "balanced_f1": 0.878760703540847,
+        "f1_pos": 0.8523489932885906,
+        "precision_pos": 0.8246753246753247,
+        "recall_pos": 0.8819444444444444
+      },
+      "recommended_thresholds": {
+        "on": 0.7699999809265137,
+        "off": 0.6499999809265137,
+        "objective": "balanced_f1"
+      },
+      "artifact_thresholds": null,
+      "metrics_at_recommended_on": {
+        "precision_pos": 0.8246753246753247,
+        "recall_pos": 0.8819444444444444,
+        "f1_pos": 0.8523489932885906,
+        "balanced_f1": 0.878760703540847
+      },
+      "calibration_in_artifact": false,
+      "model_type": "binary_logreg"
+    },
+    "rescue_combined": {
+      "head": "rescue_combined",
+      "validation_shape": [
+        4378,
+        1024
+      ],
+      "threshold_sweep": {
+        "threshold": 0.6399999856948853,
+        "balanced_f1": 0.8320229192851698,
+        "f1_pos": 0.7545570156846121,
+        "precision_pos": 0.7745865970409052,
+        "recall_pos": 0.7355371900826446
+      },
+      "recommended_thresholds": {
+        "on": 0.6399999856948853,
+        "off": 0.5199999856948853,
+        "objective": "balanced_f1"
+      },
+      "artifact_thresholds": null,
+      "metrics_at_recommended_on": {
+        "precision_pos": 0.7745865970409052,
+        "recall_pos": 0.7355371900826446,
+        "f1_pos": 0.7545570156846121,
+        "balanced_f1": 0.8320229192851698
+      },
+      "calibration_in_artifact": false,
+      "model_type": "binary_logreg"
+    }
+  }
+}

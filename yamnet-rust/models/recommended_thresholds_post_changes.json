@@ -1,0 +1,27 @@
+{
+  "distress_proxy": {
+    "on": 0.6399999856948853,
+    "off": 0.5199999856948853,
+    "objective": "balanced_f1"
+  },
+  "human_vocalization_strict": {
+    "on": 0.862500011920929,
+    "off": 0.742500011920929,
+    "objective": "balanced_f1"
+  },
+  "human_presence_nonresp": {
+    "on": 0.8450000286102295,
+    "off": 0.7250000286102295,
+    "objective": "balanced_f1"
+  },
+  "knock_tap_door": {
+    "on": 0.7699999809265137,
+    "off": 0.6499999809265137,
+    "objective": "balanced_f1"
+  },
+  "rescue_combined": {
+    "on": 0.6399999856948853,
+    "off": 0.5199999856948853,
+    "objective": "balanced_f1"
+  }
+}

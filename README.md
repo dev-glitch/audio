@@ -40,6 +40,8 @@ This repo includes:
 - Runtime supports one or many custom logistic heads (`--custom-head` repeatable or comma-separated).
 - Heads run on 1024-dim YAMNet embeddings from `yamnet_with_embeddings.onnx`.
 - Per-head smoothing + hysteresis for stable activation.
+- Supports artifact-driven calibration and thresholds (v4 artifacts) with global fallback controls.
+- Supports both single logistic heads and small logistic ensembles (`binary_logreg_ensemble`).
 - Safe fallback: heads are disabled if embeddings are unavailable or dimensions mismatch.
 
 ### Training and head tooling
@@ -53,6 +55,10 @@ This repo includes:
   - optional fire-background mixing for positive examples
   - hard-negative boosting
   - unreadable/macOS resource-fork file skipping
+- optional Platt calibration fitting + balanced-F1 threshold recommendation export
+- optional ensemble artifact export (`binary_logreg_ensemble`)
+- optional label-pack overrides via `yamnet-rust/configs/accuracy_pack_labels.yaml`
+- `yamnet-rust/tools/eval_custom_heads.py`: deterministic validation evaluation + threshold sweep export.
 - `yamnet-rust/tools/merge_custom_heads.py`: merges multiple binary heads by averaging raw logits.
 
 ## Pipeline (Runtime)
@@ -68,7 +74,7 @@ This repo includes:
 7. If spatial is enabled:
    - Estimate a coarse DoA (TDOA-based, grid search).
    - Run simple delay-and-sum beamforming for `--num-beams` steered beams.
-8. Fuse beam outputs (max-fusion across beams).
+8. Fuse beam outputs (`--beam-fusion max|max2mean|mean`).
 9. Apply moving average + hysteresis.
 10. Evaluate custom heads (if enabled), also with smoothing/hysteresis.
 11. Display target events + top-k classes (and DoA degrees when spatial is enabled).
@@ -156,6 +162,8 @@ cd yamnet-rust && cargo run --release -- \
 - `--smooth-window`: score moving-average window.
 - `--hysteresis-on`, `--hysteresis-off`: base class latching thresholds.
 - `--custom-head-on`, `--custom-head-off`: custom-head latching thresholds.
+- `--custom-head-threshold-source global|artifact`: choose global thresholds or artifact thresholds with fallback.
+- `--custom-head-calibration off|artifact`: apply artifact Platt calibration or disable it at runtime.
 - `--noise-alpha`, `--noise-reduction`, `--noise-update-rms`: preprocessing behavior.
 - `--spatial-channels N`: enable spatial processing using the first `N` input channels (set `1` to disable).
 - `--spatial-channel-map i0,i1,...`: optional channel reordering for spatial processing (maps `geometry_ch -> captured_ch`).
@@ -163,6 +171,7 @@ cd yamnet-rust && cargo run --release -- \
 - `--doa-offset-deg D`: rotate DoA before display/output (aligns "forward" with your mount orientation).
 - `--doa-smooth-alpha A`: DoA EMA smoothing on the unit circle (`0` disables, `0.8` stable, `0.95` very stable).
 - `--num-beams`: number of steered beams to infer and fuse (effective beams is `1` when spatial is disabled).
+- `--beam-fusion max|max2mean|mean`: beam fusion strategy before smoothing/hysteresis.
 - `--max7219-frame-file /tmp/max7219_frame.txt`: write arrow frames for a 2x2 MAX7219 matrix scaffold.
 - `--max7219-bridge-file /path/to/bridge`: optional bridge endpoint (file/FIFO) for external MAX7219 writer process.
 - `--max7219-health-file /tmp/max7219_health.txt`: write health/status counters for MAX7219 runtime path.

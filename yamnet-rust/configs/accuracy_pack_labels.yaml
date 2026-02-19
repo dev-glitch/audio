@@ -1,0 +1,128 @@
+version: 1
+heads:
+  distress_proxy:
+    positives:
+      - crying_baby
+    hard_negatives:
+      - crackling_fire
+      - siren
+      - engine
+      - helicopter
+      - chainsaw
+      - hand_saw
+      - vacuum_cleaner
+      - thunderstorm
+      - wind
+      - rain
+    aux_negatives:
+      - door_wood_knock
+      - door_wood_creaks
+      - clapping
+      - footsteps
+
+  human_vocalization_strict:
+    positives:
+      - crying_baby
+      - laughing
+      - speech
+      - whispering
+      - sigh
+      - gasp
+    hard_negatives:
+      - crackling_fire
+      - siren
+      - engine
+      - vacuum_cleaner
+      - helicopter
+      - chainsaw
+      - hand_saw
+      - thunderstorm
+      - rain
+      - wind
+    aux_negatives:
+      - door_wood_knock
+      - door_wood_creaks
+      - footsteps
+      - clapping
+      - clock_tick
+      - mouse_click
+
+  human_presence_nonresp:
+    positives:
+      - crying_baby
+      - laughing
+      - clapping
+      - footsteps
+      - speech
+      - whispering
+      - sigh
+      - gasp
+    hard_negatives:
+      - crackling_fire
+      - siren
+      - engine
+      - helicopter
+      - chainsaw
+      - hand_saw
+      - vacuum_cleaner
+      - thunderstorm
+      - wind
+      - rain
+    aux_negatives:
+      - door_wood_knock
+      - door_wood_creaks
+      - glass_breaking
+      - can_opening
+      - keyboard_typing
+
+  knock_tap_door:
+    positives:
+      - door_wood_knock
+      - door_wood_creaks
+    hard_negatives:
+      - crackling_fire
+      - chainsaw
+      - hand_saw
+      - engine
+      - helicopter
+      - thunderstorm
+      - rain
+      - wind
+    aux_negatives:
+      - clapping
+      - footsteps
+      - glass_breaking
+      - can_opening
+      - mouse_click
+
+  rescue_combined:
+    positives:
+      - speech
+      - mantra
+      - chant
+      - crying_baby
+      - laughing
+      - whispering
+      - sigh
+      - gasp
+      - door_wood_knock
+      - door_wood_creaks
+      - clapping
+      - footsteps
+    hard_negatives:
+      - crackling_fire
+      - siren
+      - engine
+      - helicopter
+      - chainsaw
+      - hand_saw
+      - vacuum_cleaner
+      - thunderstorm
+      - wind
+      - rain
+    aux_negatives:
+      - glass_breaking
+      - can_opening
+      - keyboard_typing
+      - mouse_click
+      - washing_machine
