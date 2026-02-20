@@ -6,6 +6,11 @@ Use this file to record baseline and post-change metrics for:
 
 Recommended benchmark harness:
 - `tools/benchmark_modes.sh`
+- `tools/simulated_speed_pass.sh` (offline, no mic hardware required)
+
+Offline synthetic speed pass (single scenario):
+- `cargo run --release --bin speed_pass -- --model ../yamnet_with_embeddings.onnx --hop-sec 0.48 --seconds 30 --batch-size 3`
+- Use `--simulate-fft-delay-ms` and `--simulate-inference-delay-ms` to emulate weaker hardware.
 
 ## Baseline Capture Template
 

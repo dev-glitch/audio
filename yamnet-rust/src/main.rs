@@ -146,6 +146,18 @@ struct Args {
     #[arg(long, default_value_t = false)]
     profile: bool,
 
+    /// Artificial delay added after FFT feature extraction per inference path.
+    ///
+    /// Useful for simulating slower hardware when validating deadline behavior.
+    #[arg(long, default_value_t = 0.0)]
+    simulate_fft_delay_ms: f32,
+
+    /// Artificial delay added after each inference call.
+    ///
+    /// Useful for simulating weaker CPU/NPU throughput.
+    #[arg(long, default_value_t = 0.0)]
+    simulate_inference_delay_ms: f32,
+
     /// Optional CSV file path for per-frame latency debug logs.
     ///
     /// If set, timing capture is enabled even when `--profile` is off.
@@ -379,6 +391,44 @@ fn default_capture_capacities(
     .max(8);
     let pool = pool_override.unwrap_or(default_pool).max(queue);
     (queue, pool)
+}
+
+fn parse_optional_delay_ms(value_ms: f32, arg_name: &str) -> anyhow::Result<Option<Duration>> {
+    if !value_ms.is_finite() || value_ms < 0.0 {
+        anyhow::bail!("{arg_name} must be finite and >= 0.0, got {value_ms}");
+    }
+    if value_ms == 0.0 {
+        return Ok(None);
+    }
+    Ok(Some(Duration::from_secs_f64(value_ms as f64 / 1000.0)))
+}
+
+#[inline]
+fn maybe_simulate_delay(delay: Option<Duration>) {
+    if let Some(d) = delay {
+        std::thread::sleep(d);
+    }
+}
+
+#[inline]
+fn compute_spec_with_optional_delay<'a>(
+    extractor: &'a mut FeatureExtractor,
+    waveform_16k: &[f32],
+    latency_enabled: bool,
+    total_fft_time: &mut Duration,
+    delay: Option<Duration>,
+) -> &'a [f32] {
+    if latency_enabled {
+        let t_fft_start = Instant::now();
+        let spec = extractor.compute_log_mel_spectrogram(waveform_16k);
+        maybe_simulate_delay(delay);
+        *total_fft_time += t_fft_start.elapsed();
+        spec
+    } else {
+        let spec = extractor.compute_log_mel_spectrogram(waveform_16k);
+        maybe_simulate_delay(delay);
+        spec
+    }
 }
 
 impl ModelRuntime {
@@ -804,6 +854,12 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     if args.latency_report_window == 0 {
         anyhow::bail!("--latency-report-window must be >= 1");
     }
+    let simulate_fft_delay =
+        parse_optional_delay_ms(args.simulate_fft_delay_ms, "--simulate-fft-delay-ms")?;
+    let simulate_inference_delay = parse_optional_delay_ms(
+        args.simulate_inference_delay_ms,
+        "--simulate-inference-delay-ms",
+    )?;
     let input_gain = args.input_gain;
     let latency_enabled = args.profile || args.latency_log_file.is_some();
     let mut latency_debug = LatencyDebug::maybe_new(
@@ -964,7 +1020,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     }
 
     println!(
-        "Startup summary: backend={} profile={:?} device='{}' capture={}ch@{}Hz spatial(requested/resolved)={}/{} strict_startup={} input_gain={:.2} queue_cap={} pool_cap={} fallback_threshold={} beam_fusion={:?} beam_batch={:?} pipeline={} custom_head_threshold_source={:?} custom_head_calibration={:?}",
+        "Startup summary: backend={} profile={:?} device='{}' capture={}ch@{}Hz spatial(requested/resolved)={}/{} strict_startup={} input_gain={:.2} queue_cap={} pool_cap={} fallback_threshold={} beam_fusion={:?} beam_batch={:?} pipeline={} custom_head_threshold_source={:?} custom_head_calibration={:?} sim_fft_delay_ms={:.2} sim_inference_delay_ms={:.2}",
         model.backend_name(),
         runtime_profile,
         device_name,
@@ -982,6 +1038,8 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         args.pipeline,
         args.custom_head_threshold_source,
         args.custom_head_calibration,
+        args.simulate_fft_delay_ms,
+        args.simulate_inference_delay_ms,
     );
     if !startup_fallbacks.is_empty() {
         println!("Startup fallbacks: {}", startup_fallbacks.join(", "));
@@ -1022,17 +1080,24 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 Ok(mut pipeline_model) => {
                     let mut last_pipeline_error_log = Instant::now() - Duration::from_secs(60);
                     let pipeline_need_embeddings = need_embeddings;
+                    let pipeline_inference_delay = simulate_inference_delay;
                     let pipeline = Pipeline::new_with_capacity(
                         queue_depth,
                         queue_depth,
                         queue_depth,
-                        move |spec: &[f32]| {
+                        move |spec: &[f32], scores_out: &mut Vec<f32>, emb_out: &mut Vec<f32>| {
+                            scores_out.clear();
+                            emb_out.clear();
+                            let mut has_embeddings = false;
                             if pipeline_need_embeddings {
                                 match pipeline_model.predict_with_embeddings(spec) {
-                                    Ok(pred) => (
-                                        pred.scores.to_vec(),
-                                        pred.embeddings.map(|emb| emb.to_vec()),
-                                    ),
+                                    Ok(pred) => {
+                                        scores_out.extend_from_slice(pred.scores);
+                                        if let Some(emb) = pred.embeddings {
+                                            emb_out.extend_from_slice(emb);
+                                            has_embeddings = true;
+                                        }
+                                    }
                                     Err(err) => {
                                         if Instant::now().duration_since(last_pipeline_error_log)
                                             >= Duration::from_secs(5)
@@ -1040,12 +1105,13 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                             eprintln!("Pipeline inference error: {}", err);
                                             last_pipeline_error_log = Instant::now();
                                         }
-                                        (Vec::new(), None)
                                     }
                                 }
                             } else {
                                 match pipeline_model.predict(spec) {
-                                    Ok(scores) => (scores.to_vec(), None),
+                                    Ok(scores) => {
+                                        scores_out.extend_from_slice(scores);
+                                    }
                                     Err(err) => {
                                         if Instant::now().duration_since(last_pipeline_error_log)
                                             >= Duration::from_secs(5)
@@ -1053,10 +1119,11 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                             eprintln!("Pipeline inference error: {}", err);
                                             last_pipeline_error_log = Instant::now();
                                         }
-                                        (Vec::new(), None)
                                     }
                                 }
                             }
+                            maybe_simulate_delay(pipeline_inference_delay);
+                            has_embeddings
                         },
                     );
                     println!(
@@ -1075,9 +1142,11 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         }
     }
     println!(
-        "Runtime modes: beam_batch_active={} mono_pipeline_active={}",
+        "Runtime modes: beam_batch_active={} mono_pipeline_active={} sim_fft_delay_ms={:.2} sim_inference_delay_ms={:.2}",
         beam_batch_enabled,
-        mono_pipeline.is_some()
+        mono_pipeline.is_some(),
+        args.simulate_fft_delay_ms,
+        args.simulate_inference_delay_ms
     );
 
     let chunk_duration = Duration::from_secs_f32(hop_sec);
@@ -1379,15 +1448,13 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                 |_beam_id, _steer_deg, beam_device| {
                                     let beam_16k =
                                         resampler.process(beam_device, &mut resampled_buf);
-                                    let spec = if latency_enabled {
-                                        let t_fft_start = Instant::now();
-                                        let spec =
-                                            feature_extractor.compute_log_mel_spectrogram(beam_16k);
-                                        total_fft_time += t_fft_start.elapsed();
-                                        spec
-                                    } else {
-                                        feature_extractor.compute_log_mel_spectrogram(beam_16k)
-                                    };
+                                    let spec = compute_spec_with_optional_delay(
+                                        &mut feature_extractor,
+                                        beam_16k,
+                                        latency_enabled,
+                                        &mut total_fft_time,
+                                        simulate_fft_delay,
+                                    );
                                     beam_specs_flat.extend_from_slice(spec);
                                 },
                             );
@@ -1499,6 +1566,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                         batch_failed = true;
                                     }
                                 }
+                                maybe_simulate_delay(simulate_inference_delay);
                                 if let Some(t0) = t_inf_start {
                                     total_inference_time += t0.elapsed();
                                 }
@@ -1619,6 +1687,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                                 }
                                             }
                                         }
+                                        maybe_simulate_delay(simulate_inference_delay);
                                         if let Some(t0) = t_inf_start {
                                             total_inference_time += t0.elapsed();
                                         }
@@ -1631,15 +1700,13 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                 |_beam_id, _steer_deg, beam_device| {
                                     let beam_16k =
                                         resampler.process(beam_device, &mut resampled_buf);
-                                    let spec = if latency_enabled {
-                                        let t_fft_start = Instant::now();
-                                        let spec =
-                                            feature_extractor.compute_log_mel_spectrogram(beam_16k);
-                                        total_fft_time += t_fft_start.elapsed();
-                                        spec
-                                    } else {
-                                        feature_extractor.compute_log_mel_spectrogram(beam_16k)
-                                    };
+                                    let spec = compute_spec_with_optional_delay(
+                                        &mut feature_extractor,
+                                        beam_16k,
+                                        latency_enabled,
+                                        &mut total_fft_time,
+                                        simulate_fft_delay,
+                                    );
 
                                     let t_inf_start = if latency_enabled {
                                         Some(Instant::now())
@@ -1746,6 +1813,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                             }
                                         }
                                     }
+                                    maybe_simulate_delay(simulate_inference_delay);
                                     if let Some(t0) = t_inf_start {
                                         total_inference_time += t0.elapsed();
                                     }
@@ -1762,7 +1830,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                         let audio_16k = resampler.process(device_audio, &mut resampled_buf);
                         if let Some(pipeline) = mono_pipeline.as_ref() {
                             used_pipeline_mono = true;
-                            if !pipeline.submit(audio_16k.to_vec(), frame_counter) {
+                            if !pipeline.submit_slice(audio_16k, frame_counter) {
                                 mono_pipeline_submit_drops =
                                     mono_pipeline_submit_drops.saturating_add(1);
                             }
@@ -1782,14 +1850,13 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                 }
                             }
                         } else {
-                            let spec = if latency_enabled {
-                                let t_fft_start = Instant::now();
-                                let spec = feature_extractor.compute_log_mel_spectrogram(audio_16k);
-                                total_fft_time += t_fft_start.elapsed();
-                                spec
-                            } else {
-                                feature_extractor.compute_log_mel_spectrogram(audio_16k)
-                            };
+                            let spec = compute_spec_with_optional_delay(
+                                &mut feature_extractor,
+                                audio_16k,
+                                latency_enabled,
+                                &mut total_fft_time,
+                                simulate_fft_delay,
+                            );
 
                             let t_inf_start = if latency_enabled {
                                 Some(Instant::now())
@@ -1878,6 +1945,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                     }
                                 },
                             }
+                            maybe_simulate_delay(simulate_inference_delay);
                             if let Some(t0) = t_inf_start {
                                 total_inference_time += t0.elapsed();
                             }

@@ -16,6 +16,7 @@ This repo includes:
 - Preallocated hot-path buffers in feature extraction and inference to avoid repeated allocations.
 - Ring-buffer based audio ingestion with queue overflow accounting.
 - Callback buffer pooling for audio capture queues to reduce allocation churn.
+- Pooled mono pipeline buffers (waveform/spectrogram/scores/embeddings) to reduce per-frame heap churn in async mode.
 - Release profile tuned for runtime (`opt-level=3`, fat LTO, single codegen unit, strip symbols, abort-on-panic).
 - Fast resampling path:
   - Identity path when device is already at 16 kHz.
@@ -144,6 +145,11 @@ cd yamnet-rust && cargo run --release -- \
   --max7219-health-file /tmp/max7219_health.txt
 ```
 
+### Run from anywhere (no `cd` required)
+```bash
+/absolute/path/to/yamnet/yamnet-rust/tools/run_anywhere.sh --hop-sec 0.48
+```
+
 ## Key CLI Flags
 
 - `--inspect-model`: print ONNX I/O and exit.
@@ -175,6 +181,8 @@ cd yamnet-rust && cargo run --release -- \
 - `--beam-batch on|off`: ONNX-only beam batching (multi-beam path); auto-disables on runtime/model incompatibility.
 - `--pipeline`: enable mono async pipeline (FFT worker + inference worker) for ONNX non-spatial mode.
 - `--pipeline-queue-depth N`: queue depth per stage when `--pipeline` is enabled.
+- `--simulate-fft-delay-ms X`: add artificial FFT-stage delay to emulate slower hardware.
+- `--simulate-inference-delay-ms X`: add artificial per-inference delay to emulate slower CPU/NPU.
 - `--max7219-frame-file /tmp/max7219_frame.txt`: write arrow frames for a 2x2 MAX7219 matrix scaffold.
 - `--max7219-bridge-file /path/to/bridge`: optional bridge endpoint (file/FIFO) for external MAX7219 writer process.
 - `--max7219-health-file /tmp/max7219_health.txt`: write health/status counters for MAX7219 runtime path.
@@ -208,6 +216,18 @@ Use those values to tune for Orange Pi:
 - Reduce `--smooth-window` to reduce trigger lag.
 - Tune `--ort-threads` to the smallest value that keeps up without queue drops.
 
+Offline speed-pass (no microphone required):
+```bash
+cd yamnet-rust
+cargo run --release --bin speed_pass -- --model ../yamnet_with_embeddings.onnx --hop-sec 0.48 --seconds 30 --batch-size 3
+```
+
+Simulated weaker hardware sweep:
+```bash
+cd yamnet-rust
+tools/simulated_speed_pass.sh
+```
+
 ### Linux `perf` Workflow (Orange Pi)
 
 Record coarse counters (10s sample run):
@@ -227,6 +247,8 @@ Helper scripts:
 - `yamnet-rust/tools/profile_orangepi.sh`: wraps ONNX run with `--profile` and optional `perf stat`/`perf record`.
 - `yamnet-rust/tools/compare_backends.sh`: runs ONNX vs RKNN and prints stage timing summaries (requires RKNN build/runtime on-device).
 - `yamnet-rust/tools/benchmark_modes.sh`: runs baseline/batched/pipeline mode matrix and prints compact summaries.
+- `yamnet-rust/tools/simulated_speed_pass.sh`: offline speed-pass matrix with synthetic delay scenarios.
+- `yamnet-rust/tools/run_anywhere.sh`: run the release binary from any working directory with sane defaults.
 - `yamnet-rust/docs/orangepi_validation.md`: reproducible validation checklist and test matrix.
 
 ## Current Heads in `yamnet-rust/models/`

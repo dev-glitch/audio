@@ -2,6 +2,19 @@
 
 This checklist is for on-device validation of capture, spatial processing, and backend performance.
 
+## 0) Offline Speed-Pass (No Hardware Dependency)
+
+Run:
+```bash
+cd yamnet-rust
+tools/simulated_speed_pass.sh
+```
+
+Verify:
+- baseline scenario has zero or near-zero deadline misses on your dev machine
+- simulated scenarios show increasing stage time and miss rate as delays increase
+- use these outputs to estimate safe `--hop-sec` before running on target hardware
+
 ## 1) Capture + Topology
 
 Run:
