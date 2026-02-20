@@ -34,6 +34,15 @@ Current `extra_yamnet_class_ids` in `rescue_combined_head.json`:
   - Baseline: balanced_f1 `0.7413`, f1_pos `0.6320`
   - Candidate(2027): balanced_f1 `0.7487`, f1_pos `0.6410`
 
+## Heavy Seed Refresh (2026-02-20)
+- Re-ran heavy training profile with expanded extra-audio pack and latest label config.
+- First completed seed in this pass:
+  - `1337`: balanced_f1 `0.7629`, f1_pos `0.6407`, on/off `0.4250/0.3050`
+- Prior promoted artifact (`seed=2027`) carried:
+  - balanced_f1 `0.7615`, f1_pos `0.6356`, on/off `0.4000/0.2800`
+- New promotion decision:
+  - Promoted `seed=1337` (higher balanced_f1 and higher f1_pos on training-val metrics).
+
 ## Thresholds
 Recommended thresholds are maintained in:
 - `models/recommended_thresholds_post_changes.json`
