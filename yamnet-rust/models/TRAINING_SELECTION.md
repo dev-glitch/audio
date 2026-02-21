@@ -43,6 +43,16 @@ Current `extra_yamnet_class_ids` in `rescue_combined_head.json`:
 - New promotion decision:
   - Promoted `seed=1337` (higher balanced_f1 and higher f1_pos on training-val metrics).
 
+## Post-Panic Deterministic Re-Gate (2026-02-20)
+- Re-established deterministic baseline after host restart:
+  - Current promoted (`1337`): balanced_f1 `0.748330`, f1_pos `0.638039`, on/off `0.4250/0.3050`.
+- Heavy retrain candidates evaluated with deterministic gate (`seed=1388`, same recipe):
+  - `6061`: train balanced_f1 `0.7535`, deterministic balanced_f1 `0.746822` (not promoted).
+  - `7079`: train balanced_f1 `0.7622`, deterministic balanced_f1 `0.751234`, f1_pos `0.654017`.
+- Promotion decision:
+  - Promoted `seed=7079` over `1337` on deterministic balanced_f1 and f1_pos.
+  - Runtime thresholds updated to deterministic recommendation: on/off `0.3625/0.2425`.
+
 ## Thresholds
 Recommended thresholds are maintained in:
 - `models/recommended_thresholds_post_changes.json`
