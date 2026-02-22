@@ -1,6 +1,7 @@
 use crate::classifier::Classifier;
 use chrono::Local;
 use console::{style, Term};
+use std::fmt::Write as _;
 use std::io::Result;
 
 pub struct CustomHeadView<'a> {
@@ -11,6 +12,8 @@ pub struct CustomHeadView<'a> {
 
 pub struct Display {
     term: Term,
+    output_buf: String,
+    full_buf: String,
 }
 
 impl Default for Display {
@@ -23,6 +26,8 @@ impl Display {
     pub fn new() -> Self {
         Display {
             term: Term::stdout(),
+            output_buf: String::with_capacity(512),
+            full_buf: String::with_capacity(1024),
         }
     }
 
@@ -42,7 +47,7 @@ impl Display {
     }
 
     pub fn update(
-        &self,
+        &mut self,
         classifier: &Classifier,
         targets: &[(usize, f32)],
         top_k: &[(usize, f32)],
@@ -51,7 +56,7 @@ impl Display {
         doa_deg: Option<f32>,
     ) -> Result<()> {
         let timestamp = Local::now().format("%H:%M:%S");
-        let mut output = String::new();
+        self.output_buf.clear();
 
         for custom in custom_heads {
             let label = if custom.active {
@@ -64,58 +69,62 @@ impl Display {
             } else {
                 style("monitor").dim().to_string()
             };
-            output.push_str(&format!(
-                ">>> {}: {:.1}% ({})\n",
+            let _ = writeln!(
+                self.output_buf,
+                ">>> {}: {:.1}% ({})",
                 label,
                 custom.score * 100.0,
                 state
-            ));
+            );
         }
 
         if !targets.is_empty() {
-            let target_str: Vec<String> = targets
-                .iter()
-                .map(|(class_id, score)| {
-                    let label = classifier.target_label(*class_id);
-                    format!("{}: {:.1}%", style(label).bold().red(), score * 100.0)
-                })
-                .collect();
-            output.push_str(&format!(">>> {}\n", target_str.join(" | ")));
+            self.output_buf.push_str(">>> ");
+            for (i, (class_id, score)) in targets.iter().enumerate() {
+                if i > 0 {
+                    self.output_buf.push_str(" | ");
+                }
+                let label = classifier.target_label(*class_id);
+                let _ = write!(
+                    self.output_buf,
+                    "{}: {:.1}%",
+                    style(label).bold().red(),
+                    score * 100.0
+                );
+            }
+            self.output_buf.push('\n');
         }
 
         if !top_k.is_empty() {
-            let top_str: Vec<String> = top_k
-                .iter()
-                .map(|(class_id, score)| {
-                    format!(
-                        "{}: {:.1}%",
-                        classifier.class_name(*class_id),
-                        score * 100.0
-                    )
-                })
-                .collect();
-            output.push_str(&format!("    {}\n", top_str.join(" | ")));
+            self.output_buf.push_str("    ");
+            for (i, (class_id, score)) in top_k.iter().enumerate() {
+                if i > 0 {
+                    self.output_buf.push_str(" | ");
+                }
+                let _ = write!(
+                    self.output_buf,
+                    "{}: {:.1}%",
+                    classifier.class_name(*class_id),
+                    score * 100.0
+                );
+            }
+            self.output_buf.push('\n');
         }
 
-        if !output.is_empty() {
-            let mut full_output = String::with_capacity(512);
+        if !self.output_buf.is_empty() {
+            self.full_buf.clear();
             if let Some(doa) = doa_deg {
-                full_output.push_str(&format!(
+                let _ = write!(
+                    self.full_buf,
                     "\n[{}] (RMS: {:.4}, DoA: {:.1}deg)\n",
                     timestamp, rms, doa
-                ));
+                );
             } else {
-                full_output.push_str(&format!("\n[{}] (RMS: {:.4})\n", timestamp, rms));
+                let _ = write!(self.full_buf, "\n[{}] (RMS: {:.4})\n", timestamp, rms);
             }
-            full_output.push_str(output.trim_end());
-            full_output.push('\n');
-            self.term.write_str(&full_output)?;
-        } else {
-            // Optional: Print quiet status in place or just nothing
-            // self.term.write_line(&format!("[{}] (quiet)", timestamp))?;
-            // Or better, clear line and print quiet
-            // self.term.clear_last_lines(1)?;
-            // self.term.write_line(&format!("[{}] (quiet)", timestamp))?;
+            self.full_buf.push_str(self.output_buf.trim_end());
+            self.full_buf.push('\n');
+            self.term.write_str(&self.full_buf)?;
         }
 
         Ok(())

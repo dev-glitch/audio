@@ -116,8 +116,7 @@ fn main() -> anyhow::Result<()> {
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-            .min(4)
-            .max(1)
+            .clamp(1, 4)
     });
     let hop_sec = args.hop_sec.clamp(0.01, CHUNK_DURATION_SEC);
     let hop = Duration::from_secs_f32(hop_sec);
@@ -196,10 +195,12 @@ fn main() -> anyhow::Result<()> {
     }
 
     let elapsed = start.elapsed();
-    let (fft_mean, fft_p50, fft_p95, fft_p99, fft_max) = summarize_ms(&fft_samples).unwrap();
-    let (inf_mean, inf_p50, inf_p95, inf_p99, inf_max) = summarize_ms(&inf_samples).unwrap();
+    let (fft_mean, fft_p50, fft_p95, fft_p99, fft_max) =
+        summarize_ms(&fft_samples).unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0));
+    let (inf_mean, inf_p50, inf_p95, inf_p99, inf_max) =
+        summarize_ms(&inf_samples).unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0));
     let (stage_mean, stage_p50, stage_p95, stage_p99, stage_max) =
-        summarize_ms(&stage_samples).unwrap();
+        summarize_ms(&stage_samples).unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0));
 
     let budget_ms = hop_sec * 1000.0;
     let miss_pct = if measured_frames == 0 {

@@ -23,10 +23,11 @@ pub enum MicPreset {
 }
 
 impl MicPosition {
+    #[inline]
     fn pair_distance_m(self, other: Self) -> f32 {
         let dx = self.x_m - other.x_m;
         let dy = self.y_m - other.y_m;
-        (dx * dx + dy * dy).sqrt()
+        dx.mul_add(dx, dy * dy).sqrt()
     }
 }
 
@@ -194,28 +195,32 @@ impl SpatialFilterScaffold {
         let delay_slice_end = delay_slice_start + used_channels;
         let delay_samples = &self.beam_delays[delay_slice_start..delay_slice_end];
 
-        for n in 0..frame_len {
+        for (n, dst) in self.beam_buffer.iter_mut().enumerate() {
             let mut sum = 0.0f32;
             for (ch_idx, ch) in channels.iter().take(used_channels).enumerate() {
                 // x_i(t) = s(t - tau_i), so align via x_i(t + tau_i)
                 let src_idx = n as f32 + delay_samples[ch_idx];
                 sum += sample_linear(ch, src_idx);
             }
-            self.beam_buffer[n] = sum / used_channels as f32;
+            *dst = sum / used_channels as f32;
         }
     }
 
     fn precompute_beam_delays(&mut self, primary_doa: f32, beams: usize, used_channels: usize) {
+        let required_angles = beams;
+        let required_delays = beams.saturating_mul(used_channels);
+
         self.steer_angles_deg.clear();
-        self.steer_angles_deg
-            .reserve(beams.saturating_sub(self.steer_angles_deg.len()));
+        if self.steer_angles_deg.capacity() < required_angles {
+            self.steer_angles_deg
+                .reserve(required_angles - self.steer_angles_deg.len());
+        }
 
         self.beam_delays.clear();
-        self.beam_delays.reserve(
-            beams
-                .saturating_mul(used_channels)
-                .saturating_sub(self.beam_delays.len()),
-        );
+        if self.beam_delays.capacity() < required_delays {
+            self.beam_delays
+                .reserve(required_delays - self.beam_delays.len());
+        }
 
         let fs = self.sample_rate as f32;
         for beam_idx in 0..beams {
@@ -378,7 +383,7 @@ fn estimate_doa_from_lags(
             let predicted = -(doa_delay_samples[lag.j] - doa_delay_samples[lag.i]);
             let weight = lag.weight;
             let e = predicted - lag.lag_samples;
-            err += weight * e * e;
+            err = (weight * e).mul_add(e, err);
             weight_sum += weight;
         }
         if weight_sum > 0.0 {
@@ -394,6 +399,7 @@ fn estimate_doa_from_lags(
     best_angle
 }
 
+#[inline]
 fn estimate_lag_normalized(a: &[f32], b: &[f32], max_lag: i32) -> f32 {
     let mut best_lag = 0i32;
     let mut best_corr = f32::NEG_INFINITY;
@@ -417,16 +423,19 @@ fn estimate_lag_normalized(a: &[f32], b: &[f32], max_lag: i32) -> f32 {
         let a_base = a_start + center_offset;
         let b_base = b_start + center_offset;
 
+        let a_slice = &a[a_base..a_base + n_used];
+        let b_slice = &b[b_base..b_base + n_used];
+
         let mut sum_ab = 0.0f32;
         let mut sum_a2 = 0.0f32;
         let mut sum_b2 = 0.0f32;
         let mut sampled = 0usize;
         for k in (0..n_used).step_by(TDOA_CORR_STRIDE) {
-            let av = a[a_base + k];
-            let bv = b[b_base + k];
-            sum_ab += av * bv;
-            sum_a2 += av * av;
-            sum_b2 += bv * bv;
+            let av = a_slice[k];
+            let bv = b_slice[k];
+            sum_ab = av.mul_add(bv, sum_ab);
+            sum_a2 = av.mul_add(av, sum_a2);
+            sum_b2 = bv.mul_add(bv, sum_b2);
             sampled += 1;
         }
         if sampled < 64 {
@@ -444,6 +453,7 @@ fn estimate_lag_normalized(a: &[f32], b: &[f32], max_lag: i32) -> f32 {
     best_lag as f32
 }
 
+#[inline]
 fn sample_linear(signal: &[f32], idx: f32) -> f32 {
     if signal.is_empty() {
         return 0.0;
@@ -459,9 +469,10 @@ fn sample_linear(signal: &[f32], idx: f32) -> f32 {
     let i0 = idx.floor() as usize;
     let frac = idx - i0 as f32;
     let i1 = (i0 + 1).min(last);
-    signal[i0] * (1.0 - frac) + signal[i1] * frac
+    frac.mul_add(signal[i1] - signal[i0], signal[i0])
 }
 
+#[inline]
 pub fn normalize_angle_deg(mut deg: f32) -> f32 {
     while deg <= -180.0 {
         deg += 360.0;

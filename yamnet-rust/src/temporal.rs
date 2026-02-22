@@ -32,19 +32,18 @@ impl MovingAverage {
             self.output = vec![0.0; self.class_count];
         }
 
-        let base = self.index * self.class_count;
         let full = self.filled == self.window;
         if !full {
             self.filled += 1;
         }
         let inv_denom = 1.0 / self.filled as f32;
 
-        for i in 0..self.class_count {
+        for (i, &val) in values.iter().enumerate().take(self.class_count) {
+            let hist_idx = i * self.window + self.index;
             if full {
-                self.accum[i] -= self.history[base + i];
+                self.accum[i] -= self.history[hist_idx];
             }
-            let val = values[i];
-            self.history[base + i] = val;
+            self.history[hist_idx] = val;
             self.accum[i] += val;
             self.output[i] = self.accum[i] * inv_denom;
         }

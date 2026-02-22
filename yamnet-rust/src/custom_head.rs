@@ -144,7 +144,7 @@ impl CustomHead {
         let z = self.score_logit(features)?;
         let z = if use_artifact_calibration {
             if let Some(cal) = &self.calibration {
-                cal.a * z + cal.b
+                cal.a.mul_add(z, cal.b)
             } else {
                 z
             }
@@ -359,7 +359,7 @@ fn build_raw_linear(
             bail!("{ctx}: derived raw weight at index {} is not finite", idx);
         }
         raw_weights[idx] = alpha;
-        raw_bias -= scaler_mean[idx] * alpha;
+        raw_bias = (-alpha).mul_add(scaler_mean[idx], raw_bias);
     }
     if !raw_bias.is_finite() {
         bail!("{ctx}: derived raw bias is not finite");
@@ -371,6 +371,7 @@ fn build_raw_linear(
     })
 }
 
+#[inline]
 fn sigmoid(z: f32) -> f32 {
     if z >= 0.0 {
         let ez = (-z).exp();

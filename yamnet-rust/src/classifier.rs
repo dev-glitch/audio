@@ -30,6 +30,7 @@ impl Classifier {
         Ok(Classifier { class_names })
     }
 
+    #[allow(dead_code)]
     pub fn get_top_k(&self, predictions: &[f32], k: usize) -> Vec<(usize, f32)> {
         let mut out = Vec::with_capacity(k.min(predictions.len()));
         self.get_top_k_into(predictions, k, &mut out);
@@ -74,6 +75,7 @@ impl Classifier {
         }
     }
 
+    #[allow(dead_code)]
     pub fn check_targets(&self, predictions: &[f32], threshold: f32) -> Vec<(usize, f32)> {
         let mut out = Vec::with_capacity(TARGET_CLASS_IDS.len());
         self.check_targets_into(predictions, threshold, &mut out);
@@ -97,6 +99,7 @@ impl Classifier {
         }
     }
 
+    #[allow(dead_code)]
     pub fn check_targets_from_state(
         &self,
         predictions: &[f32],

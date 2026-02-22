@@ -642,8 +642,12 @@ where
     let want_interleaved = maybe_interleaved_queue_pool.is_some() && ctx.interleaved_channels > 0;
 
     let mut out = take_buffer(ctx.queue_pool.as_ref(), frame_count);
+    out.resize(frame_count, 0.0);
+
     let mut interleaved = if let Some((_, pool)) = maybe_interleaved_queue_pool {
-        take_buffer(pool, frame_count * ctx.interleaved_channels)
+        let mut iv = take_buffer(pool, frame_count * ctx.interleaved_channels);
+        iv.resize(frame_count * ctx.interleaved_channels, 0.0);
+        iv
     } else {
         Vec::new()
     };
@@ -652,28 +656,25 @@ where
         ChannelMode::First => {
             if want_interleaved {
                 let inter_ch = ctx.interleaved_channels.min(channel_count);
-                for chunk in data.chunks_exact(channel_count) {
+                for (frame_idx, chunk) in data.chunks_exact(channel_count).enumerate() {
                     let mut first = 0.0f32;
-                    let mut ch_idx = 0usize;
-                    while ch_idx < inter_ch {
-                        let v = f32::from_sample(chunk[ch_idx]) * gain;
-                        interleaved.push(v);
+                    let inter_base = frame_idx * ctx.interleaved_channels;
+                    for (ch_idx, &sample) in chunk.iter().take(inter_ch).enumerate() {
+                        let v = f32::from_sample(sample) * gain;
+                        interleaved[inter_base + ch_idx] = v;
                         if ch_idx == 0 {
                             first = v;
                         }
-                        ch_idx += 1;
                     }
-                    out.push(first);
+                    out[frame_idx] = first;
                 }
             } else if channel_count == 1 {
-                for &sample in data {
-                    out.push(f32::from_sample(sample) * gain);
+                for (dst, &sample) in out.iter_mut().zip(data.iter()) {
+                    *dst = f32::from_sample(sample) * gain;
                 }
             } else {
-                let mut idx = 0usize;
-                while idx < data.len() {
-                    out.push(f32::from_sample(data[idx]) * gain);
-                    idx += channel_count;
+                for (dst, chunk) in out.iter_mut().zip(data.chunks_exact(channel_count)) {
+                    *dst = f32::from_sample(chunk[0]) * gain;
                 }
             }
         }
@@ -682,64 +683,66 @@ where
             if want_interleaved {
                 let inter_ch = ctx.interleaved_channels.min(channel_count);
                 let idx_in_interleaved = idx < inter_ch;
-                for chunk in data.chunks_exact(channel_count) {
+                for (frame_idx, chunk) in data.chunks_exact(channel_count).enumerate() {
                     let mut selected = if idx_in_interleaved {
                         0.0f32
                     } else {
                         f32::from_sample(chunk[idx]) * gain
                     };
-                    let mut ch_idx = 0usize;
-                    while ch_idx < inter_ch {
-                        let v = f32::from_sample(chunk[ch_idx]) * gain;
-                        interleaved.push(v);
+                    let inter_base = frame_idx * ctx.interleaved_channels;
+                    for (ch_idx, &sample) in chunk.iter().take(inter_ch).enumerate() {
+                        let v = f32::from_sample(sample) * gain;
+                        interleaved[inter_base + ch_idx] = v;
                         if ch_idx == idx {
                             selected = v;
                         }
-                        ch_idx += 1;
                     }
-                    out.push(selected);
+                    out[frame_idx] = selected;
                 }
             } else if channel_count == 1 {
-                for &sample in data {
-                    out.push(f32::from_sample(sample) * gain);
+                for (dst, &sample) in out.iter_mut().zip(data.iter()) {
+                    *dst = f32::from_sample(sample) * gain;
                 }
             } else {
-                let mut base = idx;
-                while base < data.len() {
-                    out.push(f32::from_sample(data[base]) * gain);
-                    base += channel_count;
+                for (dst, chunk) in out.iter_mut().zip(data.chunks_exact(channel_count)) {
+                    *dst = f32::from_sample(chunk[idx]) * gain;
                 }
             }
         }
         ChannelMode::Average => {
             if channel_count == 1 {
-                for &sample in data {
-                    out.push(f32::from_sample(sample) * gain);
+                for (dst, &sample) in out.iter_mut().zip(data.iter()) {
+                    *dst = f32::from_sample(sample) * gain;
                 }
             } else {
                 let inv_ch = 1.0 / channel_count as f32;
                 if want_interleaved {
                     let inter_ch = ctx.interleaved_channels.min(channel_count);
-                    for chunk in data.chunks_exact(channel_count) {
+                    for (frame_idx, (dst, chunk)) in out
+                        .iter_mut()
+                        .zip(data.chunks_exact(channel_count))
+                        .enumerate()
+                    {
                         let mut sum = 0.0f32;
+                        let inter_base = frame_idx * ctx.interleaved_channels;
                         let (inter_part, tail_part) = chunk.split_at(inter_ch);
-                        for &sample in inter_part {
+                        for (ch_idx, &sample) in inter_part.iter().enumerate() {
                             let v = f32::from_sample(sample) * gain;
                             sum += v;
-                            interleaved.push(v);
+                            interleaved[inter_base + ch_idx] = v;
                         }
                         for &sample in tail_part {
-                            sum += f32::from_sample(sample) * gain;
+                            sum = gain.mul_add(f32::from_sample(sample), sum);
                         }
-                        out.push(sum * inv_ch);
+                        *dst = sum * inv_ch;
                     }
                 } else {
-                    for chunk in data.chunks_exact(channel_count) {
+                    for (dst, chunk) in out.iter_mut().zip(data.chunks_exact(channel_count)) {
                         let mut sum = 0.0f32;
                         for &sample in chunk {
-                            sum += f32::from_sample(sample) * gain;
+                            sum = gain.mul_add(f32::from_sample(sample), sum);
                         }
-                        out.push(sum * inv_ch);
+                        *dst = sum * inv_ch;
                     }
                 }
             }
@@ -748,12 +751,13 @@ where
             ctx.auto_energy.fill(0.0);
             if want_interleaved {
                 let inter_ch = ctx.interleaved_channels.min(channel_count);
-                for chunk in data.chunks_exact(channel_count) {
+                for (frame_idx, chunk) in data.chunks_exact(channel_count).enumerate() {
+                    let inter_base = frame_idx * ctx.interleaved_channels;
                     for (ch_idx, &sample) in chunk.iter().enumerate() {
                         let v = f32::from_sample(sample) * gain;
-                        ctx.auto_energy[ch_idx] += v * v;
+                        ctx.auto_energy[ch_idx] = v.mul_add(v, ctx.auto_energy[ch_idx]);
                         if ch_idx < inter_ch {
-                            interleaved.push(v);
+                            interleaved[inter_base + ch_idx] = v;
                         }
                     }
                 }
@@ -761,7 +765,7 @@ where
                 for chunk in data.chunks_exact(channel_count) {
                     for (ch_idx, &sample) in chunk.iter().enumerate() {
                         let v = f32::from_sample(sample) * gain;
-                        ctx.auto_energy[ch_idx] += v * v;
+                        ctx.auto_energy[ch_idx] = v.mul_add(v, ctx.auto_energy[ch_idx]);
                     }
                 }
             }
@@ -776,8 +780,8 @@ where
             }
 
             // Second pass: extract the chosen channel.
-            for chunk in data.chunks_exact(channel_count) {
-                out.push(f32::from_sample(chunk[best_idx]) * gain);
+            for (dst, chunk) in out.iter_mut().zip(data.chunks_exact(channel_count)) {
+                *dst = f32::from_sample(chunk[best_idx]) * gain;
             }
         }
     }

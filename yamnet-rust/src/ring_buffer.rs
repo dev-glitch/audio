@@ -1,4 +1,4 @@
-/// Audio ring buffers for mono and interleaved multi-channel data.
+//! Audio ring buffers for mono and interleaved multi-channel data.
 
 pub struct AudioRingBuffer {
     buffer: Vec<f32>,
@@ -21,6 +21,11 @@ impl AudioRingBuffer {
             write_idx: 0,
             len: 0,
         }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     #[inline]

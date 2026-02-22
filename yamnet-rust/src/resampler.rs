@@ -71,7 +71,7 @@ pub fn resample_linear(input: &[f32], ratio: f32, output: &mut Vec<f32>) {
         let frac = pos - idx as f32;
         let a = input[idx];
         let b = input[(idx + 1).min(input.len() - 1)];
-        *dst = a + frac * (b - a);
+        *dst = frac.mul_add(b - a, a);
     }
 }
 
@@ -105,7 +105,7 @@ pub fn decimate_fir(input: &[f32], ratio: usize, taps: &[f32], output: &mut Vec<
         let tap_hi = (tap_end_unclamped.max(0) as usize).min(taps.len());
         // Leading clamped taps (src would be < 0, so use input[0])
         for &coef in &taps[..tap_lo] {
-            acc = acc.mul_add(1.0, input[0] * coef);
+            acc = coef.mul_add(input[0], acc);
         }
         // Middle taps: no bounds check needed
         let base = center - half + tap_lo;
@@ -114,7 +114,7 @@ pub fn decimate_fir(input: &[f32], ratio: usize, taps: &[f32], output: &mut Vec<
         }
         // Trailing clamped taps (src would be > in_last, so use input[in_last])
         for &coef in &taps[tap_hi..] {
-            acc = acc.mul_add(1.0, input[in_last] * coef);
+            acc = coef.mul_add(input[in_last], acc);
         }
         *dst = acc;
     }

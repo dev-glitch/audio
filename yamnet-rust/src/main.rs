@@ -483,9 +483,9 @@ impl DoaSmoother {
             None => (x, y),
             Some((sx, sy)) => {
                 let a = self.alpha;
-                let nx = a * sx + (1.0 - a) * x;
-                let ny = a * sy + (1.0 - a) * y;
-                let norm = (nx * nx + ny * ny).sqrt().max(1e-9);
+                let nx = a.mul_add(sx - x, x);
+                let ny = a.mul_add(sy - y, y);
+                let norm = nx.mul_add(nx, ny * ny).sqrt().max(1e-9);
                 (nx / norm, ny / norm)
             }
         };
@@ -741,7 +741,7 @@ Rebuild with: cargo build --release --features rknn"
         return Ok(());
     }
 
-    let display = Display::new();
+    let mut display = Display::new();
     display.print_welcome()?;
     println!("Backend: {}", model.backend_name());
     if matches!(&model, ModelRuntime::Onnx(_)) {

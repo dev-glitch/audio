@@ -83,7 +83,7 @@ impl FeatureExtractor {
         let mut sum_sq = 0.0f32;
         for &x in waveform {
             sum += x;
-            sum_sq += x * x;
+            sum_sq = x.mul_add(x, sum_sq);
         }
         let n_inv = 1.0 / waveform.len() as f32;
         let waveform_mean = sum * n_inv;
@@ -92,14 +92,14 @@ impl FeatureExtractor {
 
         let padded_len = self.padded_waveform.len();
         let copy_len = waveform.len().min(padded_len);
-        let mut i = 0usize;
-        while i < copy_len {
-            self.padded_waveform[i] = waveform[i] - waveform_mean;
-            i += 1;
+        for (dst, &src) in self.padded_waveform[..copy_len]
+            .iter_mut()
+            .zip(&waveform[..copy_len])
+        {
+            *dst = src - waveform_mean;
         }
-        while i < padded_len {
-            self.padded_waveform[i] = 0.0;
-            i += 1;
+        if copy_len < padded_len {
+            self.padded_waveform[copy_len..padded_len].fill(0.0);
         }
 
         let mut frame_idx = 0usize;
@@ -110,10 +110,9 @@ impl FeatureExtractor {
                 break;
             }
 
-            let mut j = 0usize;
-            while j < WIN_LENGTH {
-                self.fft_input[j] = self.padded_waveform[start + j] * self.window[j];
-                j += 1;
+            let src_slice = &self.padded_waveform[start..start + WIN_LENGTH];
+            for (j, dst) in self.fft_input[..WIN_LENGTH].iter_mut().enumerate() {
+                *dst = src_slice[j] * self.window[j];
             }
             self.fft_input[WIN_LENGTH..N_FFT].fill(0.0);
 
@@ -126,73 +125,62 @@ impl FeatureExtractor {
                 )
                 .is_ok()
             {
-                let mut k = 0usize;
-                while k < self.frame_spectrum.len() {
-                    let norm = self.fft_output[k].norm();
-                    self.frame_spectrum[k] = if norm.is_finite() { norm } else { 0.0 };
-                    k += 1;
+                for (dst, src) in self.frame_spectrum.iter_mut().zip(&self.fft_output) {
+                    let norm = src.norm();
+                    *dst = if norm.is_finite() { norm } else { 0.0 };
                 }
             } else {
                 self.frame_spectrum.fill(0.0);
             }
 
             let mel_row_base = frame_idx * MEL_BANDS;
-            let mut mel_idx = 0usize;
-            while mel_idx < MEL_BANDS {
+            for mel_idx in 0..MEL_BANDS {
                 let start_bin = START_BINS[mel_idx];
                 let w_start = ROW_OFFSETS[mel_idx];
                 let w_end = ROW_OFFSETS[mel_idx + 1];
+                let w_len = w_end - w_start;
+
+                let spec_slice = &self.frame_spectrum[start_bin..start_bin + w_len];
+                let weight_slice = &WEIGHTS[w_start..w_end];
+
                 let mut acc = 0.0f32;
-                let mut w = 0usize;
-                while (w_start + w) < w_end {
-                    acc = self.frame_spectrum[start_bin + w].mul_add(WEIGHTS[w_start + w], acc);
-                    w += 1;
+                for w in 0..w_len {
+                    acc = spec_slice[w].mul_add(weight_slice[w], acc);
                 }
                 self.mel_linear[mel_row_base + mel_idx] = acc;
-                mel_idx += 1;
             }
             frame_idx += 1;
         }
 
         if waveform_rms <= self.noise_update_rms && waveform_rms.is_finite() {
             self.mel_band_means.fill(0.0);
-            let mut row = 0usize;
-            while row < PATCH_FRAMES {
-                let base = row * MEL_BANDS;
-                let mut band = 0usize;
-                while band < MEL_BANDS {
-                    let v = self.mel_linear[base + band];
+            for row in 0..PATCH_FRAMES {
+                let row_slice = &self.mel_linear[row * MEL_BANDS..(row + 1) * MEL_BANDS];
+                for (band, &v) in row_slice.iter().enumerate() {
                     if v.is_finite() {
                         self.mel_band_means[band] += v;
                     }
-                    band += 1;
                 }
-                row += 1;
             }
             let inv_frames = 1.0 / PATCH_FRAMES as f32;
-            let mut band = 0usize;
-            while band < MEL_BANDS {
-                let mean_val = self.mel_band_means[band] * inv_frames;
+            for (band, &mean_sum) in self.mel_band_means.iter().enumerate() {
+                let mean_val = mean_sum * inv_frames;
                 if mean_val.is_finite() {
-                    self.noise_floor[band] = self.noise_alpha * self.noise_floor[band]
-                        + (1.0 - self.noise_alpha) * mean_val;
+                    self.noise_floor[band] = self
+                        .noise_alpha
+                        .mul_add(self.noise_floor[band] - mean_val, mean_val);
                 }
-                band += 1;
             }
         }
 
-        let mut row = 0usize;
-        while row < PATCH_FRAMES {
-            let base = row * MEL_BANDS;
-            let mut band = 0usize;
-            while band < MEL_BANDS {
-                let reduced = (self.mel_linear[base + band]
-                    - self.noise_reduction * self.noise_floor[band])
-                    .max(0.0);
-                self.log_mel[base + band] = (reduced + LOG_OFFSET).ln();
-                band += 1;
+        for row in 0..PATCH_FRAMES {
+            let src_row = &self.mel_linear[row * MEL_BANDS..(row + 1) * MEL_BANDS];
+            let dst_row = &mut self.log_mel[row * MEL_BANDS..(row + 1) * MEL_BANDS];
+            for band in 0..MEL_BANDS {
+                let reduced =
+                    (src_row[band] - self.noise_reduction * self.noise_floor[band]).max(0.0);
+                dst_row[band] = (reduced + LOG_OFFSET).ln();
             }
-            row += 1;
         }
 
         &self.log_mel

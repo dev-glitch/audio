@@ -31,6 +31,7 @@ pub struct LatencyDebug {
     last_frame_start: Option<Instant>,
     start_time: Instant,
     writer: Option<BufWriter<File>>,
+    sort_scratch: Vec<f32>,
 }
 
 impl LatencyDebug {
@@ -73,6 +74,7 @@ impl LatencyDebug {
             last_frame_start: None,
             start_time: now,
             writer,
+            sort_scratch: Vec::with_capacity(window_cap.max(16)),
         }))
     }
 
@@ -172,27 +174,24 @@ impl LatencyDebug {
         }
     }
 
-    pub fn stats<F>(&self, map: F) -> Option<(f32, f32, f32)>
+    pub fn stats<F>(&mut self, map: F) -> Option<(f32, f32, f32)>
     where
         F: Fn(&LatencySample) -> f32,
     {
-        let mut values: Vec<f32> = self
-            .samples
-            .iter()
-            .map(map)
-            .filter(|v| v.is_finite())
-            .collect();
-        if values.is_empty() {
+        self.sort_scratch.clear();
+        self.sort_scratch
+            .extend(self.samples.iter().map(&map).filter(|v| v.is_finite()));
+        if self.sort_scratch.is_empty() {
             return None;
         }
-        values.sort_by(f32::total_cmp);
-        let len = values.len();
-        let mean = values.iter().sum::<f32>() / len as f32;
-        let p50 = values[len / 2];
+        self.sort_scratch.sort_by(f32::total_cmp);
+        let len = self.sort_scratch.len();
+        let mean = self.sort_scratch.iter().sum::<f32>() / len as f32;
+        let p50 = self.sort_scratch[len / 2];
         let p95_idx = ((len as f32 * 0.95).ceil() as usize)
             .saturating_sub(1)
             .min(len.saturating_sub(1));
-        let p95 = values[p95_idx];
+        let p95 = self.sort_scratch[p95_idx];
         Some((mean, p50, p95))
     }
 }
