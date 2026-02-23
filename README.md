@@ -319,24 +319,43 @@ cd yamnet-rust
 For deployment, prefer the retrained `rescue_combined_head.json` from step 3.
 The merge recipe is only a quick composition baseline and can broaden behavior.
 
+### 5) Seed sweep + deterministic auto-promotion (recommended)
+```bash
+cd yamnet-rust
+../yamnet-env/bin/python tools/seed_sweep_heads.py \
+  --heads rescue_combined \
+  --seeds 7079,8123,9461 \
+  --esc50-root ../data/esc50 \
+  --speech-root ../data/mini_speech_commands \
+  --extra-audio-root ../data/fsd50k_subset \
+  --extra-audio-root ../data/fsd50k_accuracy_pack \
+  --label-pack-config configs/accuracy_pack_labels.yaml \
+  --model-onnx ../yamnet_with_embeddings.onnx \
+  --max-speech-files 2500 \
+  --embed-batch-size 128 \
+  --progress-every 10000 \
+  --eval-seed 1388
+```
+
+This workflow:
+- trains each seed candidate
+- runs deterministic eval for each candidate
+- promotes the best artifact to `models/<head>_head.json`
+- updates `models/recommended_thresholds_post_changes.json`
+- writes a detailed report under `models/seed_sweeps/`
+
 ## Latest Rescue Combined Training Snapshot
 
-Using:
-- `augment_copies=3`
-- `mix_fire_aug=2`
-- `negative_ratio=2.0`
-- `hard_negative_boost=2.0`
-- `max_speech_files=2500`
-- `extra_audio_root=../data/fsd50k_subset` (Whispering/Sigh/Gasp)
-- `embed_batch_size=128` (training speed only)
-
-Validation report:
-- accuracy: `0.8679`
-- positive class precision: `0.6817`
-- positive class recall: `0.7833`
-- positive class F1: `0.7290`
-
-Treat this as a working baseline, not a final benchmark.
+Latest promoted seed sweep (`2026-02-22`, eval seed `1388`, head `rescue_combined`):
+- candidate seeds: `7079`, `8123`, `9461`
+- winner: `9461`
+- train-val metrics (`seed=9461`):
+  - balanced_f1: `0.7634`
+  - f1_pos: `0.6535`
+- deterministic eval metrics (`seed=1388`):
+  - balanced_f1: `0.7541`
+  - f1_pos: `0.6543`
+- promoted thresholds (`on/off`): `0.4075 / 0.2875`
 
 ## Orange Pi 5 Pro Notes
 
@@ -376,5 +395,5 @@ They are preserved, but the Rust runtime is the primary deployment path.
 - `yamnet-rust/src/temporal.rs`: moving average + hysteresis.
 - `yamnet-rust/src/custom_head.rs`: binary logistic head loader/scorer.
 - `yamnet-rust/src/spatial.rs`: spatial filtering scaffold.
-- `yamnet-rust/tools/`: model export + training + merge scripts.
+- `yamnet-rust/tools/`: model export + training + merge + seed-sweep scripts.
 - `yamnet-rust/models/`: trained custom-head artifacts.

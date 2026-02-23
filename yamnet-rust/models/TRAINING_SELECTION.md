@@ -53,6 +53,27 @@ Current `extra_yamnet_class_ids` in `rescue_combined_head.json`:
   - Promoted `seed=7079` over `1337` on deterministic balanced_f1 and f1_pos.
   - Runtime thresholds updated to deterministic recommendation: on/off `0.3625/0.2425`.
 
+## Automated Seed Sweep Refresh (2026-02-22)
+- Added reusable workflow script: `tools/seed_sweep_heads.py`
+- Recipe used:
+  - head: `rescue_combined`
+  - train seeds: `7079`, `8123`, `9461`
+  - deterministic eval seed: `1388`
+  - data roots: `../data/fsd50k_subset`, `../data/fsd50k_accuracy_pack`
+  - label-pack config: `configs/accuracy_pack_labels.yaml`
+- Train-val metrics:
+  - `7079`: balanced_f1 `0.7622`, f1_pos `0.6467`, on/off `0.3800/0.2600`
+  - `8123`: balanced_f1 `0.7553`, f1_pos `0.6323`, on/off `0.4050/0.2850`
+  - `9461`: balanced_f1 `0.7634`, f1_pos `0.6535`, on/off `0.4025/0.2825`
+- Deterministic eval metrics (`seed=1388`):
+  - `7079`: balanced_f1 `0.7519`, f1_pos `0.6533`, on/off `0.3800/0.2600`
+  - `8123`: balanced_f1 `0.7450`, f1_pos `0.6366`, on/off `0.4150/0.2950`
+  - `9461`: balanced_f1 `0.7541`, f1_pos `0.6543`, on/off `0.4075/0.2875`
+- Promotion decision:
+  - Promoted `seed=9461` over `7079` on deterministic balanced_f1 (primary) and f1_pos (tie-break).
+  - Canonical artifact updated: `models/rescue_combined_head.json`
+  - Threshold registry updated: `models/recommended_thresholds_post_changes.json`
+
 ## Thresholds
 Recommended thresholds are maintained in:
 - `models/recommended_thresholds_post_changes.json`

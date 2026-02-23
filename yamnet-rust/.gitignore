@@ -7,3 +7,8 @@
 # Python
 __pycache__/
 *.pyc
+
+# Local experimentation outputs
+/models/seed_sweeps/
+/clippy_output.txt
+/target_clippy/
