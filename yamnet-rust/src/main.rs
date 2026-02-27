@@ -256,6 +256,12 @@ struct Args {
     #[arg(long)]
     max7219_bridge_file: Option<String>,
 
+    /// Physical MAX7219 chain order used for bridge payload remap.
+    ///
+    /// Provide daisy order from controller `DIN` side to downstream modules (`DOUT -> DIN`).
+    #[arg(long, default_value = "TL,TR,BL,BR")]
+    max7219_bridge_physical_order: String,
+
     /// Optional health status output file for MAX7219 runtime path.
     #[arg(long)]
     max7219_health_file: Option<String>,
@@ -971,10 +977,13 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     } else {
         SpatialFilterScaffold::new(args.num_beams)
     };
+    let bridge_remap_on_orangepi = matches!(runtime_profile, RuntimeProfile::OrangePi);
     let mut max7219 = Max7219Scaffold::new(Max7219Config {
         frame_path: args.max7219_frame_file.clone(),
         bridge_path: args.max7219_bridge_file.clone(),
         health_path: args.max7219_health_file.clone(),
+        bridge_physical_order: Some(args.max7219_bridge_physical_order.clone()),
+        enable_bridge_remap: bridge_remap_on_orangepi,
     })?;
 
     // Pre-sized buffers.
@@ -1017,6 +1026,17 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     );
     if max7219.enabled() {
         println!("MAX7219 frame output: enabled");
+        if args.max7219_bridge_file.is_some() {
+            let mode = if bridge_remap_on_orangepi {
+                "enabled (OrangePi runtime)"
+            } else {
+                "disabled (non-OrangePi runtime)"
+            };
+            println!(
+                "MAX7219 bridge remap: {} | physical_order={}",
+                mode, args.max7219_bridge_physical_order
+            );
+        }
     }
 
     println!(

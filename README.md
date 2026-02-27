@@ -142,7 +142,21 @@ cd yamnet-rust && cargo run --release -- \
   --num-beams 3 \
   --hop-sec 0.48 \
   --max7219-frame-file /tmp/max7219_frame.txt \
+  --max7219-bridge-file /tmp/max7219_bridge.in \
+  --max7219-bridge-physical-order TL,TR,BL,BR \
   --max7219-health-file /tmp/max7219_health.txt
+```
+
+Built-in bridge module remap is only enabled when runtime profile resolves to Orange Pi.
+Set `--max7219-bridge-physical-order` in daisy order from controller `DIN` side to downstream `DOUT -> DIN` side.
+
+External bridge-side remap utility is still available if you want a separate process:
+```bash
+cd yamnet-rust && python3 tools/max7219_bridge_permute.py \
+  --bridge-in /tmp/max7219_bridge.in \
+  --bridge-out /tmp/max7219_bridge.out \
+  --physical-order TL,BL,TR,BR \
+  --health-file /tmp/max7219_health.txt
 ```
 
 ### Run from anywhere (no `cd` required)
@@ -185,6 +199,7 @@ cd yamnet-rust && cargo run --release -- \
 - `--simulate-inference-delay-ms X`: add artificial per-inference delay to emulate slower CPU/NPU.
 - `--max7219-frame-file /tmp/max7219_frame.txt`: write arrow frames for a 2x2 MAX7219 matrix scaffold.
 - `--max7219-bridge-file /path/to/bridge`: optional bridge endpoint (file/FIFO) for external MAX7219 writer process.
+- `--max7219-bridge-physical-order TL,TR,BL,BR`: bridge daisy order from controller `DIN` side; applied only on Orange Pi runtime profile.
 - `--max7219-health-file /tmp/max7219_health.txt`: write health/status counters for MAX7219 runtime path.
 
 ## Latency Summaries

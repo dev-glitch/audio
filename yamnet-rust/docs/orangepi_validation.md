@@ -71,6 +71,7 @@ cargo run --release -- \
   --class-map ../yamnet_class_map.csv \
   --max7219-frame-file /tmp/max7219_frame.txt \
   --max7219-bridge-file /tmp/max7219_bridge.in \
+  --max7219-bridge-physical-order TL,TR,BL,BR \
   --max7219-health-file /tmp/max7219_health.txt
 ```
 
@@ -78,6 +79,22 @@ Verify:
 - frame file updates on direction bucket changes
 - bridge endpoint receives payload writes
 - health file status stays `healthy` (or explains degradation via `last_error`)
+
+Built-in remap is applied only on Orange Pi runtime profile.
+Optional external bridge-side remap process:
+(`--physical-order` is daisy-chain order from controller `DIN` side through the `DOUT -> DIN` jumper)
+```bash
+cd yamnet-rust
+python3 tools/max7219_bridge_permute.py \
+  --bridge-in /tmp/max7219_bridge.in \
+  --bridge-out /tmp/max7219_bridge.out \
+  --physical-order TL,BL,TR,BR \
+  --health-file /tmp/max7219_health.txt
+```
+
+Verify:
+- transition log prints bucket changes with `status=healthy`
+- `module_order` in `/tmp/max7219_bridge.out` matches configured physical order
 
 ## 5) ONNX vs RKNN Compare
 

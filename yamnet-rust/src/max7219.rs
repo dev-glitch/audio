@@ -3,17 +3,66 @@ use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModuleLabel {
+    Tl,
+    Tr,
+    Bl,
+    Br,
+}
+
+impl ModuleLabel {
+    fn parse(token: &str) -> Option<Self> {
+        let upper = token.trim().to_ascii_uppercase();
+        match upper.as_str() {
+            "TL" => Some(Self::Tl),
+            "TR" => Some(Self::Tr),
+            "BL" => Some(Self::Bl),
+            "BR" => Some(Self::Br),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Tl => "TL",
+            Self::Tr => "TR",
+            Self::Bl => "BL",
+            Self::Br => "BR",
+        }
+    }
+
+    fn logical_index(self) -> usize {
+        match self {
+            Self::Tl => 0,
+            Self::Tr => 1,
+            Self::Bl => 2,
+            Self::Br => 3,
+        }
+    }
+}
+
+const LOGICAL_ORDER: [ModuleLabel; 4] = [
+    ModuleLabel::Tl,
+    ModuleLabel::Tr,
+    ModuleLabel::Bl,
+    ModuleLabel::Br,
+];
+
 #[derive(Clone, Debug, Default)]
 pub struct Max7219Config {
     pub frame_path: Option<String>,
     pub bridge_path: Option<String>,
     pub health_path: Option<String>,
+    pub bridge_physical_order: Option<String>,
+    pub enable_bridge_remap: bool,
 }
 
 pub struct Max7219Scaffold {
     frame_path: Option<PathBuf>,
     bridge_path: Option<PathBuf>,
     health_path: Option<PathBuf>,
+    bridge_physical_order: Option<[ModuleLabel; 4]>,
     last_bucket: Option<i32>,
     writes_ok: u64,
     writes_failed: u64,
@@ -21,10 +70,28 @@ pub struct Max7219Scaffold {
 
 impl Max7219Scaffold {
     pub fn new(config: Max7219Config) -> Result<Self> {
+        let Max7219Config {
+            frame_path,
+            bridge_path,
+            health_path,
+            bridge_physical_order,
+            enable_bridge_remap,
+        } = config;
+        let frame_path = frame_path.map(PathBuf::from);
+        let bridge_path = bridge_path.map(PathBuf::from);
+        let health_path = health_path.map(PathBuf::from);
+        let bridge_remap = if enable_bridge_remap && bridge_path.is_some() {
+            let order_csv = bridge_physical_order.unwrap_or_else(|| "TL,TR,BL,BR".to_string());
+            Some(parse_module_order_csv(&order_csv)?)
+        } else {
+            None
+        };
+
         let scaffold = Self {
-            frame_path: config.frame_path.map(PathBuf::from),
-            bridge_path: config.bridge_path.map(PathBuf::from),
-            health_path: config.health_path.map(PathBuf::from),
+            frame_path,
+            bridge_path,
+            health_path,
+            bridge_physical_order: bridge_remap,
             last_bucket: None,
             writes_ok: 0,
             writes_failed: 0,
@@ -60,18 +127,24 @@ impl Max7219Scaffold {
         let mut canvas = [[0u8; 16]; 16];
         draw_arrow(&mut canvas, bucket);
         let modules = split_2x2_modules(&canvas);
-        let payload = render_frame_payload(bucket, &modules);
+        let frame_payload = render_frame_payload(bucket, &modules);
 
         let mut errors = Vec::new();
 
         if let Some(path) = self.frame_path.as_ref() {
-            if let Err(err) = fs::write(path, payload.as_bytes()) {
+            if let Err(err) = fs::write(path, frame_payload.as_bytes()) {
                 errors.push(format!("frame write failed ({}): {err}", path.display()));
             }
         }
 
         if let Some(path) = self.bridge_path.as_ref() {
-            if let Err(err) = fs::write(path, payload.as_bytes()) {
+            let bridge_payload = if let Some(order) = self.bridge_physical_order.as_ref() {
+                let remapped = remap_modules(&modules, order);
+                render_frame_payload_with_order(bucket, &remapped, order)
+            } else {
+                frame_payload.clone()
+            };
+            if let Err(err) = fs::write(path, bridge_payload.as_bytes()) {
                 errors.push(format!("bridge write failed ({}): {err}", path.display()));
             }
         }
@@ -116,15 +189,49 @@ impl Max7219Scaffold {
 }
 
 fn validate_bridge_path(path: &Path) -> Result<()> {
-    let meta = fs::metadata(path).map_err(|err| {
-        Error::new(
-            ErrorKind::NotFound,
-            format!(
-                "MAX7219 bridge path '{}' is not available: {err}",
-                path.display()
-            ),
-        )
-    })?;
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|create_err| {
+                    Error::new(
+                        create_err.kind(),
+                        format!(
+                            "MAX7219 bridge path '{}' is not available and could not be created: {create_err}",
+                            path.display()
+                        ),
+                    )
+                })?;
+            fs::metadata(path).map_err(|meta_err| {
+                Error::new(
+                    meta_err.kind(),
+                    format!(
+                        "MAX7219 bridge path '{}' was created but metadata lookup failed: {meta_err}",
+                        path.display()
+                    ),
+                )
+            })?
+        }
+        Err(err) => {
+            return Err(Error::new(
+                err.kind(),
+                format!(
+                    "MAX7219 bridge path '{}' is not available: {err}",
+                    path.display()
+                ),
+            ))
+        }
+    };
+
+    if meta.is_dir() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("MAX7219 bridge path '{}' is a directory", path.display()),
+        ));
+    }
 
     if meta.permissions().readonly() {
         return Err(Error::new(
@@ -137,9 +244,22 @@ fn validate_bridge_path(path: &Path) -> Result<()> {
 }
 
 fn render_frame_payload(bucket: i32, modules: &[[u8; 8]; 4]) -> String {
+    render_frame_payload_with_order(bucket, modules, &LOGICAL_ORDER)
+}
+
+fn render_frame_payload_with_order(
+    bucket: i32,
+    modules: &[[u8; 8]; 4],
+    module_order: &[ModuleLabel; 4],
+) -> String {
     let mut out = String::new();
     out.push_str(&format!("bucket={bucket}\n"));
-    out.push_str("module_order=TL,TR,BL,BR\n");
+    let module_order_line = module_order
+        .iter()
+        .map(|label| label.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    out.push_str(&format!("module_order={module_order_line}\n"));
     for (idx, module) in modules.iter().enumerate() {
         out.push_str(&format!("M{idx}:"));
         for row in module {
@@ -148,6 +268,55 @@ fn render_frame_payload(bucket: i32, modules: &[[u8; 8]; 4]) -> String {
         out.push('\n');
     }
     out
+}
+
+fn parse_module_order_csv(order_csv: &str) -> Result<[ModuleLabel; 4]> {
+    let mut labels = Vec::with_capacity(4);
+    for token in order_csv.split(',') {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let Some(label) = ModuleLabel::parse(token) else {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "invalid MAX7219 bridge physical order token '{token}' (expected TL,TR,BL,BR)"
+                ),
+            ));
+        };
+        if labels.contains(&label) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "duplicate MAX7219 bridge physical order token '{}' in '{}'",
+                    label.as_str(),
+                    order_csv
+                ),
+            ));
+        }
+        labels.push(label);
+    }
+
+    if labels.len() != 4 {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "MAX7219 bridge physical order must include exactly 4 labels (TL,TR,BL,BR), got '{}'",
+                order_csv
+            ),
+        ));
+    }
+
+    Ok([labels[0], labels[1], labels[2], labels[3]])
+}
+
+fn remap_modules(modules: &[[u8; 8]; 4], module_order: &[ModuleLabel; 4]) -> [[u8; 8]; 4] {
+    let mut remapped = [[0u8; 8]; 4];
+    for (dst_idx, label) in module_order.iter().enumerate() {
+        remapped[dst_idx] = modules[label.logical_index()];
+    }
+    remapped
 }
 
 fn direction_bucket(doa_deg: f32) -> i32 {
@@ -230,7 +399,8 @@ fn split_2x2_modules(canvas: &[[u8; 16]; 16]) -> [[u8; 8]; 4] {
 #[cfg(test)]
 mod tests {
     use super::{
-        draw_arrow, render_frame_payload, split_2x2_modules, Max7219Config, Max7219Scaffold,
+        draw_arrow, parse_module_order_csv, remap_modules, render_frame_payload, split_2x2_modules,
+        Max7219Config, Max7219Scaffold,
     };
 
     #[test]
@@ -256,6 +426,24 @@ mod tests {
     }
 
     #[test]
+    fn module_permutation_reorders_expected_slots() {
+        let modules = [[0xA0u8; 8], [0xB0u8; 8], [0xC0u8; 8], [0xD0u8; 8]];
+        let order = parse_module_order_csv("BR,BL,TR,TL").expect("order should parse");
+        let remapped = remap_modules(&modules, &order);
+        assert_eq!(remapped[0][0], 0xD0);
+        assert_eq!(remapped[1][0], 0xC0);
+        assert_eq!(remapped[2][0], 0xB0);
+        assert_eq!(remapped[3][0], 0xA0);
+    }
+
+    #[test]
+    fn invalid_module_permutation_is_rejected() {
+        assert!(parse_module_order_csv("TL,TR,TL,BR").is_err());
+        assert!(parse_module_order_csv("TL,TR,BR").is_err());
+        assert!(parse_module_order_csv("TL,TR,BL,XX").is_err());
+    }
+
+    #[test]
     fn health_file_is_written() {
         let tmp = std::env::temp_dir();
         let frame_path = tmp.join(format!(
@@ -273,6 +461,8 @@ mod tests {
             frame_path: Some(frame_path.display().to_string()),
             bridge_path: None,
             health_path: Some(health_path.display().to_string()),
+            bridge_physical_order: None,
+            enable_bridge_remap: false,
         })
         .expect("scaffold should build");
 
@@ -285,5 +475,77 @@ mod tests {
 
         let _ = std::fs::remove_file(frame_path);
         let _ = std::fs::remove_file(health_path);
+    }
+
+    #[test]
+    fn bridge_path_is_created_if_missing() {
+        let tmp = std::env::temp_dir();
+        let bridge_path = tmp.join(format!(
+            "yamnet_max7219_bridge_{}_{}.in",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t")
+        ));
+        let _ = std::fs::remove_file(&bridge_path);
+
+        let scaffold = Max7219Scaffold::new(Max7219Config {
+            frame_path: None,
+            bridge_path: Some(bridge_path.display().to_string()),
+            health_path: None,
+            bridge_physical_order: None,
+            enable_bridge_remap: false,
+        })
+        .expect("scaffold should create missing bridge path");
+        assert!(scaffold.enabled());
+        assert!(bridge_path.exists());
+
+        let _ = std::fs::remove_file(bridge_path);
+    }
+
+    #[test]
+    fn bridge_remap_applies_only_when_enabled() {
+        let tmp = std::env::temp_dir();
+        let bridge_disabled = tmp.join(format!(
+            "yamnet_max7219_bridge_disabled_{}_{}.in",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t")
+        ));
+        let bridge_enabled = tmp.join(format!(
+            "yamnet_max7219_bridge_enabled_{}_{}.in",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t")
+        ));
+
+        let mut disabled = Max7219Scaffold::new(Max7219Config {
+            frame_path: None,
+            bridge_path: Some(bridge_disabled.display().to_string()),
+            health_path: None,
+            bridge_physical_order: Some("BR,BL,TR,TL".to_string()),
+            enable_bridge_remap: false,
+        })
+        .expect("disabled scaffold should build");
+        disabled
+            .update_direction(Some(0.0))
+            .expect("disabled update should succeed");
+        let disabled_payload = std::fs::read_to_string(&bridge_disabled)
+            .expect("disabled bridge payload should exist");
+        assert!(disabled_payload.contains("module_order=TL,TR,BL,BR"));
+
+        let mut enabled = Max7219Scaffold::new(Max7219Config {
+            frame_path: None,
+            bridge_path: Some(bridge_enabled.display().to_string()),
+            health_path: None,
+            bridge_physical_order: Some("BR,BL,TR,TL".to_string()),
+            enable_bridge_remap: true,
+        })
+        .expect("enabled scaffold should build");
+        enabled
+            .update_direction(Some(0.0))
+            .expect("enabled update should succeed");
+        let enabled_payload =
+            std::fs::read_to_string(&bridge_enabled).expect("enabled bridge payload should exist");
+        assert!(enabled_payload.contains("module_order=BR,BL,TR,TL"));
+
+        let _ = std::fs::remove_file(bridge_disabled);
+        let _ = std::fs::remove_file(bridge_enabled);
     }
 }
