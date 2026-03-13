@@ -86,12 +86,14 @@ This repo includes:
 Spatial support is intentionally simple and fast:
 - DoA estimation uses normalized cross-correlation lag estimation (TDOA) over a capped window for speed.
 - DoA is selected by a coarse grid search (default 4 deg step).
+- DoA output is confidence-gated; low-RMS or ambiguous frames keep the last accepted angle briefly and then suppress DoA instead of printing unstable values.
 - Beamforming is classic delay-and-sum (fractional delays via linear interpolation).
 - Microphone geometry selection:
   - `--mic-preset auto` (default): uses UMA-16 geometry when the selected input device name looks like UMA-16/miniDSP, otherwise uses a generic default geometry
   - `--mic-preset uma16` / `--mic-preset uma16-mirrored`: uses the miniDSP UMA-16 MEMS array geometry from Acoular's reference XML
   - `--mic-preset square4`: forces a 4-channel square geometry (~5cm spacing)
   - `--mic-preset default`: generic fallback (square for 4ch, circle placeholder for Nch)
+- `--doa-sector front` restricts the search to `[-90, 90]` and is useful for fixed-source calibration runs.
 
 This is not a full source separation system. In crowded/noisy environments, it will:
 - give you a useful dominant direction estimate (primary DoA),
@@ -164,6 +166,15 @@ cd yamnet-rust && python3 tools/max7219_bridge_permute.py \
 /absolute/path/to/yamnet/yamnet-rust/tools/run_anywhere.sh --hop-sec 0.48
 ```
 
+### Fixed-Source DoA Calibration Check
+Keep a metronome or click track near the charging-port / USB side of the array and run:
+```bash
+cd yamnet-rust
+tools/doa_fixed_source_check.sh
+```
+
+The script runs both `uma16` and `uma16-mirrored`, writes per-frame DoA CSV logs, and emits a `recommended_runtime_args.txt` file with the preferred preset and `--doa-offset-deg` if the fixed-source cluster is stable enough.
+
 ## Key CLI Flags
 
 - `--inspect-model`: print ONNX I/O and exit.
@@ -188,8 +199,12 @@ cd yamnet-rust && python3 tools/max7219_bridge_permute.py \
 - `--spatial-channels N`: enable spatial processing using the first `N` input channels (set `1` to disable).
 - `--spatial-channel-map i0,i1,...`: optional channel reordering for spatial processing (maps `geometry_ch -> captured_ch`).
 - `--mic-preset auto|default|uma16|uma16-mirrored|square4`: microphone geometry preset for DoA/beamforming.
+- `--doa-sector full|front`: full-circle or front-hemisphere DoA search.
 - `--doa-offset-deg D`: rotate DoA before display/output (aligns "forward" with your mount orientation).
+- `--doa-min-rms R`: minimum RMS required before accepting a new DoA update.
+- `--doa-min-confidence C`: minimum pair/search confidence required before accepting a new DoA update.
 - `--doa-smooth-alpha A`: DoA EMA smoothing on the unit circle (`0` disables, `0.8` stable, `0.95` very stable).
+- `--doa-log-file /tmp/doa.csv`: write per-frame DoA diagnostics (`timestamp_ms,rms,raw_doa_deg,smoothed_doa_deg,confidence,best_err,second_err,valid_pairs,preset,sector`).
 - `--num-beams`: number of steered beams to infer and fuse (effective beams is `1` when spatial is disabled).
 - `--beam-fusion max|max2mean|mean`: beam fusion strategy before smoothing/hysteresis.
 - `--beam-batch on|off`: ONNX-only beam batching (multi-beam path); auto-disables on runtime/model incompatibility.
@@ -262,6 +277,7 @@ Helper scripts:
 - `yamnet-rust/tools/profile_orangepi.sh`: wraps ONNX run with `--profile` and optional `perf stat`/`perf record`.
 - `yamnet-rust/tools/compare_backends.sh`: runs ONNX vs RKNN and prints stage timing summaries (requires RKNN build/runtime on-device).
 - `yamnet-rust/tools/benchmark_modes.sh`: runs baseline/batched/pipeline mode matrix and prints compact summaries.
+- `yamnet-rust/tools/doa_fixed_source_check.sh`: runs `uma16` vs `uma16-mirrored` fixed-source captures and recommends a preset/offset from the DoA CSV logs.
 - `yamnet-rust/tools/simulated_speed_pass.sh`: offline speed-pass matrix with synthetic delay scenarios.
 - `yamnet-rust/tools/run_anywhere.sh`: run the release binary from any working directory with sane defaults.
 - `yamnet-rust/docs/orangepi_validation.md`: reproducible validation checklist and test matrix.

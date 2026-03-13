@@ -3,6 +3,9 @@
 
 use clap::{ArgAction, Parser, ValueEnum};
 use smallvec::SmallVec;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -23,7 +26,10 @@ use yamnet_rust::{
     pipeline::Pipeline,
     resampler::Resampler,
     ring_buffer::{compute_rms, AudioRingBuffer, InterleavedRingBuffer},
-    spatial::{normalize_angle_deg, MicPreset, SpatialFilterScaffold},
+    spatial::{
+        normalize_angle_deg, DoaEstimate, DoaSector, MicPreset, SpatialFilterScaffold,
+        LINEAR2_DEFAULT_SPACING_M,
+    },
     temporal::{Hysteresis, MovingAverage},
     CHUNK_DURATION_SEC, CHUNK_SAMPLES, MEL_BANDS, PATCH_FRAMES, SAMPLE_RATE,
 };
@@ -248,6 +254,24 @@ struct Args {
     #[arg(long, default_value_t = 0.0)]
     doa_smooth_alpha: f32,
 
+    /// Restrict DoA search to the full circle or front hemisphere.
+    #[arg(long, value_enum, default_value_t = DoaSectorArg::Full)]
+    doa_sector: DoaSectorArg,
+
+    /// Minimum RMS required before accepting a new DoA estimate.
+    ///
+    /// Defaults to max(--min-rms, 0.01) whenever spatial processing is enabled.
+    #[arg(long)]
+    doa_min_rms: Option<f32>,
+
+    /// Minimum confidence required before accepting a new DoA estimate.
+    #[arg(long, default_value_t = 0.15)]
+    doa_min_confidence: f32,
+
+    /// Optional CSV file path for per-frame DoA diagnostics.
+    #[arg(long)]
+    doa_log_file: Option<String>,
+
     /// Optional output file for MAX7219 2x2 frame scaffold (writes on direction bucket change).
     #[arg(long)]
     max7219_frame_file: Option<String>,
@@ -304,6 +328,12 @@ enum MicPresetArg {
     Uma16,
     Uma16Mirrored,
     Square4,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum DoaSectorArg {
+    Full,
+    Front,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -498,6 +528,178 @@ impl DoaSmoother {
         self.state_xy = Some((sx, sy));
         sy.atan2(sx).to_degrees()
     }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DoaFrameDecision {
+    raw_deg: Option<f32>,
+    output_deg: Option<f32>,
+    confidence: f32,
+    best_err: Option<f32>,
+    second_err: Option<f32>,
+    valid_pairs: usize,
+}
+
+struct DoaTracker {
+    smoother: DoaSmoother,
+    last_output_deg: Option<f32>,
+    rejected_frames: usize,
+    hold_frames: usize,
+}
+
+impl DoaTracker {
+    fn new(alpha: f32, hold_frames: usize) -> Self {
+        Self {
+            smoother: DoaSmoother::new(alpha),
+            last_output_deg: None,
+            rejected_frames: 0,
+            hold_frames,
+        }
+    }
+
+    fn update(
+        &mut self,
+        estimate: Option<DoaEstimate>,
+        rms: f32,
+        min_rms: f32,
+        min_confidence: f32,
+        min_valid_pairs: usize,
+        offset_deg: f32,
+    ) -> DoaFrameDecision {
+        let mut decision = DoaFrameDecision {
+            raw_deg: estimate.map(|est| est.raw_deg),
+            output_deg: None,
+            confidence: estimate.map(|est| est.confidence).unwrap_or(0.0),
+            best_err: estimate
+                .and_then(|est| est.best_err.is_finite().then_some(est.best_err)),
+            second_err: estimate
+                .and_then(|est| est.second_err.is_finite().then_some(est.second_err)),
+            valid_pairs: estimate.map(|est| est.valid_pairs).unwrap_or(0),
+        };
+
+        let accepted = estimate.is_some_and(|est| {
+            rms >= min_rms
+                && est.confidence >= min_confidence
+                && est.valid_pairs >= min_valid_pairs
+                && est.raw_deg.is_finite()
+        });
+
+        if accepted {
+            let raw = estimate.expect("accepted estimate must exist").raw_deg;
+            let smoothed = self.smoother.update_deg(raw);
+            let output = normalize_angle_deg(smoothed + offset_deg);
+            self.last_output_deg = Some(output);
+            self.rejected_frames = 0;
+            decision.output_deg = Some(output);
+            return decision;
+        }
+
+        if let Some(prev) = self.last_output_deg {
+            if self.rejected_frames < self.hold_frames {
+                self.rejected_frames += 1;
+                decision.output_deg = Some(prev);
+                return decision;
+            }
+        }
+
+        self.last_output_deg = None;
+        self.rejected_frames = self.hold_frames;
+        decision
+    }
+}
+
+struct DoaLogWriter {
+    writer: BufWriter<File>,
+    preset: String,
+    sector: String,
+}
+
+impl DoaLogWriter {
+    fn new(path: &str, preset: MicPreset, sector: DoaSector) -> anyhow::Result<Self> {
+        if let Some(parent) = Path::new(path).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let file = File::create(path)?;
+        let mut writer = BufWriter::new(file);
+        writeln!(
+            writer,
+            "timestamp_ms,rms,raw_doa_deg,smoothed_doa_deg,confidence,best_err,second_err,valid_pairs,preset,sector"
+        )?;
+        writer.flush()?;
+
+        Ok(Self {
+            writer,
+            preset: preset.cli_name().to_string(),
+            sector: sector.cli_name().to_string(),
+        })
+    }
+
+    fn write_frame(
+        &mut self,
+        timestamp_ms: u128,
+        rms: f32,
+        decision: DoaFrameDecision,
+    ) -> anyhow::Result<()> {
+        writeln!(
+            self.writer,
+            "{timestamp_ms},{:.6},{},{},{:.6},{},{},{},{},{}",
+            rms,
+            csv_opt_f32(decision.raw_deg),
+            csv_opt_f32(decision.output_deg),
+            decision.confidence,
+            csv_opt_f32(decision.best_err),
+            csv_opt_f32(decision.second_err),
+            decision.valid_pairs,
+            self.preset,
+            self.sector
+        )?;
+        self.writer.flush()?;
+        Ok(())
+    }
+}
+
+fn csv_opt_f32(value: Option<f32>) -> String {
+    match value {
+        Some(v) if v.is_finite() => format!("{v:.6}"),
+        _ => String::new(),
+    }
+}
+
+fn resolve_doa_min_rms(
+    spatial_enabled: bool,
+    min_rms: f32,
+    user_override: Option<f32>,
+) -> anyhow::Result<f32> {
+    let resolved = user_override.unwrap_or_else(|| {
+        if spatial_enabled {
+            min_rms.max(0.01)
+        } else {
+            min_rms.max(0.0)
+        }
+    });
+    if !resolved.is_finite() || resolved < 0.0 {
+        anyhow::bail!("--doa-min-rms must be finite and >= 0.0, got {resolved}");
+    }
+    Ok(resolved)
+}
+
+fn min_required_doa_pairs(spatial_channels: usize) -> usize {
+    let total_pairs = spatial_channels.saturating_sub(1) * spatial_channels / 2;
+    if total_pairs == 0 {
+        return 0;
+    }
+
+    let floor = if spatial_channels >= 8 {
+        6
+    } else if spatial_channels >= 4 {
+        3
+    } else {
+        1
+    };
+
+    floor.min(total_pairs)
 }
 
 fn resolve_custom_head_thresholds(
@@ -860,6 +1062,12 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     if args.latency_report_window == 0 {
         anyhow::bail!("--latency-report-window must be >= 1");
     }
+    if !args.doa_min_confidence.is_finite() || args.doa_min_confidence < 0.0 {
+        anyhow::bail!(
+            "--doa-min-confidence must be finite and >= 0.0, got {}",
+            args.doa_min_confidence
+        );
+    }
     let simulate_fft_delay =
         parse_optional_delay_ms(args.simulate_fft_delay_ms, "--simulate-fft-delay-ms")?;
     let simulate_inference_delay = parse_optional_delay_ms(
@@ -914,6 +1122,10 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     )?;
     let spatial_enabled =
         want_spatial && spatial_channels >= 2 && capture.interleaved_queue.is_some();
+    let resolved_doa_sector = match args.doa_sector {
+        DoaSectorArg::Full => DoaSector::Full,
+        DoaSectorArg::Front => DoaSector::Front,
+    };
     let device_name = capture.device_name.clone();
     let mut startup_fallbacks: Vec<String> = Vec::new();
 
@@ -953,8 +1165,8 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     let classifier = Classifier::new(&args.class_map)?;
     let mut smoother = MovingAverage::new(args.smooth_window);
     let mut hysteresis = Hysteresis::new(args.hysteresis_on, args.hysteresis_off);
-    let mut spatial = if spatial_enabled {
-        let preset = match args.mic_preset {
+    let resolved_mic_preset = if spatial_enabled {
+        match args.mic_preset {
             MicPresetArg::Auto => {
                 // Heuristic: UMA-16 device names typically include UMA-16/minidsp.
                 let lower = device_name.to_lowercase();
@@ -971,13 +1183,47 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
             MicPresetArg::Uma16 => MicPreset::Uma16,
             MicPresetArg::Uma16Mirrored => MicPreset::Uma16Mirrored,
             MicPresetArg::Square4 => MicPreset::Square4,
-        };
-        println!("Mic preset: {:?} (device: {})", preset, device_name);
-        SpatialFilterScaffold::from_preset(args.num_beams, device_rate, spatial_channels, preset)
+        }
     } else {
+        MicPreset::Default
+    };
+    let mut spatial = if spatial_enabled {
+        println!("Mic preset: {:?} (device: {})", resolved_mic_preset, device_name);
+        println!("DoA sector: {}", resolved_doa_sector.cli_name());
+        SpatialFilterScaffold::from_preset_with_options(
+            args.num_beams,
+            device_rate,
+            spatial_channels,
+            resolved_mic_preset,
+            LINEAR2_DEFAULT_SPACING_M,
+            resolved_doa_sector,
+        )
+    } else {
+        if args.doa_log_file.is_some() {
+            eprintln!("⚠ --doa-log-file ignored because spatial processing is disabled.");
+        }
         SpatialFilterScaffold::new(args.num_beams)
     };
     let bridge_remap_on_orangepi = matches!(runtime_profile, RuntimeProfile::OrangePi);
+    let min_rms = args.min_rms.max(0.0);
+    let doa_min_rms = resolve_doa_min_rms(spatial_enabled, min_rms, args.doa_min_rms)?;
+    let doa_min_valid_pairs = if spatial_enabled {
+        min_required_doa_pairs(spatial_channels)
+    } else {
+        0
+    };
+    let mut doa_log = if spatial_enabled {
+        match args.doa_log_file.as_deref() {
+            Some(path) => Some(DoaLogWriter::new(
+                path,
+                resolved_mic_preset,
+                resolved_doa_sector,
+            )?),
+            None => None,
+        }
+    } else {
+        None
+    };
     let mut max7219 = Max7219Scaffold::new(Max7219Config {
         frame_path: args.max7219_frame_file.clone(),
         bridge_path: args.max7219_bridge_file.clone(),
@@ -1040,7 +1286,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     }
 
     println!(
-        "Startup summary: backend={} profile={:?} device='{}' capture={}ch@{}Hz spatial(requested/resolved)={}/{} strict_startup={} input_gain={:.2} queue_cap={} pool_cap={} fallback_threshold={} beam_fusion={:?} beam_batch={:?} pipeline={} custom_head_threshold_source={:?} custom_head_calibration={:?} sim_fft_delay_ms={:.2} sim_inference_delay_ms={:.2}",
+        "Startup summary: backend={} profile={:?} device='{}' capture={}ch@{}Hz spatial(requested/resolved)={}/{} strict_startup={} input_gain={:.2} queue_cap={} pool_cap={} fallback_threshold={} beam_fusion={:?} beam_batch={:?} pipeline={} custom_head_threshold_source={:?} custom_head_calibration={:?} doa_sector={} doa_min_rms={:.4} doa_min_confidence={:.2} doa_min_pairs={} sim_fft_delay_ms={:.2} sim_inference_delay_ms={:.2}",
         model.backend_name(),
         runtime_profile,
         device_name,
@@ -1058,6 +1304,10 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         args.pipeline,
         args.custom_head_threshold_source,
         args.custom_head_calibration,
+        resolved_doa_sector.cli_name(),
+        doa_min_rms,
+        args.doa_min_confidence,
+        doa_min_valid_pairs,
         args.simulate_fft_delay_ms,
         args.simulate_inference_delay_ms,
     );
@@ -1066,6 +1316,11 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     }
     if let Some(path) = args.latency_log_file.as_deref() {
         println!("Latency CSV logging: {}", path);
+    }
+    if spatial_enabled {
+        if let Some(path) = args.doa_log_file.as_deref() {
+        println!("DoA CSV logging: {}", path);
+        }
     }
 
     let startup_rms = run_startup_silence_check(
@@ -1190,8 +1445,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     let mut last_inference_error_log = Instant::now() - Duration::from_secs(60);
     let mut last_successful_inference = Instant::now();
     let mut missing_embeddings_once = false;
-    let min_rms = args.min_rms.max(0.0);
-    let mut doa_smoother = DoaSmoother::new(args.doa_smooth_alpha);
+    let mut doa_tracker = DoaTracker::new(args.doa_smooth_alpha, 3);
 
     let spatial_channel_map = if spatial_enabled {
         let mut map: Vec<usize> = (0..spatial_channels).collect();
@@ -1220,6 +1474,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     } else {
         Vec::new()
     };
+    let run_start = Instant::now();
 
     while running.load(Ordering::Relaxed) {
         // Drain audio queue.
@@ -1326,7 +1581,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 }
                 fused_custom_counts.fill(0);
                 let mut ok_beams = 0usize;
-                let mut doa_deg: Option<f32> = None;
+                let mut doa_estimate: Option<DoaEstimate> = None;
                 let mut used_pipeline_mono = false;
                 #[allow(unused_mut)]
                 let mut fallback_requested = false;
@@ -1463,7 +1718,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                             && spatial.effective_beams() > 1;
                         if can_batch_spatial {
                             beam_specs_flat.clear();
-                            doa_deg = spatial.process_multichannel(
+                            doa_estimate = spatial.process_multichannel(
                                 &channel_views,
                                 |_beam_id, _steer_deg, beam_device| {
                                     let beam_16k =
@@ -1715,7 +1970,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                 }
                             }
                         } else {
-                            doa_deg = spatial.process_multichannel(
+                            doa_estimate = spatial.process_multichannel(
                                 &channel_views,
                                 |_beam_id, _steer_deg, beam_device| {
                                     let beam_16k =
@@ -1839,11 +2094,6 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                     }
                                 },
                             );
-                        }
-
-                        if let Some(raw) = doa_deg {
-                            let smoothed = doa_smoother.update_deg(raw);
-                            doa_deg = Some(normalize_angle_deg(smoothed + args.doa_offset_deg));
                         }
                     } else {
                         // Fallback: single mono inference (no duplicate work across beams).
@@ -1996,6 +2246,28 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     }
                 }
 
+                let doa_decision = if spatial_enabled {
+                    doa_tracker.update(
+                        doa_estimate,
+                        rms,
+                        doa_min_rms,
+                        args.doa_min_confidence,
+                        doa_min_valid_pairs,
+                        args.doa_offset_deg,
+                    )
+                } else {
+                    DoaFrameDecision::default()
+                };
+                if let Some(log) = doa_log.as_mut() {
+                    if let Err(err) = log.write_frame(
+                        frame_start.duration_since(run_start).as_millis(),
+                        rms,
+                        doa_decision,
+                    ) {
+                        eprintln!("DoA log write error: {}", err);
+                    }
+                }
+
                 if ok_beams > 0 {
                     finalize_fused_scores(
                         args.beam_fusion,
@@ -2070,11 +2342,18 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     }
 
                     if let Err(err) =
-                        display.update(&classifier, &targets, &top_k, rms, &custom_views, doa_deg)
+                        display.update(
+                            &classifier,
+                            &targets,
+                            &top_k,
+                            rms,
+                            &custom_views,
+                            doa_decision.output_deg,
+                        )
                     {
                         eprintln!("Display error: {}", err);
                     }
-                    if let Err(err) = max7219.update_direction(doa_deg) {
+                    if let Err(err) = max7219.update_direction(doa_decision.output_deg) {
                         eprintln!("MAX7219 frame write error: {}", err);
                     }
                 } else if !used_pipeline_mono {
@@ -2094,6 +2373,27 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 }
             } else {
                 low_rms_streak = low_rms_streak.saturating_add(1);
+                let doa_decision = if spatial_enabled {
+                    doa_tracker.update(
+                        None,
+                        rms,
+                        doa_min_rms,
+                        args.doa_min_confidence,
+                        doa_min_valid_pairs,
+                        args.doa_offset_deg,
+                    )
+                } else {
+                    DoaFrameDecision::default()
+                };
+                if let Some(log) = doa_log.as_mut() {
+                    if let Err(err) = log.write_frame(
+                        frame_start.duration_since(run_start).as_millis(),
+                        rms,
+                        doa_decision,
+                    ) {
+                        eprintln!("DoA log write error: {}", err);
+                    }
+                }
                 if low_rms_streak >= 25
                     && Instant::now().duration_since(last_low_rms_warn) > Duration::from_secs(5)
                 {
@@ -2135,8 +2435,12 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
 #[cfg(test)]
 mod tests {
     use super::{
-        resolve_custom_head_thresholds, resolve_spatial_channels, CustomHeadThresholdSourceArg,
+        min_required_doa_pairs, resolve_custom_head_thresholds, resolve_doa_min_rms,
+        resolve_spatial_channels, CustomHeadThresholdSourceArg, DoaFrameDecision, DoaLogWriter,
+        DoaTracker,
     };
+    use std::fs;
+    use yamnet_rust::spatial::{DoaEstimate, DoaSector, MicPreset};
 
     #[test]
     fn strict_spatial_resolution_fails_on_mismatch() {
@@ -2183,5 +2487,84 @@ mod tests {
         assert_eq!(on_fallback, 0.7);
         assert_eq!(off_fallback, 0.5);
         assert!(!used_artifact);
+    }
+
+    #[test]
+    fn doa_min_rms_defaults_to_spatial_floor() {
+        let resolved = resolve_doa_min_rms(true, 0.0, None).expect("default DoA RMS should resolve");
+        assert!((resolved - 0.01).abs() < 1e-6);
+        assert_eq!(min_required_doa_pairs(16), 6);
+        assert_eq!(min_required_doa_pairs(4), 3);
+        assert_eq!(min_required_doa_pairs(2), 1);
+    }
+
+    #[test]
+    fn doa_tracker_holds_last_good_angle_for_three_frames() {
+        let mut tracker = DoaTracker::new(0.0, 3);
+        let accepted = tracker.update(
+            Some(DoaEstimate {
+                raw_deg: 12.0,
+                confidence: 0.8,
+                best_err: 0.1,
+                second_err: 0.4,
+                valid_pairs: 8,
+            }),
+            0.1,
+            0.01,
+            0.15,
+            4,
+            0.0,
+        );
+        assert_eq!(accepted.output_deg, Some(12.0));
+
+        for _ in 0..3 {
+            let held = tracker.update(None, 0.1, 0.01, 0.15, 4, 0.0);
+            assert_eq!(held.output_deg, Some(12.0));
+        }
+
+        let dropped = tracker.update(None, 0.1, 0.01, 0.15, 4, 0.0);
+        assert_eq!(dropped.output_deg, None);
+    }
+
+    #[test]
+    fn doa_log_writer_emits_header_and_frame() {
+        let path = std::env::temp_dir().join(format!(
+            "yamnet_doa_log_test_{}_{}.csv",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock should be after epoch")
+                .as_nanos()
+        ));
+        let path_str = path.to_str().expect("temp path should be utf-8");
+        let mut writer =
+            DoaLogWriter::new(path_str, MicPreset::Uma16, DoaSector::Front).expect("logger");
+        writer
+            .write_frame(
+                123,
+                0.25,
+                DoaFrameDecision {
+                    raw_deg: Some(15.0),
+                    output_deg: Some(12.0),
+                    confidence: 0.5,
+                    best_err: Some(0.1),
+                    second_err: Some(0.3),
+                    valid_pairs: 7,
+                },
+            )
+            .expect("log write");
+        drop(writer);
+
+        let contents = fs::read_to_string(&path).expect("log file should exist");
+        let mut lines = contents.lines();
+        let header = lines.next().expect("header line");
+        let row = lines.next().expect("data row");
+        assert_eq!(
+            header,
+            "timestamp_ms,rms,raw_doa_deg,smoothed_doa_deg,confidence,best_err,second_err,valid_pairs,preset,sector"
+        );
+        assert!(row.contains("123,0.250000,15.000000,12.000000,0.500000,0.100000,0.300000,7,uma16,front"));
+
+        let _ = fs::remove_file(path);
     }
 }

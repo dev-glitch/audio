@@ -119,7 +119,7 @@ impl AudioCapture {
         let host = cpal::default_host();
         let device = pick_input_device_auto(&host, device_query, prefer_uma16, 1)?;
 
-        let name = device.name().context("Failed to query input device name")?;
+        let name = resolved_device_name(&device, device_query, prefer_uma16);
         let default_config = device
             .default_input_config()
             .context("No default input config")?;
@@ -239,7 +239,7 @@ impl AudioCapture {
             .max(1);
         let device = pick_input_device_auto(&host, device_query, prefer_uma16, desired_channels)?;
 
-        let device_name = device.name().context("Failed to query input device name")?;
+        let device_name = resolved_device_name(&device, device_query, prefer_uma16);
         println!("Input device: {device_name}");
 
         // Get default config - most reliable cross-platform approach
@@ -468,7 +468,6 @@ impl AudioCapture {
 }
 
 struct InputDeviceDescriptor {
-    device: cpal::Device,
     name: String,
     default_channels: Option<u16>,
     default_sample_rate: Option<u32>,
@@ -494,7 +493,6 @@ fn inspect_input_device(device: cpal::Device) -> InputDeviceDescriptor {
         default_sample_format: default_cfg
             .as_ref()
             .map(cpal::SupportedStreamConfig::sample_format),
-        device,
         name,
     }
 }
@@ -507,6 +505,25 @@ fn max_supported_input_channels(device: &cpal::Device) -> Option<u16> {
 fn looks_like_uma16_name(name: &str) -> bool {
     let n = name.to_lowercase();
     n.contains("uma-16") || n.contains("uma16") || n.contains("minidsp")
+}
+
+fn resolved_device_name(
+    device: &cpal::Device,
+    device_query: Option<&str>,
+    prefer_uma16: bool,
+) -> String {
+    device.name().unwrap_or_else(|_| {
+        device_query
+            .map(str::to_owned)
+            .or_else(|| {
+                if prefer_uma16 {
+                    Some("UMA-16 (name unavailable)".to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| "<unknown input device>".to_string())
+    })
 }
 
 fn pick_input_device_auto(
@@ -524,39 +541,39 @@ fn pick_input_device_auto(
         .input_devices()
         .context("Failed to enumerate input devices")?;
 
-    let mut best_uma: Option<(u8, u16, cpal::Device)> = None;
-    let mut best_multichannel: Option<(u8, u16, cpal::Device)> = None;
+    let mut best_uma: Option<(u8, u16, usize)> = None;
+    let mut best_multichannel: Option<(u8, u16, usize)> = None;
 
-    for device in devices {
+    for (idx, device) in devices.enumerate() {
         let desc = inspect_input_device(device);
         let score = desc.channel_score();
         let meets = u8::from(score >= desired_channels);
 
         if prefer_uma16 && looks_like_uma16_name(&desc.name) {
-            maybe_take_better((meets, score, desc.device), &mut best_uma);
+            maybe_take_better((meets, score, idx), &mut best_uma);
             continue;
         }
 
         if desired_channels > 1 {
-            maybe_take_better((meets, score, desc.device), &mut best_multichannel);
+            maybe_take_better((meets, score, idx), &mut best_multichannel);
         }
     }
 
-    if let Some((_, _, device)) = best_uma {
-        return Ok(device);
+    if let Some((_, _, idx)) = best_uma {
+        return pick_input_device_by_index(host, idx);
     }
 
-    if let Some((_, _, device)) = best_multichannel {
-        return Ok(device);
+    if let Some((_, _, idx)) = best_multichannel {
+        return pick_input_device_by_index(host, idx);
     }
 
     host.default_input_device()
         .context("No input device available")
 }
 
-fn maybe_take_better(
-    candidate: (u8, u16, cpal::Device),
-    slot: &mut Option<(u8, u16, cpal::Device)>,
+fn maybe_take_better<T>(
+    candidate: (u8, u16, T),
+    slot: &mut Option<(u8, u16, T)>,
 ) {
     let replace = match slot.as_ref() {
         None => true,
@@ -566,6 +583,18 @@ fn maybe_take_better(
     if replace {
         *slot = Some(candidate);
     }
+}
+
+fn pick_input_device_by_index(host: &cpal::Host, wanted_idx: usize) -> Result<cpal::Device> {
+    let devices = host
+        .input_devices()
+        .context("Failed to enumerate input devices")?;
+    for (idx, device) in devices.enumerate() {
+        if idx == wanted_idx {
+            return Ok(device);
+        }
+    }
+    anyhow::bail!("No input device at index {wanted_idx}");
 }
 
 fn pick_input_device(host: &cpal::Host, query: &str) -> Result<cpal::Device> {
@@ -580,26 +609,44 @@ fn pick_input_device(host: &cpal::Host, query: &str) -> Result<cpal::Device> {
 
     // If query is a number, treat it as an index from list_input_devices().
     if let Ok(wanted_idx) = query.parse::<usize>() {
-        for (idx, device) in devices.enumerate() {
-            if idx == wanted_idx {
-                return Ok(device);
-            }
-        }
-        anyhow::bail!("No input device at index {wanted_idx}");
+        return pick_input_device_by_index(host, wanted_idx);
     }
 
     let q = query.to_lowercase();
-    for device in devices {
-        let name = match device.name() {
-            Ok(n) => n,
-            Err(_) => continue,
-        };
-        if name.to_lowercase().contains(&q) {
-            return Ok(device);
+    let mut best_multichannel: Option<(u16, usize)> = None;
+    let mut available_names: Vec<String> = Vec::new();
+    for (idx, device) in devices.enumerate() {
+        let desc = inspect_input_device(device);
+        available_names.push(desc.name.clone());
+        let score = desc.channel_score();
+        match best_multichannel.as_ref() {
+            Some((best_score, _)) if score <= *best_score => {}
+            _ => best_multichannel = Some((score, idx)),
+        }
+        if desc.name.to_lowercase().contains(&q) {
+            return pick_input_device_by_index(host, idx);
         }
     }
 
-    anyhow::bail!("No input device matched query '{query}'");
+    if looks_like_uma16_name(query) {
+        if let Some((score, idx)) = best_multichannel {
+            if score >= 8 {
+                eprintln!(
+                    "⚠ Input device query '{query}' did not match by name; falling back to the highest-channel input device ({score}ch)."
+                );
+                return pick_input_device_by_index(host, idx);
+            }
+        }
+    }
+
+    if available_names.is_empty() {
+        anyhow::bail!("No input device matched query '{query}'");
+    }
+
+    anyhow::bail!(
+        "No input device matched query '{query}'. Available inputs: {}",
+        available_names.join(", ")
+    );
 }
 
 fn build_input_stream<T>(
