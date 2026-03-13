@@ -254,6 +254,12 @@ struct Args {
     #[arg(long, default_value_t = 0.0)]
     doa_smooth_alpha: f32,
 
+    /// Keep the last accepted DoA visible for this many rejected frames.
+    ///
+    /// Higher values reduce direction dropouts at the cost of stale angles lingering longer.
+    #[arg(long, default_value_t = 3)]
+    doa_hold_frames: usize,
+
     /// Restrict DoA search to the full circle or front hemisphere.
     #[arg(long, value_enum, default_value_t = DoaSectorArg::Full)]
     doa_sector: DoaSectorArg,
@@ -1286,7 +1292,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     }
 
     println!(
-        "Startup summary: backend={} profile={:?} device='{}' capture={}ch@{}Hz spatial(requested/resolved)={}/{} strict_startup={} input_gain={:.2} queue_cap={} pool_cap={} fallback_threshold={} beam_fusion={:?} beam_batch={:?} pipeline={} custom_head_threshold_source={:?} custom_head_calibration={:?} doa_sector={} doa_min_rms={:.4} doa_min_confidence={:.2} doa_min_pairs={} sim_fft_delay_ms={:.2} sim_inference_delay_ms={:.2}",
+        "Startup summary: backend={} profile={:?} device='{}' capture={}ch@{}Hz spatial(requested/resolved)={}/{} strict_startup={} input_gain={:.2} queue_cap={} pool_cap={} fallback_threshold={} beam_fusion={:?} beam_batch={:?} pipeline={} custom_head_threshold_source={:?} custom_head_calibration={:?} doa_sector={} doa_min_rms={:.4} doa_min_confidence={:.2} doa_hold_frames={} doa_min_pairs={} sim_fft_delay_ms={:.2} sim_inference_delay_ms={:.2}",
         model.backend_name(),
         runtime_profile,
         device_name,
@@ -1307,6 +1313,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         resolved_doa_sector.cli_name(),
         doa_min_rms,
         args.doa_min_confidence,
+        args.doa_hold_frames,
         doa_min_valid_pairs,
         args.simulate_fft_delay_ms,
         args.simulate_inference_delay_ms,
@@ -1445,7 +1452,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     let mut last_inference_error_log = Instant::now() - Duration::from_secs(60);
     let mut last_successful_inference = Instant::now();
     let mut missing_embeddings_once = false;
-    let mut doa_tracker = DoaTracker::new(args.doa_smooth_alpha, 3);
+    let mut doa_tracker = DoaTracker::new(args.doa_smooth_alpha, args.doa_hold_frames);
 
     let spatial_channel_map = if spatial_enabled {
         let mut map: Vec<usize> = (0..spatial_channels).collect();

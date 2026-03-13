@@ -1,0 +1,96 @@
+# Orange Pi 5 Pro Bring-Up Helpers
+
+These scripts capture the machine-specific defaults discovered on this Mac while preparing the Orange Pi 5 Pro:
+
+- preferred image URL for UMA-16: `https://dl.armbian.com/orangepi5pro/Trixie_vendor_minimal`
+- known-bad image for UMA-16: `https://os.orangepi.dev/ubuntu/25.02/ubuntu-noble-minimal-opi5pro-arm64-25.02.img.xz`
+- direct-link Ethernet service: `USB 10/100/1000 LAN`
+- direct-link Ethernet device: dynamic, most recently `en7`
+- desired direct-link fallback IPs:
+  - Mac: `192.168.77.1/24`
+  - Orange Pi: `192.168.77.2/24`
+- stable login:
+  - `ssh -i ~/.ssh/id_ed25519_orangepi orangepi@192.168.77.2`
+- service logs:
+  - `ssh -i ~/.ssh/id_ed25519_orangepi orangepi@192.168.77.2 'sudo journalctl -u yamnet-orangepi.service -f'`
+
+## Scripts
+
+- `flash_latest_orangepi5pro.sh`
+  - downloads and verifies the Orange Pi image
+  - flashes a selected `/dev/diskN` from a normal Terminal session
+- `prepare_armbian_vendor_minimal_image.sh`
+  - downloads the current Armbian Orange Pi 5 Pro vendor-minimal image
+  - verifies that the bundled kernel enables `CONFIG_SND_USB_AUDIO=y`
+  - injects first-boot networking, the `orangepi` user, and SSH keys offline
+- `preseed_sd_via_kali.sh`
+  - starts the Kali VirtualBox VM if needed
+  - attaches the inserted microSD reader to the VM
+  - mounts the Orange Pi root filesystem inside Kali
+  - writes `/etc/netplan/60-direct-ethernet.yaml` for DHCP + `192.168.77.2/24`
+  - enables `ssh.service` offline so first boot can stay headless
+- `setup_mac_direct_eth.sh`
+  - auto-detects the active USB Ethernet adapter when possible
+  - adds/removes the `192.168.77.1` alias for an isolated direct link
+  - does not touch Internet Sharing, NAT, or IP forwarding
+- `build_cross_linux_arm64.sh`
+  - cross-builds `yamnet-rust` and `speed_pass` for `aarch64-unknown-linux-gnu`
+  - reuses the selected board image as the Linux runtime/sysroot reference
+  - avoids any package downloads on the Orange Pi itself
+- `deploy_direct_link_bundle.sh`
+  - copies the host-built binaries and required model assets over SSH
+  - targets the isolated direct link at `orangepi@192.168.77.2`
+- `verify_orangepi_runtime.sh`
+  - verifies the board image, USB-audio support, UMA presence, ALSA state, and runtime bundle over SSH
+- `install_runtime_service.sh`
+  - installs the `yamnet-orangepi.service` unit, env file, and UMA launcher on the board
+- `run_uma16_runtime.sh`
+  - launches the runtime with the tuned UMA defaults discovered during bring-up
+- `yamnet-orangepi.service`
+  - systemd unit for auto-starting the runtime at boot
+- `yamnet-orangepi.env`
+  - board-tuned service defaults, including the stable SSH login reminder and DoA CSV log path
+- `bootstrap_orangepi_headless.sh`
+  - installs SSH keys, packages, Rust, and the repo on the board
+  - builds the runtime
+  - writes the board-side fallback netplan
+  - validates the UMA-16 runtime path
+- `HANDOFF.md`
+  - current board state, image decision, Mac networking constraints, and next-step commands
+
+## Recommended Isolated Direct-Link Sequence
+
+1. `./tools/orangepi/prepare_armbian_vendor_minimal_image.sh`
+2. Flash the prepared image to `/dev/diskN` from a normal Terminal session.
+3. `./tools/orangepi/setup_mac_direct_eth.sh`
+4. Insert the card into the Orange Pi, connect Ethernet, power the board, and wait 1-2 minutes.
+5. `IMAGE_PATH=/tmp/armbian-opi5pro/orangepi5pro_armbian_vendor_minimal.img ./tools/orangepi/build_cross_linux_arm64.sh`
+6. `./tools/orangepi/deploy_direct_link_bundle.sh`
+7. `./tools/orangepi/install_runtime_service.sh`
+8. `./tools/orangepi/verify_orangepi_runtime.sh`
+9. Run the live UMA-16 command over SSH after the board is reachable at `192.168.77.2`.
+
+This workflow keeps the Mac on its normal Wi-Fi path and uses the USB Ethernet adapter only for the local `192.168.77.0/24` link.
+
+## UMA-16 Constraint
+
+The official Orange Pi Ubuntu `25.02` image boots and reaches the direct link, but its `6.13.0` kernel has `CONFIG_SND_USB_AUDIO` disabled. That image will see the UMA-16 on USB but will never register it as an ALSA capture device.
+
+## UMA-16 Bring-Up Notes
+
+- On this Armbian image, the UMA capture mixer starts at `Mic,0 = 0 / -127 dB`, which makes ALSA return all-zero samples until it is raised.
+- The tuned runtime path currently uses:
+  - `--channel-mode first`
+  - `--input-gain 16`
+  - `--startup-silence-sec 0`
+  - `--min-rms 0.0001`
+  - `--doa-min-rms 0.0002`
+  - `--doa-min-confidence 0.0003`
+  - `--doa-smooth-alpha 0.92`
+  - `--doa-hold-frames 8`
+- These settings are encoded in `run_uma16_runtime.sh` and `yamnet-orangepi.env`.
+- The service now writes DoA diagnostics to `/tmp/yamnet-orangepi-doa.csv` on the board.
+
+## Current Constraint
+
+Raw writes to `/dev/rdisk6` are blocked from the Codex execution environment on this Mac even when escalated to `root`, so the flash script must be run from a normal Terminal session.

@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+IMAGE_URL="${IMAGE_URL:-https://dl.armbian.com/orangepi5pro/Trixie_vendor_minimal}"
+WORK_DIR="${WORK_DIR:-/tmp/armbian-opi5pro}"
+DOWNLOAD_PATH="${DOWNLOAD_PATH:-${WORK_DIR}/orangepi5pro_armbian_vendor_minimal.img.xz}"
+IMAGE_PATH="${IMAGE_PATH:-${WORK_DIR}/orangepi5pro_armbian_vendor_minimal.img}"
+BOARD_IP="${BOARD_IP:-192.168.77.2}"
+BOARD_MASK="${BOARD_MASK:-255.255.255.0}"
+BOARD_GATEWAY="${BOARD_GATEWAY:-192.168.77.1}"
+BOARD_DNS="${BOARD_DNS:-9.9.9.9 8.8.4.4}"
+BOARD_USER="${BOARD_USER:-orangepi}"
+BOARD_PASSWORD="${BOARD_PASSWORD:-orangepi}"
+ROOT_PASSWORD="${ROOT_PASSWORD:-orangepi}"
+BOARD_REALNAME="${BOARD_REALNAME:-Orange Pi}"
+BOARD_LOCALE="${BOARD_LOCALE:-en_US.UTF-8}"
+BOARD_TIMEZONE="${BOARD_TIMEZONE:-America/New_York}"
+PUBKEY_PATH="${PUBKEY_PATH:-$HOME/.ssh/id_ed25519_orangepi.pub}"
+
+DEBUGFS_BIN=""
+ATTACHED_IMAGE_DISK=""
+IMAGE_PARTITION=""
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0")
+
+Downloads the current Armbian Orange Pi 5 Pro vendor-minimal image, verifies that
+USB audio support is present in the bundled kernel, and injects a first-boot
+configuration for the isolated direct-Ethernet setup.
+
+Defaults:
+  image url:   ${IMAGE_URL}
+  work dir:    ${WORK_DIR}
+  image path:  ${IMAGE_PATH}
+  board ip:    ${BOARD_IP}
+  board user:  ${BOARD_USER}
+  pubkey path: ${PUBKEY_PATH}
+
+Output:
+  ${IMAGE_PATH}
+
+Flash the resulting image from a normal Terminal session, for example:
+  diskutil unmountDisk force /dev/diskN
+  sudo dd if=${IMAGE_PATH} of=/dev/rdiskN bs=8m conv=sync
+  sync
+EOF
+}
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "missing required command: $1" >&2
+    exit 1
+  }
+}
+
+cleanup() {
+  if [[ -n "${ATTACHED_IMAGE_DISK}" ]]; then
+    hdiutil detach "${ATTACHED_IMAGE_DISK}" >/dev/null 2>&1 || true
+  fi
+}
+
+attach_image() {
+  local attach_out
+  attach_out="$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount "${IMAGE_PATH}")"
+  ATTACHED_IMAGE_DISK="$(printf '%s\n' "${attach_out}" | awk 'NR == 1 { print $1 }')"
+  IMAGE_PARTITION="${ATTACHED_IMAGE_DISK}s1"
+}
+
+debugfs_exists() {
+  local output
+
+  output="$("${DEBUGFS_BIN}" -R "stat $1" "${IMAGE_PARTITION}" 2>&1 || true)"
+  grep -q '^Inode:' <<<"${output}"
+}
+
+write_first_run_file() {
+  local first_run
+
+  first_run="$(mktemp)"
+  cat >"${first_run}" <<EOF
+PRESET_NET_CHANGE_DEFAULTS="1"
+PRESET_NET_ETHERNET_ENABLED="1"
+PRESET_NET_USE_STATIC="1"
+PRESET_NET_STATIC_IP="${BOARD_IP}"
+PRESET_NET_STATIC_MASK="${BOARD_MASK}"
+PRESET_NET_STATIC_GATEWAY="${BOARD_GATEWAY}"
+PRESET_NET_STATIC_DNS="${BOARD_DNS}"
+SET_LANG_BASED_ON_LOCATION="n"
+PRESET_LOCALE="${BOARD_LOCALE}"
+PRESET_TIMEZONE="${BOARD_TIMEZONE}"
+PRESET_ROOT_PASSWORD="${ROOT_PASSWORD}"
+PRESET_USER_NAME="${BOARD_USER}"
+PRESET_USER_PASSWORD="${BOARD_PASSWORD}"
+PRESET_DEFAULT_REALNAME="${BOARD_REALNAME}"
+PRESET_USER_SHELL="bash"
+EOF
+  printf '%s\n' "${first_run}"
+}
+
+find_boot_config_path() {
+  "${DEBUGFS_BIN}" -R "ls -p /boot" "${IMAGE_PARTITION}" | awk -F/ '
+    $6 ~ /^config-.*vendor.*rk35xx$/ {
+      print "/boot/" $6
+      exit
+    }
+  '
+}
+
+verify_kernel_usb_audio() {
+  local config_contents config_path
+
+  config_path="$(find_boot_config_path)"
+  [[ -n "${config_path}" ]] || {
+    echo "unable to locate the Armbian kernel config inside ${IMAGE_PATH}" >&2
+    exit 1
+  }
+
+  config_contents="$("${DEBUGFS_BIN}" -R "cat ${config_path}" "${IMAGE_PARTITION}")"
+  grep -q '^CONFIG_SND_USB_AUDIO=y$' <<<"${config_contents}" || {
+    echo "the downloaded Armbian image does not enable CONFIG_SND_USB_AUDIO=y" >&2
+    exit 1
+  }
+}
+
+patch_image() {
+  local first_run key_file batch
+
+  first_run="$(write_first_run_file)"
+  key_file="$(mktemp)"
+  cp "${PUBKEY_PATH}" "${key_file}"
+  batch="$(mktemp)"
+
+  {
+    if debugfs_exists /root/.not_logged_in_yet; then
+      echo "rm /root/.not_logged_in_yet"
+    fi
+    if ! debugfs_exists /root/.ssh; then
+      echo "mkdir /root/.ssh"
+    fi
+    if debugfs_exists /root/.ssh/authorized_keys; then
+      echo "rm /root/.ssh/authorized_keys"
+    fi
+    if ! debugfs_exists /etc/skel/.ssh; then
+      echo "mkdir /etc/skel/.ssh"
+    fi
+    if debugfs_exists /etc/skel/.ssh/authorized_keys; then
+      echo "rm /etc/skel/.ssh/authorized_keys"
+    fi
+
+    echo "write ${first_run} /root/.not_logged_in_yet"
+    echo "write ${key_file} /root/.ssh/authorized_keys"
+    echo "write ${key_file} /etc/skel/.ssh/authorized_keys"
+    echo "sif /root/.ssh mode 040700"
+    echo "sif /etc/skel/.ssh mode 040700"
+  } >"${batch}"
+
+  "${DEBUGFS_BIN}" -w -f "${batch}" "${IMAGE_PARTITION}" >/dev/null
+
+  rm -f "${first_run}" "${key_file}" "${batch}"
+}
+
+show_summary() {
+  echo "prepared image: ${IMAGE_PATH}"
+  echo "board target: ${BOARD_USER}@${BOARD_IP}"
+  echo "pubkey: ${PUBKEY_PATH}"
+  echo
+  echo "first-boot settings:"
+  "${DEBUGFS_BIN}" -R "cat /root/.not_logged_in_yet" "${IMAGE_PARTITION}"
+  echo
+  echo "ssh directories:"
+  "${DEBUGFS_BIN}" -R "stat /root/.ssh" "${IMAGE_PARTITION}" | sed -n '1,6p'
+  "${DEBUGFS_BIN}" -R "stat /etc/skel/.ssh" "${IMAGE_PARTITION}" | sed -n '1,6p'
+}
+
+main() {
+  if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    usage
+    exit 0
+  fi
+
+  need brew
+  need curl
+  need hdiutil
+  need shasum
+  need xz
+
+  [[ -f "${PUBKEY_PATH}" ]] || {
+    echo "missing public key: ${PUBKEY_PATH}" >&2
+    exit 1
+  }
+
+  DEBUGFS_BIN="$(brew --prefix e2fsprogs)/sbin/debugfs"
+  [[ -x "${DEBUGFS_BIN}" ]] || {
+    echo "debugfs not found; install e2fsprogs with Homebrew" >&2
+    exit 1
+  }
+
+  mkdir -p "${WORK_DIR}"
+
+  if [[ ! -f "${DOWNLOAD_PATH}" ]]; then
+    echo "downloading ${IMAGE_URL}"
+    curl -L -o "${DOWNLOAD_PATH}" "${IMAGE_URL}"
+  else
+    echo "using existing ${DOWNLOAD_PATH}"
+  fi
+
+  echo "verifying xz container"
+  xz -t "${DOWNLOAD_PATH}"
+  echo "sha256:"
+  shasum -a 256 "${DOWNLOAD_PATH}"
+
+  echo "decompressing image to ${IMAGE_PATH}"
+  xz -dk -c "${DOWNLOAD_PATH}" > "${IMAGE_PATH}"
+
+  trap cleanup EXIT
+  attach_image
+  verify_kernel_usb_audio
+  patch_image
+  show_summary
+}
+
+main "$@"

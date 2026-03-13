@@ -1,0 +1,20 @@
+[Unit]
+Description=YAMNet UMA16 runtime on Orange Pi 5 Pro
+After=sound.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=orangepi
+Group=audio
+SupplementaryGroups=users
+WorkingDirectory=/home/orangepi/yamnet/yamnet-rust
+EnvironmentFile=-/etc/default/yamnet-orangepi
+ExecStart=/home/orangepi/yamnet/tools/orangepi/run_uma16_runtime.sh
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

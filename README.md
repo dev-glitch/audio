@@ -204,6 +204,7 @@ The script runs both `uma16` and `uma16-mirrored`, writes per-frame DoA CSV logs
 - `--doa-min-rms R`: minimum RMS required before accepting a new DoA update.
 - `--doa-min-confidence C`: minimum pair/search confidence required before accepting a new DoA update.
 - `--doa-smooth-alpha A`: DoA EMA smoothing on the unit circle (`0` disables, `0.8` stable, `0.95` very stable).
+- `--doa-hold-frames N`: keep the last accepted DoA visible for `N` rejected frames.
 - `--doa-log-file /tmp/doa.csv`: write per-frame DoA diagnostics (`timestamp_ms,rms,raw_doa_deg,smoothed_doa_deg,confidence,best_err,second_err,valid_pairs,preset,sector`).
 - `--num-beams`: number of steered beams to infer and fuse (effective beams is `1` when spatial is disabled).
 - `--beam-fusion max|max2mean|mean`: beam fusion strategy before smoothing/hysteresis.
@@ -389,6 +390,23 @@ Latest promoted seed sweep (`2026-02-22`, eval seed `1388`, head `rescue_combine
 - promoted thresholds (`on/off`): `0.4075 / 0.2875`
 
 ## Orange Pi 5 Pro Notes
+
+- Read [NEXT_AGENT_ORANGEPI.md](/Users/devbhatia/models/research/audioset/yamnet/NEXT_AGENT_ORANGEPI.md) first for the current board state and remaining work.
+
+- Current deployed-board login:
+```bash
+ssh -i ~/.ssh/id_ed25519_orangepi orangepi@192.168.77.2
+```
+
+- Runtime service on the deployed board:
+```bash
+./tools/orangepi/install_runtime_service.sh
+ssh -i ~/.ssh/id_ed25519_orangepi orangepi@192.168.77.2 'sudo journalctl -u yamnet-orangepi.service -f'
+```
+
+- Board-specific bring-up notes and handoff:
+  - `tools/orangepi/README.md`
+  - `tools/orangepi/HANDOFF.md`
 
 - Build on-device when possible:
 ```bash

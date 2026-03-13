@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+RUNTIME_DIR="${REPO_ROOT}/yamnet-rust"
+
+MODEL="${YAMNET_MODEL:-${REPO_ROOT}/yamnet_with_embeddings.onnx}"
+CLASS_MAP="${YAMNET_CLASS_MAP:-${REPO_ROOT}/yamnet_class_map.csv}"
+CUSTOM_HEAD="${YAMNET_CUSTOM_HEAD:-${RUNTIME_DIR}/models/rescue_combined_head.json}"
+INPUT_DEVICE="${YAMNET_INPUT_DEVICE:-uma}"
+CHANNEL_MODE="${YAMNET_CHANNEL_MODE:-first}"
+INPUT_GAIN="${YAMNET_INPUT_GAIN:-16}"
+MIC_PRESET="${YAMNET_MIC_PRESET:-uma16}"
+SPATIAL_CHANNELS="${YAMNET_SPATIAL_CHANNELS:-16}"
+NUM_BEAMS="${YAMNET_NUM_BEAMS:-3}"
+HOP_SEC="${YAMNET_HOP_SEC:-0.48}"
+STARTUP_SILENCE_SEC="${YAMNET_STARTUP_SILENCE_SEC:-0}"
+STARTUP_SILENCE_RMS="${YAMNET_STARTUP_SILENCE_RMS:-0.0015}"
+MIN_RMS="${YAMNET_MIN_RMS:-0.0001}"
+DOA_MIN_RMS="${YAMNET_DOA_MIN_RMS:-0.0002}"
+DOA_MIN_CONFIDENCE="${YAMNET_DOA_MIN_CONFIDENCE:-0.0003}"
+DOA_SMOOTH_ALPHA="${YAMNET_DOA_SMOOTH_ALPHA:-0.92}"
+DOA_HOLD_FRAMES="${YAMNET_DOA_HOLD_FRAMES:-8}"
+DOA_SECTOR="${YAMNET_DOA_SECTOR:-full}"
+UMA_CAPTURE_VOLUME="${YAMNET_UMA_CAPTURE_VOLUME:-127}"
+LATENCY_LOG_FILE="${YAMNET_LATENCY_LOG_FILE:-}"
+DOA_LOG_FILE="${YAMNET_DOA_LOG_FILE:-}"
+MAX7219_FRAME_FILE="${YAMNET_MAX7219_FRAME_FILE:-}"
+EXTRA_ARGS="${YAMNET_EXTRA_ARGS:-}"
+
+if command -v amixer >/dev/null 2>&1; then
+  amixer -c UMA16v2 sset 'Mic',0 "${UMA_CAPTURE_VOLUME}" cap >/dev/null 2>&1 || true
+fi
+
+cmd=(
+  "${RUNTIME_DIR}/target/release/yamnet-rust"
+  --model "${MODEL}"
+  --class-map "${CLASS_MAP}"
+  --custom-head "${CUSTOM_HEAD}"
+  --input-device "${INPUT_DEVICE}"
+  --channel-mode "${CHANNEL_MODE}"
+  --input-gain "${INPUT_GAIN}"
+  --mic-preset "${MIC_PRESET}"
+  --spatial-channels "${SPATIAL_CHANNELS}"
+  --num-beams "${NUM_BEAMS}"
+  --hop-sec "${HOP_SEC}"
+  --startup-silence-sec "${STARTUP_SILENCE_SEC}"
+  --startup-silence-rms "${STARTUP_SILENCE_RMS}"
+  --min-rms "${MIN_RMS}"
+  --doa-min-rms "${DOA_MIN_RMS}"
+  --doa-min-confidence "${DOA_MIN_CONFIDENCE}"
+  --doa-smooth-alpha "${DOA_SMOOTH_ALPHA}"
+  --doa-hold-frames "${DOA_HOLD_FRAMES}"
+  --doa-sector "${DOA_SECTOR}"
+)
+
+if [[ -n "${LATENCY_LOG_FILE}" ]]; then
+  cmd+=(--latency-log-file "${LATENCY_LOG_FILE}")
+fi
+
+if [[ -n "${DOA_LOG_FILE}" ]]; then
+  cmd+=(--doa-log-file "${DOA_LOG_FILE}")
+fi
+
+if [[ -n "${MAX7219_FRAME_FILE}" ]]; then
+  cmd+=(--max7219-frame-file "${MAX7219_FRAME_FILE}")
+fi
+
+if [[ -n "${EXTRA_ARGS}" ]]; then
+  # Allow board-local overrides without editing the script.
+  # shellcheck disable=SC2206
+  extra_parts=(${EXTRA_ARGS})
+  cmd+=("${extra_parts[@]}")
+fi
+
+exec "${cmd[@]}"
