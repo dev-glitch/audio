@@ -66,6 +66,8 @@ Semantics:
 
 ## Physical Mic Layout
 
+Confirmed from the user-provided board photo on 2026-03-17.
+
 With the USB connector at the bottom, the board silkscreen is:
 
 ```text
@@ -78,6 +80,8 @@ bottom (USB side)
 ```
 
 This is why the runtime was switched to `uma16-mirrored`.
+
+Important: this is the physical silkscreen layout only. It is not the USB/ALSA capture-channel order, so it does not by itself determine `--spatial-channel-map`.
 
 ## How To Continue
 
