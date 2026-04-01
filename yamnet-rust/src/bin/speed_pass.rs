@@ -47,22 +47,8 @@ struct Args {
     simulate_inference_delay_ms: f32,
 }
 
-fn parse_optional_delay_ms(value_ms: f32, arg_name: &str) -> anyhow::Result<Option<Duration>> {
-    if !value_ms.is_finite() || value_ms < 0.0 {
-        anyhow::bail!("{arg_name} must be finite and >= 0.0, got {value_ms}");
-    }
-    if value_ms == 0.0 {
-        return Ok(None);
-    }
-    Ok(Some(Duration::from_secs_f64(value_ms as f64 / 1000.0)))
-}
-
-#[inline]
-fn maybe_simulate_delay(delay: Option<Duration>) {
-    if let Some(d) = delay {
-        std::thread::sleep(d);
-    }
-}
+use yamnet_rust::maybe_simulate_delay;
+use yamnet_rust::parse_optional_delay_ms;
 
 fn emit_synth_waveform(frame_idx: u64, out: &mut [f32]) {
     let t0 = frame_idx as f32 * out.len() as f32;

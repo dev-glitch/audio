@@ -1475,6 +1475,9 @@ fn sample_linear(signal: &[f32], idx: f32) -> f32 {
 
 #[inline]
 pub fn normalize_angle_deg(mut deg: f32) -> f32 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
     while deg <= -180.0 {
         deg += 360.0;
     }
@@ -1813,6 +1816,10 @@ mod tests {
     fn angle_normalization_is_stable() {
         assert!((normalize_angle_deg(190.0) + 170.0).abs() < 1e-5);
         assert!((normalize_angle_deg(-220.0) - 140.0).abs() < 1e-5);
+        // Critical: NaN and Infinity must not cause infinite loops (#28).
+        assert_eq!(normalize_angle_deg(f32::NAN), 0.0);
+        assert_eq!(normalize_angle_deg(f32::INFINITY), 0.0);
+        assert_eq!(normalize_angle_deg(f32::NEG_INFINITY), 0.0);
     }
 
     #[test]

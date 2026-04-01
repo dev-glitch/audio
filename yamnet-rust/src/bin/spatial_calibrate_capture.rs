@@ -127,7 +127,7 @@ fn predicted_pair_lags(
     let dir_x = rad.cos();
     let dir_y = rad.sin();
     let fs = sample_rate as f32;
-    let speed = 343.0f32;
+    let speed = yamnet_rust::SOUND_SPEED_MPS;
     let mut delays = vec![0.0f32; mic_positions.len()];
     for (idx, pos) in mic_positions.iter().enumerate() {
         delays[idx] = -(pos.x_m * dir_x + pos.y_m * dir_y) * fs / speed;

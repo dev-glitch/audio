@@ -39,6 +39,35 @@ pub const PATCH_FRAMES: usize = 96;
 
 pub type AudioBuffer = Vec<f32>;
 
+/// Speed of sound in air at ~20°C, in meters per second.
+/// Used for TDOA → angle conversion and spatial calibration.
+pub const SOUND_SPEED_MPS: f32 = 343.0;
+
+/// Parse an optional delay in milliseconds, returning `None` for 0.0.
+/// Validates that the value is finite and non-negative.
+pub fn parse_optional_delay_ms(
+    value_ms: f32,
+    arg_name: &str,
+) -> anyhow::Result<Option<std::time::Duration>> {
+    if !value_ms.is_finite() || value_ms < 0.0 {
+        anyhow::bail!("{arg_name} must be finite and >= 0.0, got {value_ms}");
+    }
+    if value_ms == 0.0 {
+        return Ok(None);
+    }
+    Ok(Some(std::time::Duration::from_secs_f64(
+        value_ms as f64 / 1000.0,
+    )))
+}
+
+/// Sleep for `delay` if it is `Some`. No-op otherwise.
+#[inline]
+pub fn maybe_simulate_delay(delay: Option<std::time::Duration>) {
+    if let Some(d) = delay {
+        std::thread::sleep(d);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::feature_extraction::FeatureExtractor;

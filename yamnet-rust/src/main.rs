@@ -914,20 +914,12 @@ fn default_capture_capacities(
 }
 
 fn parse_optional_delay_ms(value_ms: f32, arg_name: &str) -> anyhow::Result<Option<Duration>> {
-    if !value_ms.is_finite() || value_ms < 0.0 {
-        anyhow::bail!("{arg_name} must be finite and >= 0.0, got {value_ms}");
-    }
-    if value_ms == 0.0 {
-        return Ok(None);
-    }
-    Ok(Some(Duration::from_secs_f64(value_ms as f64 / 1000.0)))
+    yamnet_rust::parse_optional_delay_ms(value_ms, arg_name)
 }
 
 #[inline]
 fn maybe_simulate_delay(delay: Option<Duration>) {
-    if let Some(d) = delay {
-        std::thread::sleep(d);
-    }
+    yamnet_rust::maybe_simulate_delay(delay);
 }
 
 #[inline]
@@ -2296,6 +2288,13 @@ fn main() -> anyhow::Result<()> {
             args.incident_preroll_sec
         );
     }
+    if args.incident_preroll_sec > 30.0 {
+        eprintln!(
+            "⚠ --incident-preroll-sec={:.1} is large. Estimated preroll memory with 16ch@48kHz: ~{:.0}MB. Consider reducing.",
+            args.incident_preroll_sec,
+            args.incident_preroll_sec * 48000.0 * 16.0 * 4.0 / 1_048_576.0
+        );
+    }
     if !args.incident_postroll_sec.is_finite() || args.incident_postroll_sec <= 0.0 {
         anyhow::bail!(
             "--incident-postroll-sec must be finite and > 0.0, got {}",
@@ -2587,6 +2586,12 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     if !args.input_gain.is_finite() || args.input_gain <= 0.0 {
         anyhow::bail!(
             "--input-gain must be finite and > 0.0, got {}",
+            args.input_gain
+        );
+    }
+    if args.input_gain > 100.0 {
+        anyhow::bail!(
+            "--input-gain must be <= 100.0 to prevent NaN propagation, got {}",
             args.input_gain
         );
     }
@@ -3496,6 +3501,9 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                         "",
                         "",
                     );
+                    // Keep DoA tracker's RMS history current even during idle skips,
+                    // so the onset-jump detector doesn't see a stale ratio on resume.
+                    doa_tracker.prev_rms = Some(rms);
                     next_process += chunk_duration;
                     while next_process <= now {
                         next_process += chunk_duration;
@@ -4297,8 +4305,11 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                             }
                             Err(err) => {
                                 eprintln!(
-                                    "Backend fallback failed: could not initialize ONNX ({err})"
+                                    "Backend fallback failed: could not initialize ONNX ({err}). \
+                                     Resetting failure counter and continuing with RKNN."
                                 );
+                                // Reset counter to avoid re-triggering fallback every single frame.
+                                consecutive_rknn_failures = 0;
                             }
                         }
                     }
