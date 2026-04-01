@@ -18,8 +18,9 @@ Optional:
   --known-angle DEG         Override known angle for every capture
   --model PATH              ONNX model path (default: ../yamnet_with_embeddings.onnx)
   --class-map PATH          Class map CSV path (default: ../yamnet_class_map.csv)
+  --spatial-channel-map CSV Channel map passed into replay runs
   --pattern GLOB            Filename glob to select manifests (default: *_manifest.json)
-  --extra-args "..."        Extra runtime args appended to every run
+  --extra-args TOKEN        Extra runtime arg token appended to every run (repeat once per token)
   --help                    Show this message
 
 Behavior:
@@ -35,8 +36,9 @@ EOF
 captures_dir=""
 out_dir=""
 known_angle_override=""
-model="${MODEL:-${project_dir}/yamnet_with_embeddings.onnx}"
-class_map="${CLASS_MAP:-${project_dir}/yamnet_class_map.csv}"
+model="${MODEL:-${project_dir}/../yamnet_with_embeddings.onnx}"
+class_map="${CLASS_MAP:-${project_dir}/../yamnet_class_map.csv}"
+spatial_channel_map=""
 pattern="${PATTERN:-*_manifest.json}"
 extra_args=()
 
@@ -60,6 +62,10 @@ while (($# > 0)); do
       ;;
     --class-map)
       class_map="${2:-}"
+      shift 2
+      ;;
+    --spatial-channel-map)
+      spatial_channel_map="${2:-}"
       shift 2
       ;;
     --pattern)
@@ -101,7 +107,7 @@ if [[ ! -x "${binary}" ]]; then
   cargo build --manifest-path "${project_dir}/Cargo.toml" --release
 fi
 
-python3 - "${captures_dir}" "${out_dir}" "${known_angle_override}" "${model}" "${class_map}" "${pattern}" "${binary}" "${extra_args[@]}" <<'PY'
+python3 - "${captures_dir}" "${out_dir}" "${known_angle_override}" "${model}" "${class_map}" "${spatial_channel_map}" "${pattern}" "${binary}" "${extra_args[@]}" <<'PY'
 import json
 import pathlib
 import subprocess
@@ -112,9 +118,10 @@ out_dir = pathlib.Path(sys.argv[2])
 known_angle_override = sys.argv[3].strip()
 model = sys.argv[4]
 class_map = sys.argv[5]
-pattern = sys.argv[6]
-binary = sys.argv[7]
-extra_args = list(sys.argv[8:])
+spatial_channel_map = sys.argv[6].strip()
+pattern = sys.argv[7]
+binary = sys.argv[8]
+extra_args = list(sys.argv[9:])
 
 manifests = sorted(path for path in captures_dir.rglob(pattern) if path.is_file())
 if not manifests:
@@ -137,6 +144,19 @@ def read_known_angle(path: pathlib.Path):
         return None
     return value
 
+
+def read_spatial_channels(path: pathlib.Path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    value = data.get("spatial_channels")
+    try:
+        value = int(value)
+    except Exception:
+        return None
+    return value if value >= 1 else None
+
 rows = []
 for manifest in manifests:
     run_id = manifest.stem
@@ -148,12 +168,26 @@ for manifest in manifests:
     runtime_log = run_dir / "runtime.log"
 
     known_angle = known_angle_override if known_angle_override != "" else None
+    spatial_channels = read_spatial_channels(manifest)
     if known_angle is None:
         manifest_angle = read_known_angle(manifest)
         if manifest_angle is None:
             print(
                 f"Skipping {manifest}: no --known-angle override and no known_angle_deg field in manifest",
                 file=sys.stderr,
+            )
+            score_file.write_text(
+                json.dumps(
+                    {
+                        "run_id": run_id,
+                        "manifest": str(manifest),
+                        "status": "skipped_no_known_angle",
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n",
+                encoding="utf-8",
             )
             rows.append(
                 {
@@ -162,10 +196,41 @@ for manifest in manifests:
                     "score_file": str(score_file),
                     "status": "skipped_no_known_angle",
                     "known_angle_deg": None,
+                    "spatial_channels": spatial_channels,
                 }
             )
             continue
         known_angle = f"{manifest_angle:g}"
+    if spatial_channels is None:
+        print(
+            f"Skipping {manifest}: missing spatial_channels field in manifest",
+            file=sys.stderr,
+        )
+        score_file.write_text(
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "manifest": str(manifest),
+                    "known_angle_deg": float(known_angle),
+                    "status": "skipped_no_spatial_channels",
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        rows.append(
+            {
+                "run_id": run_id,
+                "manifest": str(manifest),
+                "score_file": str(score_file),
+                "status": "skipped_no_spatial_channels",
+                "known_angle_deg": float(known_angle),
+                "spatial_channels": None,
+            }
+        )
+        continue
 
     cmd = [
         binary,
@@ -175,6 +240,8 @@ for manifest in manifests:
         class_map,
         "--replay-capture",
         str(manifest),
+        "--spatial-channels",
+        str(spatial_channels),
         "--replay-known-angle-deg",
         known_angle,
         "--replay-score-file",
@@ -184,6 +251,8 @@ for manifest in manifests:
         "--recognition-log-file",
         str(recognition_file),
     ]
+    if spatial_channel_map:
+        cmd.extend(["--spatial-channel-map", spatial_channel_map])
     cmd.extend(extra_args)
 
     with runtime_log.open("w", encoding="utf-8") as handle:
@@ -213,6 +282,7 @@ for manifest in manifests:
             "recognition_file": str(recognition_file),
             "runtime_log": str(runtime_log),
             "known_angle_deg": float(known_angle),
+            "spatial_channels": spatial_channels,
             "exit_code": result.returncode,
             "status": "ok" if result.returncode == 0 else "failed",
         }
@@ -221,14 +291,15 @@ for manifest in manifests:
 summary_tsv = out_dir / "summary.tsv"
 with summary_tsv.open("w", encoding="utf-8") as handle:
     handle.write(
-        "run_id\tmanifest\tknown_angle_deg\texit_code\tstatus\tscore_file\tdoa_file\trecognition_file\truntime_log\n"
+        "run_id\tmanifest\tknown_angle_deg\tspatial_channels\texit_code\tstatus\tscore_file\tdoa_file\trecognition_file\truntime_log\n"
     )
     for row in rows:
         handle.write(
-            "{run_id}\t{manifest}\t{known_angle_deg}\t{exit_code}\t{status}\t{score_file}\t{doa_file}\t{recognition_file}\t{runtime_log}\n".format(
+            "{run_id}\t{manifest}\t{known_angle_deg}\t{spatial_channels}\t{exit_code}\t{status}\t{score_file}\t{doa_file}\t{recognition_file}\t{runtime_log}\n".format(
                 run_id=row["run_id"],
                 manifest=row["manifest"],
                 known_angle_deg="" if row.get("known_angle_deg") is None else row["known_angle_deg"],
+                spatial_channels="" if row.get("spatial_channels") is None else row["spatial_channels"],
                 exit_code=row.get("exit_code", ""),
                 status=row["status"],
                 score_file=row["score_file"],

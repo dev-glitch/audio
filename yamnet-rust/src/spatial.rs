@@ -575,8 +575,8 @@ impl GccPhatWorkspace {
         let bins = self.fft_output.len();
         self.channel_spectra
             .resize(used_channels * bins, Complex32::default());
-        for ch_idx in 0..used_channels {
-            self.transform_channel(channels[ch_idx], ch_idx, bins);
+        for (ch_idx, channel) in channels.iter().take(used_channels).enumerate() {
+            self.transform_channel(channel, ch_idx, bins);
         }
     }
 
@@ -678,8 +678,8 @@ impl GccPhatWorkspace {
         let seg_start = (signal.len() - seg_len) / 2;
         let seg = &signal[seg_start..seg_start + seg_len];
         let mean = seg.iter().copied().sum::<f32>() / seg_len.max(1) as f32;
-        for idx in 0..seg_len {
-            self.fft_input[idx] = (seg[idx] - mean) * self.window[idx];
+        for (idx, sample) in seg.iter().take(seg_len).enumerate() {
+            self.fft_input[idx] = (*sample - mean) * self.window[idx];
         }
 
         let start = ch_idx * bins;
@@ -743,6 +743,7 @@ fn build_pair_meta_sorted(mic_positions: &[MicPosition]) -> Vec<PairMeta> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn estimate_pairwise_lags_into(
     out: &mut Vec<PairLag>,
     channels: &[&[f32]],
@@ -812,6 +813,7 @@ fn estimate_pairwise_lags_into(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn estimate_doa_two_stage(
     sample_rate: u32,
     sound_speed_mps: f32,
@@ -990,7 +992,7 @@ fn estimate_doa_with_band_voting(
             band_config,
             gcc_phat,
         );
-        if tmp_band_lags.len() < full_band.valid_pairs.min(2).max(1) {
+        if tmp_band_lags.len() < full_band.valid_pairs.clamp(1, 2) {
             continue;
         }
         let band_est = estimate_doa_two_stage(
@@ -1151,6 +1153,7 @@ struct RefinedDoaCandidate {
     valid_pairs: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refine_doa_candidate(
     sample_rate: u32,
     sound_speed_mps: f32,
@@ -1351,6 +1354,7 @@ fn estimate_lag_normalized(a: &[f32], b: &[f32], max_lag: i32) -> LagEstimate {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_consistent_pairs(
     sample_rate: u32,
     sound_speed_mps: f32,

@@ -46,6 +46,11 @@ These scripts capture the machine-specific defaults discovered on this Mac while
   - installs the `yamnet-orangepi.service` unit, env file, and UMA launcher on the board
 - `run_uma16_runtime.sh`
   - launches the runtime with the tuned UMA defaults discovered during bring-up
+- `run_known_angle_capture_roundtrip.sh`
+  - runs `channel_corr_helper` mapping preflight over SSH when a spatial map is not already supplied
+  - launches the helper-guided known-angle capture session on the Orange Pi
+  - pulls manifests and helper artifacts back to the Mac
+  - runs local replay scoring and aggregate diagnostics by default
 - `yamnet-orangepi.service`
   - systemd unit for auto-starting the runtime at boot
 - `yamnet-orangepi.env`
@@ -71,6 +76,26 @@ These scripts capture the machine-specific defaults discovered on this Mac while
 9. Run the live UMA-16 command over SSH after the board is reachable at `192.168.77.2`.
 
 This workflow keeps the Mac on its normal Wi-Fi path and uses the USB Ethernet adapter only for the local `192.168.77.0/24` link.
+
+## Known-Angle Roundtrip
+
+Once the board is up and the UMA-16 is enumerating, run:
+
+```bash
+bash tools/orangepi/run_known_angle_capture_roundtrip.sh --angles 0,15,30,45,60,75,90
+```
+
+By default this script:
+- reuses the stored Orange Pi SSH login
+- runs `channel_corr_helper` in mapping mode first unless `--spatial-channel-map` is already provided
+- runs `channel_corr_helper --session-mode known-angle-capture` on the Pi for the requested azimuth list
+- pulls the artifacts into `artifacts/orangepi_known_angle_roundtrip/<run_id>/`
+- runs `yamnet-rust/tools/score_capture_dir.sh`
+- runs `yamnet-rust/tools/replay_score_report.sh`
+
+Use `--skip-local-score`, `--skip-local-report`, or `--no-pull` if you only want raw remote captures.
+
+For UMA-16 replay scoring, keep the resolved `--spatial-channel-map` from the helper artifact in the loop. The roundtrip script threads it into local scoring automatically after channel-map preflight.
 
 ## UMA-16 Constraint
 

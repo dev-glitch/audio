@@ -129,10 +129,9 @@ pub fn estimate_from_interleaved(
     }
 
     let mut planar = vec![vec![0.0f32; frames]; channels];
-    for frame in 0..frames {
-        let base = frame * channels;
-        for ch in 0..channels {
-            planar[ch][frame] = interleaved[base + ch];
+    for (frame, samples) in interleaved.chunks_exact(channels).take(frames).enumerate() {
+        for (ch, sample) in samples.iter().enumerate() {
+            planar[ch][frame] = *sample;
         }
     }
 

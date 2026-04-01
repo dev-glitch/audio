@@ -790,6 +790,7 @@ fn resolve_audio_tuning(
     tuning
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_spatial_doa_config(
     profile: DoaRoomProfileArg,
     lag_mode: Option<DoaLagModeArg>,
@@ -1118,6 +1119,7 @@ struct DoaTracker {
 }
 
 impl DoaTracker {
+    #[cfg(test)]
     fn new(alpha: f32, hold_frames: usize) -> Self {
         Self::with_config(alpha, hold_frames, DoaTrackerConfig::default())
     }
@@ -1365,7 +1367,10 @@ struct DoaLogWriter {
     lag_mode: String,
     preset: String,
     sector: String,
+    rows_since_flush: usize,
 }
+
+const FRAME_LOG_FLUSH_INTERVAL: usize = 16;
 
 impl DoaLogWriter {
     fn new(
@@ -1394,6 +1399,7 @@ impl DoaLogWriter {
             lag_mode: lag_mode.cli_name().to_string(),
             preset: preset.cli_name().to_string(),
             sector: sector.cli_name().to_string(),
+            rows_since_flush: 0,
         })
     }
 
@@ -1428,7 +1434,11 @@ impl DoaLogWriter {
             self.preset,
             self.sector
         )?;
-        self.writer.flush()?;
+        self.rows_since_flush += 1;
+        if self.rows_since_flush >= FRAME_LOG_FLUSH_INTERVAL {
+            self.writer.flush()?;
+            self.rows_since_flush = 0;
+        }
         Ok(())
     }
 }
@@ -1480,6 +1490,7 @@ impl RecognitionFrameReason {
 
 struct RecognitionLogWriter {
     writer: BufWriter<File>,
+    rows_since_flush: usize,
 }
 
 impl RecognitionLogWriter {
@@ -1496,7 +1507,10 @@ impl RecognitionLogWriter {
             "timestamp_ms,rms,status,reason,detection_profile,top1_label,top1_score,shown_labels,suppressed_labels,targets,custom_heads"
         )?;
         writer.flush()?;
-        Ok(Self { writer })
+        Ok(Self {
+            writer,
+            rows_since_flush: 0,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1528,7 +1542,11 @@ impl RecognitionLogWriter {
             csv_text(targets),
             csv_text(custom_heads),
         )?;
-        self.writer.flush()?;
+        self.rows_since_flush += 1;
+        if self.rows_since_flush >= FRAME_LOG_FLUSH_INTERVAL {
+            self.writer.flush()?;
+            self.rows_since_flush = 0;
+        }
         Ok(())
     }
 }
@@ -1582,7 +1600,8 @@ fn csv_text(value: &str) -> String {
     if value.is_empty() {
         return String::new();
     }
-    format!("\"{}\"", value.replace('"', "'").replace('\n', " ").replace('\r', " "))
+    let sanitized = value.replace('"', "'").replace(['\n', '\r'], " ");
+    format!("\"{sanitized}\"")
 }
 
 fn angle_distance_deg(a: f32, b: f32) -> f32 {
@@ -1626,7 +1645,7 @@ fn beam_direction_priority(
     speech_custom_score: f32,
     any_custom_score: f32,
 ) -> f32 {
-    let speech_score = scores.get(0).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+    let speech_score = scores.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
     let scream_score = scores.get(418).copied().unwrap_or(0.0).clamp(0.0, 1.0);
     let top_score = scores
         .iter()
@@ -1729,7 +1748,7 @@ fn speech_priority_from_frame(
     scores: &[f32],
     custom_views: &[CustomHeadView<'_>],
 ) -> f32 {
-    let speech_score = scores.get(0).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+    let speech_score = scores.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
     let scream_score = scores.get(418).copied().unwrap_or(0.0).clamp(0.0, 1.0);
     let mut custom_score = 0.0f32;
     for view in custom_views {
@@ -3021,7 +3040,6 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     let mut prev_incident_speech_priority = 0.0f32;
     let current_detection_profile = args.detection_profile;
     let current_detection_tuning = detection_tuning;
-    let adaptive_idle_config = adaptive_idle_config;
 
     let hop_sec = current_detection_tuning.hop_sec.clamp(0.05, CHUNK_DURATION_SEC);
     println!(

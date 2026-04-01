@@ -213,9 +213,11 @@ cd yamnet-rust && cargo run --release -- \
 ```
 
 ### Sweep a compact DoA tuning matrix over one replay
+Replace `<MAP_CSV>` with the `spatial_channel_map_csv` emitted by `channel_corr_helper`.
 ```bash
 bash yamnet-rust/tools/replay_score_sweep.sh \
   --capture /tmp/room_debug_manifest.json \
+  --spatial-channel-map <MAP_CSV> \
   --out-dir /tmp/replay_sweep
 ```
 
@@ -223,8 +225,20 @@ bash yamnet-rust/tools/replay_score_sweep.sh \
 ```bash
 bash yamnet-rust/tools/score_capture_dir.sh \
   --captures /tmp/known_angle_sessions \
+  --spatial-channel-map <MAP_CSV> \
   --out-dir /tmp/capture_scores
 ```
+
+The batch scorer reads both `known_angle_deg` and `spatial_channels` from each manifest when present. For UMA-16 captures, still pass your resolved `--spatial-channel-map` from `configs/channel_map_latest.json` so the replay uses the same channel order you validated on hardware.
+
+### Aggregate a score directory into a ranked report
+```bash
+bash yamnet-rust/tools/replay_score_report.sh \
+  --scores /tmp/capture_scores \
+  --out-dir /tmp/capture_report
+```
+
+This report is the aggregate scorer: it ranks all scored runs by primary angle error first, then by tail error, jitter, stale rate, and accepted-rate tie-breakers, and it summarizes common reject reasons from the DoA CSV files.
 
 ### Estimate a spatial calibration artifact from a captured session
 ```bash
@@ -265,11 +279,29 @@ cargo run --release --bin channel_corr_helper -- \
   --countdown-sec 2.0 \
   --inter-round-sec 3.0 \
   --max-lag 64 \
-  --enforce-one-to-one true \
+  --enforce-one-to-one \
   --output-file configs/channel_map_latest.json
 ```
 
 The helper prints per-channel RMS/peak plus pairwise lag/correlation each round, emits both strongest-per-round and final one-to-one mapping, and saves a JSON artifact with label-to-channel mapping.
+
+Run a guided known-angle capture session with the same helper:
+```bash
+cd yamnet-rust
+cargo run --release --bin channel_corr_helper -- \
+  --session-mode known-angle-capture \
+  --input-device "uma" \
+  --channels 16 \
+  --sample-sec 12 \
+  --countdown-sec 2.0 \
+  --inter-round-sec 2.0 \
+  --angles-deg 0,15,30,45,60,75,90 \
+  --capture-dir ../captures/known_angles \
+  --capture-name-prefix uma16_voice \
+  --capture-notes "stomach-height handheld;source={angle}deg;label={label}"
+```
+
+In `known-angle-capture` mode, the helper writes one replay manifest per prompted angle under `--capture-dir` and also writes a session artifact (`configs/known_angle_capture_latest.json` by default, or `--output-file` if set). `--capture-notes` supports `{angle}` and `{label}` placeholders, and if you pass `--labels` in this mode, the label count must match the angle count.
 
 ## Key CLI Flags
 
@@ -411,9 +443,11 @@ Helper scripts:
 - `yamnet-rust/tools/benchmark_modes.sh`: runs baseline/batched/pipeline mode matrix and prints compact summaries.
 - `yamnet-rust/tools/doa_fixed_source_check.sh`: runs `uma16` vs `uma16-mirrored` fixed-source captures and recommends a preset/offset from the DoA CSV logs.
 - `yamnet-rust/tools/replay_score_sweep.sh`: sweeps a compact DoA tuning matrix over a replay capture and writes per-run score JSON plus summaries.
-- `yamnet-rust/tools/score_capture_dir.sh`: batch-scores a directory of replay manifests, using each manifest's `known_angle_deg` when present.
+- `yamnet-rust/tools/score_capture_dir.sh`: batch-scores a directory of replay manifests, using each manifest's `known_angle_deg` and `spatial_channels` when present.
+- `yamnet-rust/tools/replay_score_report.sh`: aggregates a scored directory into ranked best/worst runs plus reject-reason summaries from the DoA CSV logs.
 - `yamnet-rust/tools/simulated_speed_pass.sh`: offline speed-pass matrix with synthetic delay scenarios.
 - `yamnet-rust/tools/run_anywhere.sh`: run the release binary from any working directory with sane defaults.
+- `tools/orangepi/run_known_angle_capture_roundtrip.sh`: runs a full Mac-to-Pi UMA-16 known-angle loop: channel-helper preflight, guided capture session, artifact pullback, local replay scoring, and aggregate reporting.
 - `yamnet-rust/docs/orangepi_validation.md`: reproducible validation checklist and test matrix.
 
 ## Current Heads in `yamnet-rust/models/`
@@ -540,6 +574,13 @@ ssh -i ~/.ssh/id_ed25519_orangepi orangepi@192.168.77.2 'sudo journalctl -u yamn
 - Board-specific bring-up notes and handoff:
   - `tools/orangepi/README.md`
   - `tools/orangepi/HANDOFF.md`
+- Guided known-angle roundtrip from the Mac:
+```bash
+bash tools/orangepi/run_known_angle_capture_roundtrip.sh \
+  --angles 0,15,30,45,60,75,90 \
+  --labels voice_000,voice_015,voice_030,voice_045,voice_060,voice_075,voice_090
+```
+  - This script can run the channel-map helper preflight on the Pi, launch the helper-guided known-angle capture session over SSH, pull artifacts back locally, then run `score_capture_dir.sh` and `replay_score_report.sh` automatically unless you pass `--skip-local-score` or `--skip-local-report`.
 
 - Build on-device when possible:
 ```bash

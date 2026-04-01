@@ -243,6 +243,7 @@ pub struct IncidentCaptureManager {
 }
 
 impl IncidentCaptureManager {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         base_dir: impl Into<PathBuf>,
         pre_roll_sec: f32,

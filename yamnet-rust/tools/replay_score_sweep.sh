@@ -20,9 +20,10 @@ Required:
 Optional:
   --out-dir PATH            Output directory for run logs and JSON scores
   --known-angle DEG         Known source azimuth for scoring (default: from env REPLAY_KNOWN_ANGLE_DEG or manifest known_angle_deg)
-  --model PATH              ONNX model path (default: ../yamnet.onnx)
+  --model PATH              ONNX model path (default: ../yamnet_with_embeddings.onnx)
   --class-map PATH          Class map CSV path (default: ../yamnet_class_map.csv)
-  --extra-args "..."        Extra runtime args appended to every run
+  --spatial-channel-map CSV Channel map passed into replay runs
+  --extra-args TOKEN        Extra runtime arg token appended to every run (repeat once per token)
   --help                    Show this message
 
 Environment overrides:
@@ -36,8 +37,9 @@ EOF
 capture=""
 out_dir="${OUT_DIR:-}"
 known_angle="${REPLAY_KNOWN_ANGLE_DEG:-}"
-model="${MODEL:-${project_dir}/yamnet.onnx}"
-class_map="${CLASS_MAP:-${project_dir}/yamnet_class_map.csv}"
+model="${MODEL:-${project_dir}/../yamnet_with_embeddings.onnx}"
+class_map="${CLASS_MAP:-${project_dir}/../yamnet_class_map.csv}"
+spatial_channel_map=""
 extra_args=()
 
 while (($# > 0)); do
@@ -60,6 +62,10 @@ while (($# > 0)); do
       ;;
     --class-map)
       class_map="${2:-}"
+      shift 2
+      ;;
+    --spatial-channel-map)
+      spatial_channel_map="${2:-}"
       shift 2
       ;;
     --extra-args)
@@ -116,8 +122,36 @@ print(f"{value:g}")
 PY
 )"
 fi
+spatial_channels="$(python3 - "${capture}" <<'PY'
+import json
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+try:
+    data = json.loads(path.read_text(encoding="utf-8"))
+except Exception:
+    print("")
+    sys.exit(0)
+
+value = data.get("spatial_channels")
+try:
+    value = int(value)
+except Exception:
+    print("")
+    sys.exit(0)
+if value < 1:
+    print("")
+    sys.exit(0)
+print(value)
+PY
+)"
 if [[ -z "${known_angle}" ]]; then
   echo "Missing known angle. Pass --known-angle, set REPLAY_KNOWN_ANGLE_DEG, or store known_angle_deg in the manifest." >&2
+  exit 2
+fi
+if [[ -z "${spatial_channels}" ]]; then
+  echo "Missing spatial_channels in manifest: ${capture}" >&2
   exit 2
 fi
 if [[ -z "${out_dir}" ]]; then
@@ -165,6 +199,7 @@ EOF
           --model "${model}"
           --class-map "${class_map}"
           --replay-capture "${capture}"
+          --spatial-channels "${spatial_channels}"
           --replay-known-angle-deg "${known_angle}"
           --replay-score-file "${score_file}"
           --doa-room-profile "${room_profile}"
@@ -174,6 +209,9 @@ EOF
           --doa-log-file "${run_dir}/doa.csv"
           --recognition-log-file "${run_dir}/recognition.csv"
         )
+        if [[ -n "${spatial_channel_map}" ]]; then
+          cmd+=(--spatial-channel-map "${spatial_channel_map}")
+        fi
         if ((${#extra_args[@]} > 0)); then
           cmd+=("${extra_args[@]}")
         fi
