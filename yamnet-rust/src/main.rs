@@ -2,6 +2,7 @@
 //! Supports UMA-16 (16ch @ 48kHz) and other audio devices.
 
 use clap::{ArgAction, Parser, ValueEnum};
+use serde::Serialize;
 use smallvec::SmallVec;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 use yamnet_rust::rknn_runtime::RKNNRuntime;
 use yamnet_rust::{
     audio_capture::{AudioCapture, ChannelMode},
-    capture_dump::{CaptureRecorder, ReplayCapture},
+    capture_dump::{CaptureRecorder, IncidentCaptureManager, ReplayCapture},
     classifier::Classifier,
     custom_head::CustomHead,
     display::{CustomHeadView, Display, DoaView},
@@ -234,6 +235,38 @@ struct Args {
     #[arg(long, default_value_t = 10.0)]
     capture_sec: f32,
 
+    /// Optional label stored in one-shot capture manifests.
+    #[arg(long)]
+    capture_label: Option<String>,
+
+    /// Optional notes stored in one-shot capture manifests.
+    #[arg(long)]
+    capture_notes: Option<String>,
+
+    /// Optional known source azimuth stored in one-shot capture manifests.
+    #[arg(long)]
+    capture_known_angle_deg: Option<f32>,
+
+    /// Enable or disable incident-style auto-capture during live runs.
+    #[arg(long, value_enum, default_value_t = ToggleArg::On)]
+    incident_capture: ToggleArg,
+
+    /// Directory used for auto-captured incident sessions.
+    #[arg(long, default_value = "captures/incidents")]
+    incident_capture_dir: String,
+
+    /// Seconds of audio kept before an incident trigger.
+    #[arg(long, default_value_t = 3.0)]
+    incident_preroll_sec: f32,
+
+    /// Seconds of audio kept after an incident trigger.
+    #[arg(long, default_value_t = 7.0)]
+    incident_postroll_sec: f32,
+
+    /// Minimum spacing between incident captures.
+    #[arg(long, default_value_t = 8.0)]
+    incident_cooldown_sec: f32,
+
     /// Apply gain to captured audio before inference/spatial processing.
     #[arg(long, default_value_t = 1.0)]
     input_gain: f32,
@@ -364,11 +397,19 @@ struct Args {
     #[arg(long)]
     doa_log_file: Option<String>,
 
+    /// Expected source angle in degrees for replay scoring.
+    #[arg(long)]
+    replay_known_angle_deg: Option<f32>,
+
+    /// Optional JSON output path for replay scoring summary.
+    #[arg(long)]
+    replay_score_file: Option<String>,
+
     /// Optional per-channel spatial calibration JSON applied before DoA/beamforming.
     #[arg(long)]
     spatial_calibration: Option<String>,
 
-    /// Allow the runtime to shift between fast/balanced/accurate detection profiles on the fly.
+    /// Reserved compatibility flag; runtime profile switching is not currently enabled.
     #[arg(long, value_enum, default_value_t = ToggleArg::Off)]
     adaptive_detection_profile: ToggleArg,
 
@@ -980,6 +1021,8 @@ struct DoaFrameDecision {
     output_deg: Option<f32>,
     confidence: f32,
     beam_score: f32,
+    geometry_pull_deg: Option<f32>,
+    secondary_gap_deg: Option<f32>,
     best_err: Option<f32>,
     second_err: Option<f32>,
     valid_pairs: usize,
@@ -1115,6 +1158,11 @@ impl DoaTracker {
             output_deg: None,
             confidence: estimate.map(|est| est.confidence).unwrap_or(0.0),
             beam_score: estimate.map(|est| est.beam_score).unwrap_or(0.0),
+            geometry_pull_deg: estimate.map(|est| angle_distance_deg(est.raw_deg, est.geometry_deg)),
+            secondary_gap_deg: estimate.and_then(|est| {
+                est.secondary_deg
+                    .map(|secondary| angle_distance_deg(est.geometry_deg, secondary))
+            }),
             best_err: estimate.and_then(|est| est.best_err.is_finite().then_some(est.best_err)),
             second_err: estimate
                 .and_then(|est| est.second_err.is_finite().then_some(est.second_err)),
@@ -1336,7 +1384,7 @@ impl DoaLogWriter {
         let mut writer = BufWriter::new(file);
         writeln!(
             writer,
-            "timestamp_ms,rms,raw_doa_deg,geometry_doa_deg,secondary_doa_deg,smoothed_doa_deg,confidence,beam_score,best_err,second_err,valid_pairs,status,reason,jump_deg,rms_ratio,stale_frames,room_profile,lag_mode,preset,sector"
+            "timestamp_ms,rms,raw_doa_deg,geometry_doa_deg,secondary_doa_deg,smoothed_doa_deg,confidence,beam_score,geometry_pull_deg,secondary_gap_deg,best_err,second_err,valid_pairs,status,reason,jump_deg,rms_ratio,stale_frames,room_profile,lag_mode,preset,sector"
         )?;
         writer.flush()?;
 
@@ -1357,7 +1405,7 @@ impl DoaLogWriter {
     ) -> anyhow::Result<()> {
         writeln!(
             self.writer,
-            "{timestamp_ms},{:.6},{},{},{},{},{:.6},{:.6},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{timestamp_ms},{:.6},{},{},{},{},{:.6},{:.6},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             rms,
             csv_opt_f32(decision.raw_deg),
             csv_opt_f32(decision.geometry_deg),
@@ -1365,6 +1413,8 @@ impl DoaLogWriter {
             csv_opt_f32(decision.output_deg),
             decision.confidence,
             decision.beam_score,
+            csv_opt_f32(decision.geometry_pull_deg),
+            csv_opt_f32(decision.secondary_gap_deg),
             csv_opt_f32(decision.best_err),
             csv_opt_f32(decision.second_err),
             decision.valid_pairs,
@@ -1482,85 +1532,38 @@ impl RecognitionLogWriter {
         Ok(())
     }
 }
-//So what is actually going on here???
-#[derive(Clone, Copy, Debug)]
-struct AdaptiveDetectionProfileController {
-    enabled: bool,
-    current: DetectionProfileArg,
-    overload_streak: usize,
-    activity_streak: usize,
-    quiet_streak: usize,
-    cooldown_frames: usize,
-}
 
-impl AdaptiveDetectionProfileController {
-    fn new(enabled: bool, initial: DetectionProfileArg) -> Self {
-        Self {
-            enabled,
-            current: initial,
-            overload_streak: 0,
-            activity_streak: 0,
-            quiet_streak: 0,
-            cooldown_frames: 0,
+#[allow(clippy::too_many_arguments)]
+fn write_recognition_log_if_enabled(
+    log: Option<&mut RecognitionLogWriter>,
+    timestamp_ms: u128,
+    rms: f32,
+    status: RecognitionFrameStatus,
+    reason: RecognitionFrameReason,
+    detection_profile: DetectionProfileArg,
+    top1_label: Option<&str>,
+    top1_score: Option<f32>,
+    shown_labels: &str,
+    suppressed_labels: &str,
+    targets: &str,
+    custom_heads: &str,
+) {
+    if let Some(log) = log {
+        if let Err(err) = log.write_frame(
+            timestamp_ms,
+            rms,
+            status,
+            reason,
+            detection_profile,
+            top1_label,
+            top1_score,
+            shown_labels,
+            suppressed_labels,
+            targets,
+            custom_heads,
+        ) {
+            eprintln!("Recognition log write error: {}", err);
         }
-    }
-
-    fn current(&self) -> DetectionProfileArg {
-        self.current
-    }
-
-    fn observe(&mut self, active: bool, overloaded: bool) -> Option<DetectionProfileArg> {
-        if !self.enabled {
-            return None;
-        }
-        if overloaded {
-            self.overload_streak += 1;
-        } else {
-            self.overload_streak = 0;
-        }
-        if active {
-            self.activity_streak += 1;
-            self.quiet_streak = 0;
-        } else {
-            self.activity_streak = 0;
-            self.quiet_streak += 1;
-        }
-        if self.cooldown_frames > 0 {
-            self.cooldown_frames -= 1;
-            return None;
-        }
-
-        let desired = if self.overload_streak >= 2 {
-            match self.current {
-                DetectionProfileArg::Accurate => DetectionProfileArg::Balanced,
-                DetectionProfileArg::Balanced => DetectionProfileArg::Fast,
-                DetectionProfileArg::Fast => DetectionProfileArg::Fast,
-            }
-        } else if active && self.activity_streak >= 3 {
-            match self.current {
-                DetectionProfileArg::Fast => DetectionProfileArg::Balanced,
-                DetectionProfileArg::Balanced => DetectionProfileArg::Accurate,
-                DetectionProfileArg::Accurate => DetectionProfileArg::Accurate,
-            }
-        } else if !active && self.quiet_streak >= 10 {
-            match self.current {
-                DetectionProfileArg::Accurate => DetectionProfileArg::Balanced,
-                DetectionProfileArg::Balanced => DetectionProfileArg::Fast,
-                DetectionProfileArg::Fast => DetectionProfileArg::Fast,
-            }
-        } else {
-            self.current
-        };
-
-        if desired != self.current {
-            self.current = desired;
-            self.cooldown_frames = 6;
-            self.overload_streak = 0;
-            self.activity_streak = 0;
-            self.quiet_streak = 0;
-            return Some(desired);
-        }
-        None
     }
 }
 
@@ -1722,6 +1725,297 @@ fn refine_doa_with_beam_evidence(
     estimate
 }
 
+fn speech_priority_from_frame(
+    scores: &[f32],
+    custom_views: &[CustomHeadView<'_>],
+) -> f32 {
+    let speech_score = scores.get(0).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+    let scream_score = scores.get(418).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+    let mut custom_score = 0.0f32;
+    for view in custom_views {
+        let weight = custom_head_direction_weight(view.label);
+        custom_score = custom_score.max(view.score.clamp(0.0, 1.0) * weight);
+    }
+    speech_score.max(0.85 * scream_score).max(custom_score)
+}
+
+fn join_label_scores(
+    classifier: &Classifier,
+    labels: &[(usize, f32)],
+) -> String {
+    let mut out = String::new();
+    for (idx, (class_id, score)) in labels.iter().enumerate() {
+        if idx > 0 {
+            out.push('|');
+        }
+        out.push_str(classifier.class_name(*class_id));
+        out.push(':');
+        out.push_str(&format!("{score:.3}"));
+    }
+    out
+}
+
+fn join_suppressed_label_scores(
+    classifier: &Classifier,
+    raw_labels: &[(usize, f32)],
+    shown_labels: &[(usize, f32)],
+) -> String {
+    let mut out = String::new();
+    for (idx, (class_id, score)) in raw_labels
+        .iter()
+        .filter(|(class_id, _)| {
+            !shown_labels
+                .iter()
+                .any(|(shown_id, _)| shown_id == class_id)
+        })
+        .enumerate()
+    {
+        if idx > 0 {
+            out.push('|');
+        }
+        out.push_str(classifier.class_name(*class_id));
+        out.push(':');
+        out.push_str(&format!("{score:.3}"));
+    }
+    out
+}
+
+fn join_target_scores(classifier: &Classifier, targets: &[(usize, f32)]) -> String {
+    let mut out = String::new();
+    for (idx, (class_id, score)) in targets.iter().enumerate() {
+        if idx > 0 {
+            out.push('|');
+        }
+        out.push_str(classifier.target_label(*class_id));
+        out.push(':');
+        out.push_str(&format!("{score:.3}"));
+    }
+    out
+}
+
+fn join_custom_views(custom_views: &[CustomHeadView<'_>]) -> String {
+    let mut out = String::new();
+    for (idx, view) in custom_views.iter().enumerate() {
+        if idx > 0 {
+            out.push('|');
+        }
+        out.push_str(view.label);
+        out.push(':');
+        out.push_str(&format!("{:.3}", view.score));
+        if view.active {
+            out.push_str(":active");
+        }
+    }
+    out
+}
+
+fn should_trigger_incident(
+    decision: DoaFrameDecision,
+    prev_status: Option<DoaDecisionStatus>,
+    speech_priority: f32,
+    prev_speech_priority: f32,
+) -> Option<(&'static str, &'static str)> {
+    let speech_onset = speech_priority >= 0.55 && prev_speech_priority < 0.35;
+    let strong_disagreement = decision
+        .geometry_pull_deg
+        .is_some_and(|pull| pull >= 18.0 && decision.beam_score >= 0.14);
+    let stale_transition =
+        !matches!(prev_status, Some(DoaDecisionStatus::Stale)) && decision.status == DoaDecisionStatus::Stale;
+
+    if speech_onset {
+        return Some(("speech_onset", "speech_like_onset"));
+    }
+    if strong_disagreement {
+        return Some(("doa_disagreement", "geometry_vs_beam_disagreement"));
+    }
+    if stale_transition {
+        return Some(("doa_stale", "fresh_to_stale_transition"));
+    }
+    None
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct DoaReplayScoreSummary {
+    total_frames: usize,
+    output_frames: usize,
+    accepted_frames: usize,
+    held_frames: usize,
+    stale_frames: usize,
+    suppressed_frames: usize,
+    speech_like_frames: usize,
+    speech_like_onsets: usize,
+    speech_onset_resolved: usize,
+    mean_abs_error_deg: Option<f32>,
+    p50_abs_error_deg: Option<f32>,
+    p90_abs_error_deg: Option<f32>,
+    speech_weighted_mean_abs_error_deg: Option<f32>,
+    mean_geometry_pull_deg: Option<f32>,
+    mean_jitter_deg: Option<f32>,
+    mean_onset_resolution_frames: Option<f32>,
+    known_angle_deg: Option<f32>,
+}
+
+struct DoaReplayScorer {
+    known_angle_deg: Option<f32>,
+    total_frames: usize,
+    output_frames: usize,
+    accepted_frames: usize,
+    held_frames: usize,
+    stale_frames: usize,
+    suppressed_frames: usize,
+    speech_like_frames: usize,
+    speech_like_onsets: usize,
+    speech_onset_resolved: usize,
+    errors_deg: Vec<f32>,
+    weighted_error_sum: f32,
+    weighted_error_weight: f32,
+    geometry_pull_sum: f32,
+    geometry_pull_count: usize,
+    jitter_sum: f32,
+    jitter_count: usize,
+    onset_resolution_sum: usize,
+    prev_output_deg: Option<f32>,
+    prev_speech_priority: f32,
+    pending_speech_onset_age: Option<usize>,
+}
+
+impl DoaReplayScorer {
+    fn new(known_angle_deg: Option<f32>) -> Self {
+        Self {
+            known_angle_deg,
+            total_frames: 0,
+            output_frames: 0,
+            accepted_frames: 0,
+            held_frames: 0,
+            stale_frames: 0,
+            suppressed_frames: 0,
+            speech_like_frames: 0,
+            speech_like_onsets: 0,
+            speech_onset_resolved: 0,
+            errors_deg: Vec::new(),
+            weighted_error_sum: 0.0,
+            weighted_error_weight: 0.0,
+            geometry_pull_sum: 0.0,
+            geometry_pull_count: 0,
+            jitter_sum: 0.0,
+            jitter_count: 0,
+            onset_resolution_sum: 0,
+            prev_output_deg: None,
+            prev_speech_priority: 0.0,
+            pending_speech_onset_age: None,
+        }
+    }
+
+    fn update(&mut self, decision: DoaFrameDecision, speech_priority: f32) {
+        self.total_frames = self.total_frames.saturating_add(1);
+        match decision.status {
+            DoaDecisionStatus::Accepted => self.accepted_frames += 1,
+            DoaDecisionStatus::Held => self.held_frames += 1,
+            DoaDecisionStatus::Stale => self.stale_frames += 1,
+            DoaDecisionStatus::Suppressed => self.suppressed_frames += 1,
+        }
+
+        if speech_priority >= 0.55 {
+            self.speech_like_frames += 1;
+        }
+        if speech_priority >= 0.55 && self.prev_speech_priority < 0.35 {
+            self.speech_like_onsets += 1;
+            self.pending_speech_onset_age = Some(0);
+        }
+        if let Some(age) = self.pending_speech_onset_age.as_mut() {
+            if decision.status == DoaDecisionStatus::Accepted && decision.output_deg.is_some() {
+                self.speech_onset_resolved += 1;
+                self.onset_resolution_sum += *age;
+                self.pending_speech_onset_age = None;
+            } else {
+                *age += 1;
+                if *age > 24 {
+                    self.pending_speech_onset_age = None;
+                }
+            }
+        }
+
+        if let Some(output_deg) = decision.output_deg {
+            self.output_frames += 1;
+            if let Some(prev) = self.prev_output_deg {
+                self.jitter_sum += angle_distance_deg(output_deg, prev);
+                self.jitter_count += 1;
+            }
+            self.prev_output_deg = Some(output_deg);
+            if let Some(known_angle_deg) = self.known_angle_deg {
+                let abs_err = angle_distance_deg(output_deg, known_angle_deg);
+                self.errors_deg.push(abs_err);
+                let weight = 0.25 + 0.75 * speech_priority.clamp(0.0, 1.0);
+                self.weighted_error_sum += abs_err * weight;
+                self.weighted_error_weight += weight;
+            }
+        }
+
+        if let Some(pull) = decision.geometry_pull_deg {
+            self.geometry_pull_sum += pull;
+            self.geometry_pull_count += 1;
+        }
+
+        self.prev_speech_priority = speech_priority;
+    }
+
+    fn finalize(&self) -> DoaReplayScoreSummary {
+        let mut errors = self.errors_deg.clone();
+        errors.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        DoaReplayScoreSummary {
+            total_frames: self.total_frames,
+            output_frames: self.output_frames,
+            accepted_frames: self.accepted_frames,
+            held_frames: self.held_frames,
+            stale_frames: self.stale_frames,
+            suppressed_frames: self.suppressed_frames,
+            speech_like_frames: self.speech_like_frames,
+            speech_like_onsets: self.speech_like_onsets,
+            speech_onset_resolved: self.speech_onset_resolved,
+            mean_abs_error_deg: mean_of(&errors),
+            p50_abs_error_deg: percentile_sorted(&errors, 0.50),
+            p90_abs_error_deg: percentile_sorted(&errors, 0.90),
+            speech_weighted_mean_abs_error_deg: if self.weighted_error_weight > 0.0 {
+                Some(self.weighted_error_sum / self.weighted_error_weight)
+            } else {
+                None
+            },
+            mean_geometry_pull_deg: ratio(self.geometry_pull_sum, self.geometry_pull_count),
+            mean_jitter_deg: ratio(self.jitter_sum, self.jitter_count),
+            mean_onset_resolution_frames: ratio(
+                self.onset_resolution_sum as f32,
+                self.speech_onset_resolved,
+            ),
+            known_angle_deg: self.known_angle_deg,
+        }
+    }
+}
+
+fn mean_of(values: &[f32]) -> Option<f32> {
+    if values.is_empty() {
+        None
+    } else {
+        Some(values.iter().copied().sum::<f32>() / values.len() as f32)
+    }
+}
+
+fn ratio(sum: f32, count: usize) -> Option<f32> {
+    if count == 0 {
+        None
+    } else {
+        Some(sum / count as f32)
+    }
+}
+
+fn percentile_sorted(values: &[f32], q: f32) -> Option<f32> {
+    if values.is_empty() {
+        return None;
+    }
+    let q = q.clamp(0.0, 1.0);
+    let idx = ((values.len() - 1) as f32 * q).round() as usize;
+    values.get(idx).copied()
+}
+
 fn resolve_doa_min_rms(
     spatial_enabled: bool,
     min_rms: f32,
@@ -1788,11 +2082,17 @@ fn drain_capture_queues(
     audio_ring: &mut AudioRingBuffer,
     mut spatial_ring: Option<&mut InterleavedRingBuffer>,
     mut recorder: Option<&mut CaptureRecorder>,
+    mut incident_manager: Option<&mut IncidentCaptureManager>,
 ) -> bool {
     let mut received_any = false;
     while let Some(chunk) = capture.buffer_queue.pop() {
         if let Some(recorder) = recorder.as_mut() {
             recorder.record_mono_chunk(&chunk);
+        }
+        if let Some(manager) = incident_manager.as_mut() {
+            if let Err(err) = manager.observe_mono_chunk(&chunk) {
+                eprintln!("Incident capture mono observe error: {}", err);
+            }
         }
         audio_ring.push_slice(&chunk);
         capture.recycle_mono_chunk(chunk);
@@ -1803,6 +2103,11 @@ fn drain_capture_queues(
         while let Some(chunk) = q.pop() {
             if let Some(recorder) = recorder.as_mut() {
                 recorder.record_interleaved_chunk(&chunk);
+            }
+            if let Some(manager) = incident_manager.as_mut() {
+                if let Err(err) = manager.observe_interleaved_chunk(&chunk) {
+                    eprintln!("Incident capture spatial observe error: {}", err);
+                }
             }
             ring.push_interleaved(&chunk);
             capture.recycle_interleaved_chunk(chunk);
@@ -1863,7 +2168,7 @@ fn run_startup_silence_check(
 
     while Instant::now() < startup_deadline {
         let got_any =
-            drain_capture_queues(capture, audio_ring, spatial_ring.as_deref_mut(), None);
+            drain_capture_queues(capture, audio_ring, spatial_ring.as_deref_mut(), None, None);
         if audio_ring.len() >= target_samples {
             break;
         }
@@ -1960,6 +2265,48 @@ fn main() -> anyhow::Result<()> {
     }
     if !args.capture_sec.is_finite() || args.capture_sec <= 0.0 {
         anyhow::bail!("--capture-sec must be finite and > 0.0, got {}", args.capture_sec);
+    }
+    if let Some(value) = args.capture_known_angle_deg {
+        if !value.is_finite() {
+            anyhow::bail!("--capture-known-angle-deg must be finite, got {}", value);
+        }
+    }
+    if !args.incident_preroll_sec.is_finite() || args.incident_preroll_sec < 0.0 {
+        anyhow::bail!(
+            "--incident-preroll-sec must be finite and >= 0.0, got {}",
+            args.incident_preroll_sec
+        );
+    }
+    if !args.incident_postroll_sec.is_finite() || args.incident_postroll_sec <= 0.0 {
+        anyhow::bail!(
+            "--incident-postroll-sec must be finite and > 0.0, got {}",
+            args.incident_postroll_sec
+        );
+    }
+    if !args.incident_cooldown_sec.is_finite() || args.incident_cooldown_sec < 0.0 {
+        anyhow::bail!(
+            "--incident-cooldown-sec must be finite and >= 0.0, got {}",
+            args.incident_cooldown_sec
+        );
+    }
+    if let Some(value) = args.replay_known_angle_deg {
+        if !value.is_finite() {
+            anyhow::bail!("--replay-known-angle-deg must be finite, got {}", value);
+        }
+    }
+    if matches!(args.adaptive_detection_profile, ToggleArg::On) {
+        eprintln!(
+            "⚠ --adaptive-detection-profile is reserved and currently ignored; use explicit --detection-profile or --hop-sec/--smooth-window tuning instead."
+        );
+    }
+    if args.capture_prefix.is_none()
+        && (args.capture_label.is_some()
+            || args.capture_notes.is_some()
+            || args.capture_known_angle_deg.is_some())
+    {
+        eprintln!(
+            "⚠ --capture-label/--capture-notes/--capture-known-angle-deg currently apply only to --capture-prefix sessions."
+        );
     }
 
     if let Some(value) = args.smooth_window {
@@ -2329,6 +2676,16 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 replay_rate,
                 replay_spatial_channels
             );
+            if replay.label().is_some() || replay.known_angle_deg().is_some() {
+                println!(
+                    "Replay annotation: label={} known_angle_deg={}",
+                    replay.label().unwrap_or("-"),
+                    replay
+                        .known_angle_deg()
+                        .map(|value| format!("{value:.1}"))
+                        .unwrap_or_else(|| "-".to_string())
+                );
+            }
             (
                 None,
                 Some(replay),
@@ -2586,6 +2943,9 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     let mut latest_device_audio: Vec<f32> = Vec::with_capacity(device_chunk);
     let mut latest_interleaved: Vec<f32> =
         Vec::with_capacity(device_chunk * spatial_channels.max(1));
+    let mut replay_mono_chunk: Vec<f32> = Vec::with_capacity(device_chunk.max(1));
+    let mut replay_interleaved_chunk: Vec<f32> =
+        Vec::with_capacity(device_chunk * spatial_channels.max(1));
     let mut planar_channels: Vec<f32> = Vec::with_capacity(device_chunk * spatial_channels.max(1));
     let mut calibrated_planar_channels: Vec<f32> =
         Vec::with_capacity(device_chunk * spatial_channels.max(1));
@@ -2608,27 +2968,62 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         Vec::with_capacity(spatial.effective_beams().max(1));
     let mut capture_recorder = if args.replay_capture.is_none() {
         args.capture_prefix.as_ref().map(|prefix| {
-            CaptureRecorder::new(
+            let mut recorder = CaptureRecorder::new(
                 prefix,
                 args.capture_sec,
                 device_rate,
                 if spatial_enabled { spatial_channels } else { 0 },
                 device_name.clone(),
                 channel_mode_name(channel_mode),
-            )
+            );
+            recorder.set_metadata(
+                args.capture_label.clone(),
+                None,
+                args.capture_notes.clone(),
+                args.capture_known_angle_deg,
+            );
+            recorder
         })
     } else {
         None
     };
-    let mut current_detection_profile = args.detection_profile;
-    let mut current_detection_tuning = detection_tuning;
-    let mut adaptive_idle_config = adaptive_idle_config;
-    let mut adaptive_profile_controller = AdaptiveDetectionProfileController::new(
-        matches!(args.adaptive_detection_profile, ToggleArg::On),
-        current_detection_profile,
-    );
+    let incident_capture_enabled =
+        matches!(args.incident_capture, ToggleArg::On) && args.replay_capture.is_none();
+    if matches!(args.incident_capture, ToggleArg::On) && args.replay_capture.is_some() {
+        eprintln!("⚠ Incident capture is ignored during replay runs.");
+    }
+    let mut incident_capture = if incident_capture_enabled {
+        Some(IncidentCaptureManager::new(
+            &args.incident_capture_dir,
+            args.incident_preroll_sec,
+            args.incident_postroll_sec,
+            args.incident_cooldown_sec,
+            device_rate,
+            if spatial_enabled { spatial_channels } else { 0 },
+            device_name.clone(),
+            channel_mode_name(channel_mode),
+        ))
+    } else {
+        None
+    };
+    let replay_known_angle_deg = args.replay_known_angle_deg.or_else(|| {
+        replay_capture
+            .as_ref()
+            .and_then(ReplayCapture::known_angle_deg)
+    });
+    let mut replay_scorer = if replay_known_angle_deg.is_some() || args.replay_score_file.is_some()
+    {
+        Some(DoaReplayScorer::new(replay_known_angle_deg))
+    } else {
+        None
+    };
+    let mut prev_incident_status: Option<DoaDecisionStatus> = None;
+    let mut prev_incident_speech_priority = 0.0f32;
+    let current_detection_profile = args.detection_profile;
+    let current_detection_tuning = detection_tuning;
+    let adaptive_idle_config = adaptive_idle_config;
 
-    let mut hop_sec = current_detection_tuning.hop_sec.clamp(0.05, CHUNK_DURATION_SEC);
+    let hop_sec = current_detection_tuning.hop_sec.clamp(0.05, CHUNK_DURATION_SEC);
     println!(
         "Inference hop: {:.2}s (patch {:.2}s), beams: {} (effective: {})",
         hop_sec,
@@ -2727,6 +3122,39 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
             recorder.target_frames(),
             args.capture_prefix.as_deref().unwrap_or_default()
         );
+        if args.capture_label.is_some()
+            || args.capture_notes.is_some()
+            || args.capture_known_angle_deg.is_some()
+        {
+            println!(
+                "Capture annotation: label={} known_angle_deg={} notes={}",
+                args.capture_label.as_deref().unwrap_or("-"),
+                args.capture_known_angle_deg
+                    .map(|value| format!("{value:.1}"))
+                    .unwrap_or_else(|| "-".to_string()),
+                args.capture_notes.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    if incident_capture_enabled {
+        println!(
+            "Incident capture: dir={} preroll={:.1}s postroll={:.1}s cooldown={:.1}s",
+            args.incident_capture_dir,
+            args.incident_preroll_sec,
+            args.incident_postroll_sec,
+            args.incident_cooldown_sec
+        );
+    }
+    if replay_scorer.is_some() {
+        println!(
+            "Replay scoring: known_angle={} output={}",
+            replay_known_angle_deg
+                .map(|v| format!("{v:.1}deg"))
+                .unwrap_or_else(|| "none".to_string()),
+            args.replay_score_file
+                .as_deref()
+                .unwrap_or("(print summary only)")
+        );
     }
 
     if let Some(capture) = capture.as_ref() {
@@ -2824,20 +3252,19 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
             }
         }
     }
-    let mut adaptive_idle_enabled = !spatial_enabled
+    let adaptive_idle_enabled = !spatial_enabled
         && matches!(&model, ModelRuntime::Onnx(_))
         && adaptive_idle_config.hop_multiplier > 1;
     println!(
-        "Runtime modes: beam_batch_active={} mono_pipeline_active={} adaptive_idle_active={} adaptive_profile_switching={} sim_fft_delay_ms={:.2} sim_inference_delay_ms={:.2}",
+        "Runtime modes: beam_batch_active={} mono_pipeline_active={} adaptive_idle_active={} sim_fft_delay_ms={:.2} sim_inference_delay_ms={:.2}",
         beam_batch_enabled,
         mono_pipeline.is_some(),
         adaptive_idle_enabled,
-        matches!(args.adaptive_detection_profile, ToggleArg::On),
         args.simulate_fft_delay_ms,
         args.simulate_inference_delay_ms
     );
 
-    let mut chunk_duration = Duration::from_secs_f32(hop_sec);
+    let chunk_duration = Duration::from_secs_f32(hop_sec);
     let mut next_process = Instant::now() + chunk_duration;
     let mut frame_counter = 0u64;
     let mut last_audio_rx = Instant::now();
@@ -2896,19 +3323,68 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     let run_start = Instant::now();
 
     while running.load(Ordering::Relaxed) {
-        // Drain audio queue.
-        let received_any = drain_capture_queues(&capture, &mut audio_ring, spatial_ring.as_mut());
+        let received_any = if let Some(capture) = capture.as_ref() {
+            drain_capture_queues(
+                capture,
+                &mut audio_ring,
+                spatial_ring.as_mut(),
+                capture_recorder.as_mut(),
+                incident_capture.as_mut(),
+            )
+        } else if let Some(replay) = replay_capture.as_mut() {
+            let fed = replay.feed_next(
+                device_chunk,
+                &mut replay_mono_chunk,
+                &mut replay_interleaved_chunk,
+            );
+            if fed {
+                audio_ring.push_slice(&replay_mono_chunk);
+                if let Some(ring) = spatial_ring.as_mut() {
+                    if !replay_interleaved_chunk.is_empty() {
+                        ring.push_interleaved(&replay_interleaved_chunk);
+                    }
+                }
+            }
+            fed
+        } else {
+            false
+        };
         if received_any {
             last_audio_rx = Instant::now();
+        }
+        if capture_recorder.as_ref().is_some_and(CaptureRecorder::is_complete) {
+            if let Some(recorder) = capture_recorder.as_mut() {
+                let manifest = recorder.finalize()?;
+                println!("Capture saved: {}", manifest.display());
+            }
+            capture_recorder = None;
+        }
+        if let Some(manager) = incident_capture.as_mut() {
+            for manifest in manager.take_completed_manifests() {
+                println!("Incident capture saved: {}", manifest.display());
+            }
         }
         frame_counter += 1;
 
         let now = Instant::now();
         let available = audio_ring.len();
+        if replay_capture
+            .as_ref()
+            .is_some_and(ReplayCapture::is_exhausted)
+            && available < device_chunk
+        {
+            break;
+        }
 
         if now.duration_since(last_runtime_stats_log) >= Duration::from_secs(5) {
-            let dropped_mono = capture.take_dropped_mono_samples();
-            let dropped_interleaved = capture.take_dropped_interleaved_samples();
+            let (dropped_mono, dropped_interleaved) = if let Some(capture) = capture.as_ref() {
+                (
+                    capture.take_dropped_mono_samples(),
+                    capture.take_dropped_interleaved_samples(),
+                )
+            } else {
+                (0, 0)
+            };
             if dropped_mono > 0
                 || dropped_interleaved > 0
                 || onnx_inference_failures > 0
@@ -2958,6 +3434,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
 
         if available >= device_chunk && now >= next_process {
             let frame_start = now;
+            let frame_timestamp_ms = frame_start.duration_since(run_start).as_millis();
             // Zero-copy path: borrow directly from ring buffer when contiguous.
             let (slice_a, slice_b) = audio_ring.latest_slices(device_chunk);
             let device_audio: &[f32] = if slice_b.is_empty() {
@@ -2979,6 +3456,20 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
             if rms >= min_rms {
                 if adaptive_idle_enabled && adaptive_idle.should_skip(rms) {
                     adaptive_idle_skips = adaptive_idle_skips.saturating_add(1);
+                    write_recognition_log_if_enabled(
+                        recognition_log.as_mut(),
+                        frame_timestamp_ms,
+                        rms,
+                        RecognitionFrameStatus::SkippedIdle,
+                        RecognitionFrameReason::AdaptiveIdle,
+                        current_detection_profile,
+                        None,
+                        None,
+                        "",
+                        "",
+                        "",
+                        "",
+                    );
                     next_process += chunk_duration;
                     while next_process <= now {
                         next_process += chunk_duration;
@@ -3017,6 +3508,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 #[allow(unused_mut)]
                 let mut fallback_requested = false;
                 let mut inference_activity = false;
+                let mut frame_speech_priority = 0.0f32;
 
                 let mut total_fft_time = Duration::default();
                 let mut total_inference_time = Duration::default();
@@ -3151,6 +3643,32 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                     latest_interleaved[base + ch];
                             }
                         }
+                        let planar_source: &[f32] = if let Some(calibration) = spatial_calibration.as_ref() {
+                            calibrated_planar_channels.resize(planar_channels.len(), 0.0);
+                            for ch in 0..spatial_channels {
+                                let start = ch * device_chunk;
+                                let end = start + device_chunk;
+                                let gain = calibration
+                                    .gain_multipliers
+                                    .get(ch)
+                                    .copied()
+                                    .unwrap_or(1.0);
+                                let advance = calibration
+                                    .advance_samples
+                                    .get(ch)
+                                    .copied()
+                                    .unwrap_or(0.0);
+                                apply_channel_calibration(
+                                    &planar_channels[start..end],
+                                    &mut calibrated_planar_channels[start..end],
+                                    gain,
+                                    advance,
+                                );
+                            }
+                            calibrated_planar_channels.as_slice()
+                        } else {
+                            planar_channels.as_slice()
+                        };
 
                         let mut channel_views: SmallVec<[&[f32]; 16]> = SmallVec::new();
                         for geom_ch in 0..spatial_channels {
@@ -3160,7 +3678,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                 .unwrap_or(geom_ch)
                                 .min(spatial_channels.saturating_sub(1));
                             channel_views.push(
-                                &planar_channels
+                                &planar_source
                                     [audio_ch * device_chunk..(audio_ch + 1) * device_chunk],
                             );
                         }
@@ -3763,7 +4281,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 };
                 if let Some(log) = doa_log.as_mut() {
                     if let Err(err) = log.write_frame(
-                        frame_start.duration_since(run_start).as_millis(),
+                        frame_timestamp_ms,
                         rms,
                         doa_decision,
                     ) {
@@ -3843,6 +4361,46 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                             }
                         }
                     }
+                    frame_speech_priority = speech_priority_from_frame(&fused_scores, &custom_views);
+                    let has_active_custom = custom_views.iter().any(|view| view.active);
+                    let (recognition_status, recognition_reason) = if !targets.is_empty() {
+                        (
+                            RecognitionFrameStatus::Active,
+                            RecognitionFrameReason::TargetsLatched,
+                        )
+                    } else if has_active_custom {
+                        (
+                            RecognitionFrameStatus::Active,
+                            RecognitionFrameReason::CustomHeadLatched,
+                        )
+                    } else {
+                        (
+                            RecognitionFrameStatus::Monitoring,
+                            RecognitionFrameReason::MonitoringOnly,
+                        )
+                    };
+                    let shown_labels = join_label_scores(&classifier, &top_k);
+                    let suppressed_labels =
+                        join_suppressed_label_scores(&classifier, &top_k_raw, &top_k);
+                    let target_labels = join_target_scores(&classifier, &targets);
+                    let custom_head_labels = join_custom_views(&custom_views);
+                    let top1 = top_k_raw.first().map(|(class_id, score)| {
+                        (classifier.class_name(*class_id), *score)
+                    });
+                    write_recognition_log_if_enabled(
+                        recognition_log.as_mut(),
+                        frame_timestamp_ms,
+                        rms,
+                        recognition_status,
+                        recognition_reason,
+                        current_detection_profile,
+                        top1.map(|(label, _)| label),
+                        top1.map(|(_, score)| score),
+                        &shown_labels,
+                        &suppressed_labels,
+                        &target_labels,
+                        &custom_head_labels,
+                    );
                     inference_activity =
                         states.iter().copied().any(|active| active) || !custom_views.is_empty();
                     let doa_view = doa_decision.output_deg.map(|output_deg| DoaView {
@@ -3867,12 +4425,45 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     if let Err(err) = max7219.update_direction(doa_decision.output_deg) {
                         eprintln!("MAX7219 frame write error: {}", err);
                     }
-                } else if !used_pipeline_mono {
-                    eprintln!("Inference warning: no beam produced a valid prediction");
+                } else {
+                    if !used_pipeline_mono {
+                        eprintln!("Inference warning: no beam produced a valid prediction");
+                    }
+                    write_recognition_log_if_enabled(
+                        recognition_log.as_mut(),
+                        frame_timestamp_ms,
+                        rms,
+                        RecognitionFrameStatus::NoPrediction,
+                        RecognitionFrameReason::NoValidBeam,
+                        current_detection_profile,
+                        None,
+                        None,
+                        "",
+                        "",
+                        "",
+                        "",
+                    );
                 }
                 if adaptive_idle_enabled && ok_beams > 0 {
                     adaptive_idle.note_inference_activity(inference_activity);
                 }
+                if let Some(scorer) = replay_scorer.as_mut() {
+                    scorer.update(doa_decision, frame_speech_priority);
+                }
+                if let Some(manager) = incident_capture.as_mut() {
+                    if let Some((label, reason)) = should_trigger_incident(
+                        doa_decision,
+                        prev_incident_status,
+                        frame_speech_priority,
+                        prev_incident_speech_priority,
+                    ) {
+                        if let Err(err) = manager.trigger(label, reason, frame_timestamp_ms) {
+                            eprintln!("Incident capture trigger error: {}", err);
+                        }
+                    }
+                }
+                prev_incident_status = Some(doa_decision.status);
+                prev_incident_speech_priority = frame_speech_priority;
 
                 if let Some(debug) = latency_debug.as_mut() {
                     debug.record(LatencyRecordInput {
@@ -3901,7 +4492,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 };
                 if let Some(log) = doa_log.as_mut() {
                     if let Err(err) = log.write_frame(
-                        frame_start.duration_since(run_start).as_millis(),
+                        frame_timestamp_ms,
                         rms,
                         doa_decision,
                     ) {
@@ -3917,6 +4508,37 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     );
                     last_low_rms_warn = Instant::now();
                 }
+                write_recognition_log_if_enabled(
+                    recognition_log.as_mut(),
+                    frame_timestamp_ms,
+                    rms,
+                    RecognitionFrameStatus::SkippedLowRms,
+                    RecognitionFrameReason::MinRms,
+                    current_detection_profile,
+                    None,
+                    None,
+                    "",
+                    "",
+                    "",
+                    "",
+                );
+                if let Some(scorer) = replay_scorer.as_mut() {
+                    scorer.update(doa_decision, 0.0);
+                }
+                if let Some(manager) = incident_capture.as_mut() {
+                    if let Some((label, reason)) = should_trigger_incident(
+                        doa_decision,
+                        prev_incident_status,
+                        0.0,
+                        prev_incident_speech_priority,
+                    ) {
+                        if let Err(err) = manager.trigger(label, reason, frame_timestamp_ms) {
+                            eprintln!("Incident capture trigger error: {}", err);
+                        }
+                    }
+                }
+                prev_incident_status = Some(doa_decision.status);
+                prev_incident_speech_priority = 0.0;
                 if adaptive_idle_enabled {
                     adaptive_idle.prev_rms = Some(rms);
                 }
@@ -3943,6 +4565,57 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
             Duration::from_millis(2)
         };
         std::thread::sleep(sleep_for);
+    }
+
+    if let Some(recorder) = capture_recorder.as_mut() {
+        let manifest = recorder.finalize()?;
+        println!("Capture saved: {}", manifest.display());
+    }
+    if let Some(manager) = incident_capture.as_mut() {
+        if let Some(manifest) = manager.finalize_active()? {
+            println!("Incident capture saved: {}", manifest.display());
+        }
+        for manifest in manager.take_completed_manifests() {
+            println!("Incident capture saved: {}", manifest.display());
+        }
+    }
+    if let Some(scorer) = replay_scorer.as_ref() {
+        let summary = scorer.finalize();
+        println!(
+            "Replay score: total_frames={} outputs={} accepted={} held={} stale={} suppressed={} mean_abs_error_deg={} speech_weighted_mean_abs_error_deg={} mean_geometry_pull_deg={} mean_jitter_deg={}",
+            summary.total_frames,
+            summary.output_frames,
+            summary.accepted_frames,
+            summary.held_frames,
+            summary.stale_frames,
+            summary.suppressed_frames,
+            summary
+                .mean_abs_error_deg
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "n/a".to_string()),
+            summary
+                .speech_weighted_mean_abs_error_deg
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "n/a".to_string()),
+            summary
+                .mean_geometry_pull_deg
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "n/a".to_string()),
+            summary
+                .mean_jitter_deg
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "n/a".to_string()),
+        );
+        if let Some(path) = args.replay_score_file.as_deref() {
+            if let Some(parent) = Path::new(path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            let file = File::create(path)?;
+            serde_json::to_writer_pretty(BufWriter::new(file), &summary)?;
+            println!("Replay score JSON: {}", path);
+        }
     }
 
     println!("\nStopped.");
@@ -4325,6 +4998,8 @@ mod tests {
                     output_deg: Some(12.0),
                     confidence: 0.5,
                     beam_score: 0.33,
+                    geometry_pull_deg: Some(1.0),
+                    secondary_gap_deg: Some(44.0),
                     best_err: Some(0.1),
                     second_err: Some(0.3),
                     valid_pairs: 7,
@@ -4344,9 +5019,9 @@ mod tests {
         let row = lines.next().expect("data row");
         assert_eq!(
             header,
-            "timestamp_ms,rms,raw_doa_deg,geometry_doa_deg,secondary_doa_deg,smoothed_doa_deg,confidence,beam_score,best_err,second_err,valid_pairs,status,reason,jump_deg,rms_ratio,stale_frames,room_profile,lag_mode,preset,sector"
+            "timestamp_ms,rms,raw_doa_deg,geometry_doa_deg,secondary_doa_deg,smoothed_doa_deg,confidence,beam_score,geometry_pull_deg,secondary_gap_deg,best_err,second_err,valid_pairs,status,reason,jump_deg,rms_ratio,stale_frames,room_profile,lag_mode,preset,sector"
         );
-        assert!(row.contains("123,0.250000,15.000000,14.000000,-32.000000,12.000000,0.500000,0.330000,0.100000,0.300000,7,accepted,accepted_onset_jump,38.000000,1.200000,0,small,gcc-phat,uma16,front"));
+        assert!(row.contains("123,0.250000,15.000000,14.000000,-32.000000,12.000000,0.500000,0.330000,1.000000,44.000000,0.100000,0.300000,7,accepted,accepted_onset_jump,38.000000,1.200000,0,small,gcc-phat,uma16,front"));
 
         let _ = fs::remove_file(path);
     }

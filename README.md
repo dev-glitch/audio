@@ -90,11 +90,12 @@ This repo includes:
 Spatial support is intentionally simple and fast:
 - DoA estimation supports `xcorr` and `gcc-phat` pairwise lag backends; the default runtime path uses band-limited GCC-PHAT for better small-room robustness.
 - GCC-PHAT DoA can also vote across multiple sub-bands, which helps when one frequency region is more reflection-heavy than the others.
-- DoA is selected by a coarse/fine grid search with a pair-consensus refinement step that drops inconsistent channel pairs, which helps in reflective small rooms.
-- DoA output is confidence-gated; low-RMS or ambiguous frames keep the last accepted angle briefly and then suppress DoA instead of printing unstable values.
+- DoA is selected by a coarse/fine grid search with pair-consensus refinement, plus alternate-candidate tracking when the angle landscape is ambiguous.
+- The multi-beam path now refines geometric DoA with beam-level recognition evidence, biased toward speech-like beams first and meaningful non-speech fallback second.
+- DoA output is confidence-gated; low-RMS or ambiguous frames keep the last accepted angle and eventually mark it `stale` instead of dropping to a random replacement.
 - Large one-frame DoA jumps now need either stronger confidence, a fresh onset, or a repeat confirmation frame before replacing the previous direction.
 - `--doa-room-profile small|default|open` applies bundled reflection-tuning presets; explicit `--doa-*` tuning flags still override the profile when you need to fine-tune.
-- Optional `--spatial-calibration path/to/calibration.json` applies fixed per-channel gain and delay correction before DoA/beamforming.
+- Optional `--spatial-calibration path/to/calibration.json` now applies fixed per-channel gain and delay correction to the live planar channels before DoA/beamforming.
 - Beamforming is classic delay-and-sum (fractional delays via linear interpolation).
 - Microphone geometry selection:
   - `--mic-preset auto` (default): uses UMA-16 geometry when the selected input device name looks like UMA-16/miniDSP, otherwise uses a generic default geometry
@@ -183,7 +184,10 @@ cd yamnet-rust && cargo run --release -- \
   --input-device "uma" \
   --spatial-channels 16 \
   --capture-prefix /tmp/room_debug \
-  --capture-sec 12
+  --capture-sec 12 \
+  --capture-label voice_front_30deg \
+  --capture-known-angle-deg 30 \
+  --capture-notes "stomach-height handheld, speaker at 30 deg"
 ```
 
 ### Replay a captured session offline
@@ -195,6 +199,31 @@ cd yamnet-rust && cargo run --release -- \
   --replay-capture /tmp/room_debug_manifest.json \
   --doa-log-file /tmp/replay_doa.csv \
   --recognition-log-file /tmp/replay_recognition.csv
+```
+
+### Score a replay against a known azimuth
+```bash
+cd yamnet-rust && cargo run --release -- \
+  --model ../yamnet_with_embeddings.onnx \
+  --class-map ../yamnet_class_map.csv \
+  --spatial-channels 16 \
+  --replay-capture /tmp/room_debug_manifest.json \
+  --replay-known-angle-deg 30 \
+  --replay-score-file /tmp/replay_score.json
+```
+
+### Sweep a compact DoA tuning matrix over one replay
+```bash
+bash yamnet-rust/tools/replay_score_sweep.sh \
+  --capture /tmp/room_debug_manifest.json \
+  --out-dir /tmp/replay_sweep
+```
+
+### Score a directory of labeled captures
+```bash
+bash yamnet-rust/tools/score_capture_dir.sh \
+  --captures /tmp/known_angle_sessions \
+  --out-dir /tmp/capture_scores
 ```
 
 ### Estimate a spatial calibration artifact from a captured session
@@ -257,7 +286,6 @@ The helper prints per-channel RMS/peak plus pairwise lag/correlation each round,
 - `--startup-silence-rms R`: startup minimum RMS threshold.
 - `--detection-profile fast|balanced|accurate`: bundled speed vs responsiveness presets (`balanced` keeps the historical defaults).
 - `--audio-profile clean|default|noisy`: bundled preprocessing presets for quieter vs noisier environments.
-- `--adaptive-detection-profile on|off`: let the runtime shift between `fast`, `balanced`, and `accurate` on the fly based on activity and overload.
 - `--hop-sec 0.48`: inference cadence (lower = more frequent updates, higher CPU).
 - `--min-rms 0.0`: minimum RMS required to run inference (set `0` to always run).
 - `--smooth-window`: score moving-average window.
@@ -271,7 +299,15 @@ The helper prints per-channel RMS/peak plus pairwise lag/correlation each round,
 - `--idle-active-hold-frames N`: keep full-rate mono inference for `N` inference frames after recent activity.
 - `--capture-prefix /tmp/session`: record a one-shot live session to `/tmp/session_manifest.json` + raw float32 files.
 - `--capture-sec S`: seconds of live audio to record when `--capture-prefix` is active.
+- `--capture-label text`: optional label stored in one-shot capture manifests.
+- `--capture-notes text`: optional notes stored in one-shot capture manifests.
+- `--capture-known-angle-deg D`: optional known azimuth stored in one-shot capture manifests for later replay scoring.
+- `--incident-capture on|off`: keep rolling pre-roll buffers and auto-save incident captures during live runs (`on` by default, replay runs ignore it).
+- `--incident-capture-dir path/to/incidents`: directory used for auto-saved incident captures.
+- `--incident-preroll-sec S`, `--incident-postroll-sec S`, `--incident-cooldown-sec S`: tune incident capture windows and trigger spacing.
 - `--replay-capture /tmp/session_manifest.json`: replay a captured session instead of opening a microphone.
+- `--replay-known-angle-deg D`: attach a known source azimuth to a replay run so the scorer can rank DoA changes offline.
+- `--replay-score-file /tmp/replay_score.json`: write replay scoring summary JSON for later comparison/sweeps.
 - `--recognition-log-file /tmp/recognition.csv`: write per-frame recognition diagnostics including shown labels, suppressed labels, and custom-head raw vs smoothed scores.
 - `--spatial-channels N`: enable spatial processing using the first `N` input channels (set `1` to disable).
 - `--spatial-channel-map i0,i1,...`: optional channel reordering for spatial processing (maps `geometry_ch -> captured_ch`).
@@ -288,11 +324,11 @@ The helper prints per-channel RMS/peak plus pairwise lag/correlation each round,
 - `--doa-inlier-threshold-samples S`: pair-consensus tolerance during DoA refinement.
 - `--doa-robust-err-scale-samples S`: robust loss scale for the DoA angle search.
 - `--doa-smooth-alpha A`: DoA EMA smoothing on the unit circle (`0` disables, `0.8` stable, `0.95` very stable).
-- `--doa-hold-frames N`: keep the last accepted DoA visible for `N` rejected frames.
+- `--doa-hold-frames N`: keep the last accepted DoA in `held` state for `N` rejected frames before switching the status to `stale` while preserving the last angle.
 - `--doa-jump-guard-deg D`: guard against sudden weak-confidence angle jumps.
 - `--doa-jump-confirm-frames N`: frames needed to confirm a guarded jump.
 - `--doa-onset-rms-ratio R`: allow guarded jumps through on fresh onsets when RMS rises quickly (`<= 0` disables).
-- `--doa-log-file /tmp/doa.csv`: write per-frame DoA diagnostics (`timestamp_ms,rms,raw_doa_deg,smoothed_doa_deg,confidence,best_err,second_err,valid_pairs,status,reason,jump_deg,rms_ratio,room_profile,lag_mode,preset,sector`).
+- `--doa-log-file /tmp/doa.csv`: write per-frame DoA diagnostics (`timestamp_ms,rms,raw_doa_deg,geometry_doa_deg,secondary_doa_deg,smoothed_doa_deg,confidence,beam_score,geometry_pull_deg,secondary_gap_deg,best_err,second_err,valid_pairs,status,reason,jump_deg,rms_ratio,stale_frames,room_profile,lag_mode,preset,sector`).
 - `--spatial-calibration path/to/calibration.json`: apply saved per-channel gain/delay correction before DoA + beamforming.
 - `--num-beams`: number of steered beams to infer and fuse (effective beams is `1` when spatial is disabled).
 - `--beam-fusion max|max2mean|mean`: beam fusion strategy before smoothing/hysteresis.
@@ -337,6 +373,10 @@ Use those values to tune for Orange Pi:
 - `--detection-profile fast` is the simplest low-effort speed pass for mono ONNX runs; it increases hop size, trims smoothing, and enables adaptive idle skipping.
 - `--detection-profile accurate --audio-profile noisy` is a good starting point when you care more about recall/stability than CPU.
 - Use `--capture-prefix` during live experiments so you can replay the same failure case offline while tuning DoA, calibration, and thresholds.
+- Leave incident capture enabled during development runs so speech-like onsets, stale transitions, and geometry-vs-beam disagreements automatically leave a replayable artifact under `--incident-capture-dir`.
+- When debugging direction, pair `--capture-prefix` with `--doa-log-file` so each replay shows whether the runtime stayed `fresh`, `held`, or `stale`, what the alternate candidate was, and how much beam-level speech evidence supported the chosen angle.
+- Prefer storing `--capture-known-angle-deg` in controlled test captures so later replays and sweep scripts can resolve the ground-truth angle automatically.
+- Use `--replay-known-angle-deg` plus `--replay-score-file` when you need to override or add a measured test angle manually.
 
 Offline speed-pass (no microphone required):
 ```bash
@@ -370,6 +410,8 @@ Helper scripts:
 - `yamnet-rust/tools/compare_backends.sh`: runs ONNX vs RKNN and prints stage timing summaries (requires RKNN build/runtime on-device).
 - `yamnet-rust/tools/benchmark_modes.sh`: runs baseline/batched/pipeline mode matrix and prints compact summaries.
 - `yamnet-rust/tools/doa_fixed_source_check.sh`: runs `uma16` vs `uma16-mirrored` fixed-source captures and recommends a preset/offset from the DoA CSV logs.
+- `yamnet-rust/tools/replay_score_sweep.sh`: sweeps a compact DoA tuning matrix over a replay capture and writes per-run score JSON plus summaries.
+- `yamnet-rust/tools/score_capture_dir.sh`: batch-scores a directory of replay manifests, using each manifest's `known_angle_deg` when present.
 - `yamnet-rust/tools/simulated_speed_pass.sh`: offline speed-pass matrix with synthetic delay scenarios.
 - `yamnet-rust/tools/run_anywhere.sh`: run the release binary from any working directory with sane defaults.
 - `yamnet-rust/docs/orangepi_validation.md`: reproducible validation checklist and test matrix.
