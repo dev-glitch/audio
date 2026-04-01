@@ -3297,12 +3297,15 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     let mut backend_fallbacks = 0u64;
     let mut mono_pipeline_submit_drops = 0u64;
     let mut mono_pipeline_invalid_results = 0u64;
+    let mut mono_pipeline_stale_results = 0u64;
     let mut adaptive_idle_skips = 0u64;
     let mut beam_batch_disable_logged = false;
     #[allow(unused_mut, unused_variables)]
     let mut consecutive_rknn_failures = 0u32;
     let mut last_inference_error_log = Instant::now() - Duration::from_secs(60);
+    let mut last_pipeline_stale_log = Instant::now() - Duration::from_secs(60);
     let mut last_successful_inference = Instant::now();
+    let mut last_pipeline_result_frame_id: Option<u64> = None;
     let mut missing_embeddings_once = false;
     let mut doa_tracker = DoaTracker::with_config(
         args.doa_smooth_alpha,
@@ -3382,8 +3385,6 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 println!("Incident capture saved: {}", manifest.display());
             }
         }
-        frame_counter += 1;
-
         let now = Instant::now();
         let available = audio_ring.len();
         if replay_capture
@@ -3410,10 +3411,11 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 || backend_fallbacks > 0
                 || mono_pipeline_submit_drops > 0
                 || mono_pipeline_invalid_results > 0
+                || mono_pipeline_stale_results > 0
                 || adaptive_idle_skips > 0
             {
                 eprintln!(
-                    "Runtime stats: dropped_mono={} dropped_interleaved={} onnx_failures={} rknn_failures={} fallbacks={} pipeline_submit_drops={} pipeline_invalid_results={} adaptive_idle_skips={} last_success_age={:.1}s",
+                    "Runtime stats: dropped_mono={} dropped_interleaved={} onnx_failures={} rknn_failures={} fallbacks={} pipeline_submit_drops={} pipeline_invalid_results={} pipeline_stale_results={} adaptive_idle_skips={} last_success_age={:.1}s",
                     dropped_mono,
                     dropped_interleaved,
                     onnx_inference_failures,
@@ -3421,6 +3423,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     backend_fallbacks,
                     mono_pipeline_submit_drops,
                     mono_pipeline_invalid_results,
+                    mono_pipeline_stale_results,
                     adaptive_idle_skips,
                     now.duration_since(last_successful_inference).as_secs_f32(),
                 );
@@ -3451,6 +3454,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         }
 
         if available >= device_chunk && now >= next_process {
+            frame_counter = frame_counter.saturating_add(1);
             let frame_start = now;
             let frame_timestamp_ms = frame_start.duration_since(run_start).as_millis();
             // Zero-copy path: borrow directly from ring buffer when contiguous.
@@ -3468,6 +3472,10 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
             // Validate RMS is finite before processing
             if !rms.is_finite() {
                 eprintln!("Warning: Invalid RMS value detected, skipping frame");
+                next_process += chunk_duration;
+                while next_process <= now {
+                    next_process += chunk_duration;
+                }
                 continue;
             }
 
@@ -4137,17 +4145,35 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                 newest = Some(result);
                             }
                             if let Some(result) = newest {
-                                total_fft_time += result.fft_time;
-                                total_inference_time += result.inference_time;
-                                if result.scores.len() == YAMNET_CLASS_COUNT {
-                                    fuse_prediction(
-                                        None,
-                                        &result.scores,
-                                        result.embeddings.as_deref(),
-                                    );
+                                let stale_pipeline_result = last_pipeline_result_frame_id
+                                    .is_some_and(|last| result.frame_id <= last)
+                                    || frame_counter.saturating_sub(result.frame_id) > 1;
+                                if stale_pipeline_result {
+                                    mono_pipeline_stale_results =
+                                        mono_pipeline_stale_results.saturating_add(1);
+                                    if Instant::now().duration_since(last_pipeline_stale_log)
+                                        >= Duration::from_secs(5)
+                                    {
+                                        eprintln!(
+                                            "Pipeline lag warning: dropping stale result frame_id={} current_frame_id={}",
+                                            result.frame_id, frame_counter
+                                        );
+                                        last_pipeline_stale_log = Instant::now();
+                                    }
                                 } else {
-                                    mono_pipeline_invalid_results =
-                                        mono_pipeline_invalid_results.saturating_add(1);
+                                    last_pipeline_result_frame_id = Some(result.frame_id);
+                                    total_fft_time += result.fft_time;
+                                    total_inference_time += result.inference_time;
+                                    if result.scores.len() == YAMNET_CLASS_COUNT {
+                                        fuse_prediction(
+                                            None,
+                                            &result.scores,
+                                            result.embeddings.as_deref(),
+                                        );
+                                    } else {
+                                        mono_pipeline_invalid_results =
+                                            mono_pipeline_invalid_results.saturating_add(1);
+                                    }
                                 }
                             }
                         } else {

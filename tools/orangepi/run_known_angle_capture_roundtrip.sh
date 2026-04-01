@@ -575,6 +575,27 @@ if [[ "${pull_enabled}" == "on" ]]; then
       "${local_work_root}/"
   fi
   local_known_angle_json="${local_work_dir}/known_angle_capture_latest.json"
+  if [[ -d "${local_captures_dir}" ]]; then
+    python3 - "${local_captures_dir}" <<'PY'
+import json
+import pathlib
+import sys
+
+captures_dir = pathlib.Path(sys.argv[1])
+for manifest_path in captures_dir.rglob("*_manifest.json"):
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    mono_name = pathlib.Path(data["mono_path"]).name
+    data["mono_path"] = str(manifest_path.parent / mono_name)
+    interleaved_path = data.get("interleaved_path")
+    if interleaved_path:
+        inter_name = pathlib.Path(interleaved_path).name
+        data["interleaved_path"] = str(manifest_path.parent / inter_name)
+    manifest_path.write_text(
+        json.dumps(data, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+PY
+  fi
   if [[ -f "${local_known_angle_json}" ]]; then
     python3 - "${local_known_angle_json}" "${local_captures_dir}" <<'PY'
 import json
