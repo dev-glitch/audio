@@ -1,0 +1,17 @@
+ext.jpg=mviewer_cx
+
+ext.jpeg=mviewer_cx
+
+ext.bmp=mviewer_cx
+
+ext.dib=mviewer_cx
+
+ext.png=mviewer_cx
+ext.pdf=nPDF
+ext.xps=nPDF
+ext.cbz=nPDF
+ext.xml=nPDF
+ext.xhtml=nPDF
+ext.html=nPDF
+ext.htm=nPDF
+ext.epub=nPDF

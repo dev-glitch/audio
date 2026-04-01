@@ -571,10 +571,7 @@ fn pick_input_device_auto(
         .context("No input device available")
 }
 
-fn maybe_take_better<T>(
-    candidate: (u8, u16, T),
-    slot: &mut Option<(u8, u16, T)>,
-) {
+fn maybe_take_better<T>(candidate: (u8, u16, T), slot: &mut Option<(u8, u16, T)>) {
     let replace = match slot.as_ref() {
         None => true,
         Some((meets, score, _)) => (candidate.0, candidate.1) > (*meets, *score),

@@ -109,7 +109,6 @@ impl FeatureExtractor {
             if end > self.padded_waveform.len() {
                 break;
             }
-
             let src_slice = &self.padded_waveform[start..start + WIN_LENGTH];
             for (j, dst) in self.fft_input[..WIN_LENGTH].iter_mut().enumerate() {
                 *dst = src_slice[j] * self.window[j];

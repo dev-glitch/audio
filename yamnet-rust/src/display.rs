@@ -10,6 +10,14 @@ pub struct CustomHeadView<'a> {
     pub active: bool,
 }
 
+pub struct DoaView<'a> {
+    pub output_deg: f32,
+    pub status: &'a str,
+    pub confidence: f32,
+    pub secondary_deg: Option<f32>,
+    pub beam_score: Option<f32>,
+}
+
 pub struct Display {
     term: Term,
     output_buf: String,
@@ -53,7 +61,7 @@ impl Display {
         top_k: &[(usize, f32)],
         rms: f32,
         custom_heads: &[CustomHeadView<'_>],
-        doa_deg: Option<f32>,
+        doa: Option<DoaView<'_>>,
     ) -> Result<()> {
         let timestamp = Local::now().format("%H:%M:%S");
         self.output_buf.clear();
@@ -113,12 +121,19 @@ impl Display {
 
         if !self.output_buf.is_empty() {
             self.full_buf.clear();
-            if let Some(doa) = doa_deg {
+            if let Some(doa) = doa {
                 let _ = write!(
                     self.full_buf,
-                    "\n[{}] (RMS: {:.4}, DoA: {:.1}deg)\n",
-                    timestamp, rms, doa
+                    "\n[{}] (RMS: {:.4}, DoA: {:.1}deg, {}, conf: {:.2}",
+                    timestamp, rms, doa.output_deg, doa.status, doa.confidence
                 );
+                if let Some(secondary_deg) = doa.secondary_deg {
+                    let _ = write!(self.full_buf, ", alt: {:.1}deg", secondary_deg);
+                }
+                if let Some(beam_score) = doa.beam_score {
+                    let _ = write!(self.full_buf, ", beam: {:.2}", beam_score);
+                }
+                self.full_buf.push_str(")\n");
             } else {
                 let _ = write!(self.full_buf, "\n[{}] (RMS: {:.4})\n", timestamp, rms);
             }

@@ -1,4 +1,5 @@
 pub mod audio_capture;
+pub mod capture_dump;
 pub mod classifier;
 pub mod custom_head;
 pub mod display;
@@ -14,6 +15,7 @@ pub mod ring_buffer;
 #[cfg(feature = "rknn")]
 pub mod rknn_runtime;
 pub mod spatial;
+pub mod spatial_calibration;
 pub mod temporal;
 
 // Audio Configuration

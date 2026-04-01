@@ -17,6 +17,9 @@ This repo includes:
 - Ring-buffer based audio ingestion with queue overflow accounting.
 - Callback buffer pooling for audio capture queues to reduce allocation churn.
 - Pooled mono pipeline buffers (waveform/spectrogram/scores/embeddings) to reduce per-frame heap churn in async mode.
+- Bundled `--detection-profile fast|balanced|accurate` presets for one-flag speed vs responsiveness tuning.
+- Adaptive idle skipping in mono ONNX mode (enabled by the `fast` detection profile) to save CPU between inactive frames without stretching active detections.
+- Built-in one-shot capture/replay flow for collecting short real-room sessions and rerunning them offline later.
 - Release profile tuned for runtime (`opt-level=3`, fat LTO, single codegen unit, strip symbols, abort-on-panic).
 - Fast resampling path:
   - Identity path when device is already at 16 kHz.
@@ -29,6 +32,7 @@ This repo includes:
 - DC offset removal per chunk before spectrogram generation.
 - Adaptive mel-band noise floor tracking on low-RMS frames.
 - Mild spectral subtraction (`--noise-reduction`) before log compression.
+- Bundled `--audio-profile clean|default|noisy` presets so preprocessing can be biased toward quiet rooms or noisier backgrounds without retraining.
 - Temporal smoothing (`MovingAverage`) over class scores.
 - Hysteresis latching (`on/off` thresholds) for stable event state.
 - Configurable inference hop (`--hop-sec`, default `0.48`) for overlapped YAMNet-style updates.
@@ -84,9 +88,13 @@ This repo includes:
 ## Spatial/DoA Notes
 
 Spatial support is intentionally simple and fast:
-- DoA estimation uses normalized cross-correlation lag estimation (TDOA) over a capped window for speed.
-- DoA is selected by a coarse grid search (default 4 deg step).
+- DoA estimation supports `xcorr` and `gcc-phat` pairwise lag backends; the default runtime path uses band-limited GCC-PHAT for better small-room robustness.
+- GCC-PHAT DoA can also vote across multiple sub-bands, which helps when one frequency region is more reflection-heavy than the others.
+- DoA is selected by a coarse/fine grid search with a pair-consensus refinement step that drops inconsistent channel pairs, which helps in reflective small rooms.
 - DoA output is confidence-gated; low-RMS or ambiguous frames keep the last accepted angle briefly and then suppress DoA instead of printing unstable values.
+- Large one-frame DoA jumps now need either stronger confidence, a fresh onset, or a repeat confirmation frame before replacing the previous direction.
+- `--doa-room-profile small|default|open` applies bundled reflection-tuning presets; explicit `--doa-*` tuning flags still override the profile when you need to fine-tune.
+- Optional `--spatial-calibration path/to/calibration.json` applies fixed per-channel gain and delay correction before DoA/beamforming.
 - Beamforming is classic delay-and-sum (fractional delays via linear interpolation).
 - Microphone geometry selection:
   - `--mic-preset auto` (default): uses UMA-16 geometry when the selected input device name looks like UMA-16/miniDSP, otherwise uses a generic default geometry
@@ -94,6 +102,7 @@ Spatial support is intentionally simple and fast:
   - `--mic-preset square4`: forces a 4-channel square geometry (~5cm spacing)
   - `--mic-preset default`: generic fallback (square for 4ch, circle placeholder for Nch)
 - `--doa-sector front` restricts the search to `[-90, 90]` and is useful for fixed-source calibration runs.
+- `--doa-gcc-min-hz` / `--doa-gcc-max-hz` let you narrow GCC-PHAT toward the direct-path-heavy band if your room is especially echoey.
 
 This is not a full source separation system. In crowded/noisy environments, it will:
 - give you a useful dominant direction estimate (primary DoA),
@@ -166,6 +175,37 @@ cd yamnet-rust && python3 tools/max7219_bridge_permute.py \
 /absolute/path/to/yamnet/yamnet-rust/tools/run_anywhere.sh --hop-sec 0.48
 ```
 
+### Capture a short room session for later replay
+```bash
+cd yamnet-rust && cargo run --release -- \
+  --model ../yamnet_with_embeddings.onnx \
+  --class-map ../yamnet_class_map.csv \
+  --input-device "uma" \
+  --spatial-channels 16 \
+  --capture-prefix /tmp/room_debug \
+  --capture-sec 12
+```
+
+### Replay a captured session offline
+```bash
+cd yamnet-rust && cargo run --release -- \
+  --model ../yamnet_with_embeddings.onnx \
+  --class-map ../yamnet_class_map.csv \
+  --spatial-channels 16 \
+  --replay-capture /tmp/room_debug_manifest.json \
+  --doa-log-file /tmp/replay_doa.csv \
+  --recognition-log-file /tmp/replay_recognition.csv
+```
+
+### Estimate a spatial calibration artifact from a captured session
+```bash
+cd yamnet-rust && cargo run --release --bin spatial_calibrate_capture -- \
+  --capture /tmp/room_debug_manifest.json \
+  --output configs/spatial_calibration_latest.json \
+  --mic-preset uma16 \
+  --source-angle-deg 0
+```
+
 ### Fixed-Source DoA Calibration Check
 Keep a metronome or click track near the charging-port / USB side of the array and run:
 ```bash
@@ -174,6 +214,33 @@ tools/doa_fixed_source_check.sh
 ```
 
 The script runs both `uma16` and `uma16-mirrored`, writes per-frame DoA CSV logs, and emits a `recommended_runtime_args.txt` file with the preferred preset and `--doa-offset-deg` if the fixed-source cluster is stable enough.
+The summary now also includes DoA `status` counts and the top reject reasons so you can tell whether instability is coming from low confidence, jump guarding, low RMS, or insufficient valid pairs.
+
+### Channel-to-Mic Mapping Helper (Tap Correlation)
+Use this when you need to map physical mic positions to captured channel indices.
+
+List devices:
+```bash
+cd yamnet-rust
+cargo run --release --bin channel_corr_helper -- --list-input-devices
+```
+
+Run a UMA-16 mapping session (rounds prompt in order: `mic1`, `mic2`, ... `mic16`):
+```bash
+cd yamnet-rust
+cargo run --release --bin channel_corr_helper -- \
+  --input-device "uma" \
+  --channels 16 \
+  --rounds 16 \
+  --sample-sec 1.2 \
+  --countdown-sec 2.0 \
+  --inter-round-sec 3.0 \
+  --max-lag 64 \
+  --enforce-one-to-one true \
+  --output-file configs/channel_map_latest.json
+```
+
+The helper prints per-channel RMS/peak plus pairwise lag/correlation each round, emits both strongest-per-round and final one-to-one mapping, and saves a JSON artifact with label-to-channel mapping.
 
 ## Key CLI Flags
 
@@ -188,6 +255,9 @@ The script runs both `uma16` and `uma16-mirrored`, writes per-frame DoA CSV logs
 - `--lenient-startup`: allow startup fallbacks instead of fail-fast checks.
 - `--startup-silence-sec S`: startup RMS validation window (`0` disables).
 - `--startup-silence-rms R`: startup minimum RMS threshold.
+- `--detection-profile fast|balanced|accurate`: bundled speed vs responsiveness presets (`balanced` keeps the historical defaults).
+- `--audio-profile clean|default|noisy`: bundled preprocessing presets for quieter vs noisier environments.
+- `--adaptive-detection-profile on|off`: let the runtime shift between `fast`, `balanced`, and `accurate` on the fly based on activity and overload.
 - `--hop-sec 0.48`: inference cadence (lower = more frequent updates, higher CPU).
 - `--min-rms 0.0`: minimum RMS required to run inference (set `0` to always run).
 - `--smooth-window`: score moving-average window.
@@ -196,16 +266,34 @@ The script runs both `uma16` and `uma16-mirrored`, writes per-frame DoA CSV logs
 - `--custom-head-threshold-source global|artifact`: choose global thresholds or artifact thresholds with fallback.
 - `--custom-head-calibration off|artifact`: apply artifact Platt calibration or disable it at runtime.
 - `--noise-alpha`, `--noise-reduction`, `--noise-update-rms`: preprocessing behavior.
+- `--idle-hop-multiplier N`: in mono ONNX mode, run inference every `N`th eligible idle hop (`1` disables idle skipping).
+- `--idle-onset-rms-ratio R`: disable idle skipping immediately on a fresh RMS rise.
+- `--idle-active-hold-frames N`: keep full-rate mono inference for `N` inference frames after recent activity.
+- `--capture-prefix /tmp/session`: record a one-shot live session to `/tmp/session_manifest.json` + raw float32 files.
+- `--capture-sec S`: seconds of live audio to record when `--capture-prefix` is active.
+- `--replay-capture /tmp/session_manifest.json`: replay a captured session instead of opening a microphone.
+- `--recognition-log-file /tmp/recognition.csv`: write per-frame recognition diagnostics including shown labels, suppressed labels, and custom-head raw vs smoothed scores.
 - `--spatial-channels N`: enable spatial processing using the first `N` input channels (set `1` to disable).
 - `--spatial-channel-map i0,i1,...`: optional channel reordering for spatial processing (maps `geometry_ch -> captured_ch`).
 - `--mic-preset auto|default|uma16|uma16-mirrored|square4`: microphone geometry preset for DoA/beamforming.
 - `--doa-sector full|front`: full-circle or front-hemisphere DoA search.
+- `--doa-room-profile small|default|open`: bundled reflection-tuning presets for tight rooms vs more open spaces.
+- `--doa-lag-mode xcorr|gcc-phat`: pairwise lag backend for spatial DoA.
+- `--doa-band-voting on|off`: enable/disable multi-band GCC-PHAT voting.
+- `--doa-band-count N`: number of GCC-PHAT sub-bands used when band voting is enabled.
+- `--doa-gcc-min-hz H`, `--doa-gcc-max-hz H`: band-limit GCC-PHAT lag estimation.
 - `--doa-offset-deg D`: rotate DoA before display/output (aligns "forward" with your mount orientation).
 - `--doa-min-rms R`: minimum RMS required before accepting a new DoA update.
 - `--doa-min-confidence C`: minimum pair/search confidence required before accepting a new DoA update.
+- `--doa-inlier-threshold-samples S`: pair-consensus tolerance during DoA refinement.
+- `--doa-robust-err-scale-samples S`: robust loss scale for the DoA angle search.
 - `--doa-smooth-alpha A`: DoA EMA smoothing on the unit circle (`0` disables, `0.8` stable, `0.95` very stable).
 - `--doa-hold-frames N`: keep the last accepted DoA visible for `N` rejected frames.
-- `--doa-log-file /tmp/doa.csv`: write per-frame DoA diagnostics (`timestamp_ms,rms,raw_doa_deg,smoothed_doa_deg,confidence,best_err,second_err,valid_pairs,preset,sector`).
+- `--doa-jump-guard-deg D`: guard against sudden weak-confidence angle jumps.
+- `--doa-jump-confirm-frames N`: frames needed to confirm a guarded jump.
+- `--doa-onset-rms-ratio R`: allow guarded jumps through on fresh onsets when RMS rises quickly (`<= 0` disables).
+- `--doa-log-file /tmp/doa.csv`: write per-frame DoA diagnostics (`timestamp_ms,rms,raw_doa_deg,smoothed_doa_deg,confidence,best_err,second_err,valid_pairs,status,reason,jump_deg,rms_ratio,room_profile,lag_mode,preset,sector`).
+- `--spatial-calibration path/to/calibration.json`: apply saved per-channel gain/delay correction before DoA + beamforming.
 - `--num-beams`: number of steered beams to infer and fuse (effective beams is `1` when spatial is disabled).
 - `--beam-fusion max|max2mean|mean`: beam fusion strategy before smoothing/hysteresis.
 - `--beam-batch on|off`: ONNX-only beam batching (multi-beam path); auto-disables on runtime/model incompatibility.
@@ -246,6 +334,9 @@ Use those values to tune for Orange Pi:
 - Increase `--hop-sec` to lower CPU load.
 - Reduce `--smooth-window` to reduce trigger lag.
 - Tune `--ort-threads` to the smallest value that keeps up without queue drops.
+- `--detection-profile fast` is the simplest low-effort speed pass for mono ONNX runs; it increases hop size, trims smoothing, and enables adaptive idle skipping.
+- `--detection-profile accurate --audio-profile noisy` is a good starting point when you care more about recall/stability than CPU.
+- Use `--capture-prefix` during live experiments so you can replay the same failure case offline while tuning DoA, calibration, and thresholds.
 
 Offline speed-pass (no microphone required):
 ```bash

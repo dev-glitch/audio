@@ -36,3 +36,6 @@ target/
 # Local keys / credentials
 yamnet_deploy_key
 yamnet_deploy_key.pub
+
+# TI-Nspire transfer workspace
+ti-nspire-transfer/work/

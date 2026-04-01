@@ -106,6 +106,7 @@ import json
 import math
 import pathlib
 import sys
+from collections import Counter
 
 out_root = pathlib.Path(sys.argv[1])
 summary_path = out_root / "summary.txt"
@@ -145,10 +146,18 @@ def summarize(csv_path):
 
     accepted = []
     total_rows = 0
+    status_counts = Counter()
+    reject_reason_counts = Counter()
     with csv_path.open("r", encoding="utf-8", newline="") as handle:
         reader = csv.DictReader(handle)
         for row in reader:
             total_rows += 1
+            status = row.get("status", "")
+            reason = row.get("reason", "")
+            if status:
+                status_counts[status] += 1
+            if reason and status != "accepted":
+                reject_reason_counts[reason] += 1
             value = row.get("smoothed_doa_deg", "")
             if value:
                 accepted.append(float(value))
@@ -161,6 +170,8 @@ def summarize(csv_path):
             "mean_deg": None,
             "circ_std_deg": None,
             "p90_deg": None,
+            "status_counts": dict(status_counts),
+            "top_reject_reasons": reject_reason_counts.most_common(3),
             "error": None,
         }
 
@@ -180,6 +191,8 @@ def summarize(csv_path):
         "mean_deg": mean_deg,
         "circ_std_deg": circ_std_deg,
         "p90_deg": p90_deg,
+        "status_counts": dict(status_counts),
+        "top_reject_reasons": reject_reason_counts.most_common(3),
         "error": None,
     }
 
@@ -193,6 +206,9 @@ for preset in PRESETS:
     item = summaries[preset]
     summary_lines.append(f"{preset}:")
     summary_lines.append(f"  rows={item['rows']} valid_frames={item['valid_frames']}")
+    if item.get("status_counts"):
+        counts = ", ".join(f"{k}:{v}" for k, v in sorted(item["status_counts"].items()))
+        summary_lines.append(f"  statuses={counts}")
     if item.get("error"):
         summary_lines.append(f"  error={item['error']}")
     if item["valid_frames"] > 0:
@@ -201,6 +217,10 @@ for preset in PRESETS:
         )
     else:
         summary_lines.append("  no accepted DoA frames")
+    if item.get("top_reject_reasons"):
+        reasons = ", ".join(f"{name}:{count}" for name, count in item["top_reject_reasons"])
+        if reasons:
+            summary_lines.append(f"  top_reject_reasons={reasons}")
     summary_lines.append("")
 
 eligible = [

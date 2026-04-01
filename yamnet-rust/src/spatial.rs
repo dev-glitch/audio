@@ -1,8 +1,85 @@
 use crate::SAMPLE_RATE;
+use realfft::{num_complex::Complex32, ComplexToReal, RealFftPlanner, RealToComplex};
 use smallvec::SmallVec;
+use std::sync::Arc;
 
 const TDOA_CORR_MAX_SAMPLES: usize = 4096;
 const TDOA_CORR_STRIDE: usize = 2;
+const GCC_PHAT_FFT_LEN: usize = TDOA_CORR_MAX_SAMPLES;
+const TDOA_ROBUST_ERR_SCALE_SAMPLES: f32 = 0.85;
+const TDOA_INLIER_ERR_SAMPLES: f32 = 1.25;
+const GCC_PHAT_MIN_FREQ_HZ: f32 = 250.0;
+const GCC_PHAT_MAX_FREQ_HZ: f32 = 6000.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TdoaLagMode {
+    XCorr,
+    GccPhat,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SpatialDoaConfig {
+    pub lag_mode: TdoaLagMode,
+    pub gcc_phat_min_hz: f32,
+    pub gcc_phat_max_hz: f32,
+    pub robust_err_scale_samples: f32,
+    pub pair_inlier_threshold_samples: f32,
+    pub band_voting_enabled: bool,
+    pub band_count: usize,
+}
+
+impl Default for SpatialDoaConfig {
+    fn default() -> Self {
+        Self {
+            lag_mode: TdoaLagMode::GccPhat,
+            gcc_phat_min_hz: GCC_PHAT_MIN_FREQ_HZ,
+            gcc_phat_max_hz: GCC_PHAT_MAX_FREQ_HZ,
+            robust_err_scale_samples: TDOA_ROBUST_ERR_SCALE_SAMPLES,
+            pair_inlier_threshold_samples: TDOA_INLIER_ERR_SAMPLES,
+            band_voting_enabled: true,
+            band_count: 3,
+        }
+    }
+}
+
+impl SpatialDoaConfig {
+    fn sanitize(self, sample_rate: u32) -> Self {
+        let nyquist_hz = 0.5 * sample_rate.max(1) as f32;
+        let min_hz = if self.gcc_phat_min_hz.is_finite() {
+            self.gcc_phat_min_hz.max(0.0)
+        } else {
+            GCC_PHAT_MIN_FREQ_HZ
+        };
+        let max_hz = if self.gcc_phat_max_hz.is_finite() {
+            self.gcc_phat_max_hz
+        } else {
+            GCC_PHAT_MAX_FREQ_HZ
+        };
+        let mut band_low = min_hz.min(nyquist_hz);
+        let mut band_high = max_hz.min(nyquist_hz);
+        if band_high < band_low {
+            std::mem::swap(&mut band_low, &mut band_high);
+        }
+
+        Self {
+            lag_mode: self.lag_mode,
+            gcc_phat_min_hz: band_low,
+            gcc_phat_max_hz: band_high,
+            robust_err_scale_samples: if self.robust_err_scale_samples.is_finite() {
+                self.robust_err_scale_samples.max(0.1)
+            } else {
+                TDOA_ROBUST_ERR_SCALE_SAMPLES
+            },
+            pair_inlier_threshold_samples: if self.pair_inlier_threshold_samples.is_finite() {
+                self.pair_inlier_threshold_samples.max(0.25)
+            } else {
+                TDOA_INLIER_ERR_SAMPLES
+            },
+            band_voting_enabled: self.band_voting_enabled,
+            band_count: self.band_count.clamp(1, 4),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct MicPosition {
@@ -35,7 +112,10 @@ pub const LINEAR2_DEFAULT_SPACING_M: f32 = 0.114;
 #[derive(Clone, Copy, Debug)]
 pub struct DoaEstimate {
     pub raw_deg: f32,
+    pub geometry_deg: f32,
+    pub secondary_deg: Option<f32>,
     pub confidence: f32,
+    pub beam_score: f32,
     pub best_err: f32,
     pub second_err: f32,
     pub valid_pairs: usize,
@@ -45,7 +125,10 @@ impl DoaEstimate {
     fn invalid(raw_deg: f32) -> Self {
         Self {
             raw_deg: normalize_angle_deg(raw_deg),
+            geometry_deg: normalize_angle_deg(raw_deg),
+            secondary_deg: None,
             confidence: 0.0,
+            beam_score: 0.0,
             best_err: f32::INFINITY,
             second_err: f32::INFINITY,
             valid_pairs: 0,
@@ -65,11 +148,28 @@ impl MicPreset {
     }
 }
 
+pub fn mic_positions_for_preset(
+    preset: MicPreset,
+    channels: usize,
+    linear2_spacing_m: f32,
+) -> Vec<MicPosition> {
+    geometry_for_preset(preset, channels.max(1), linear2_spacing_m)
+}
+
 impl DoaSector {
     pub fn cli_name(self) -> &'static str {
         match self {
             DoaSector::Full => "full",
             DoaSector::Front => "front",
+        }
+    }
+}
+
+impl TdoaLagMode {
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            TdoaLagMode::XCorr => "xcorr",
+            TdoaLagMode::GccPhat => "gcc-phat",
         }
     }
 }
@@ -89,6 +189,7 @@ pub struct SpatialFilterScaffold {
     sound_speed_mps: f32,
     beam_span_deg: f32,
     doa_sector: DoaSector,
+    doa_config: SpatialDoaConfig,
     mic_positions: Vec<MicPosition>,
     beam_buffer: Vec<f32>,
     beam_delays: Vec<f32>,
@@ -97,6 +198,7 @@ pub struct SpatialFilterScaffold {
     pair_meta_sorted: Vec<PairMeta>,
     pair_lags: Vec<PairLag>,
     coarse_angle_grid_deg: Vec<f32>,
+    gcc_phat: GccPhatWorkspace,
 }
 
 impl SpatialFilterScaffold {
@@ -134,9 +236,35 @@ impl SpatialFilterScaffold {
         linear2_spacing_m: f32,
         doa_sector: DoaSector,
     ) -> Self {
+        Self::from_preset_with_doa_config(
+            num_beams,
+            sample_rate,
+            channels,
+            preset,
+            linear2_spacing_m,
+            doa_sector,
+            SpatialDoaConfig::default(),
+        )
+    }
+
+    pub fn from_preset_with_doa_config(
+        num_beams: usize,
+        sample_rate: u32,
+        channels: usize,
+        preset: MicPreset,
+        linear2_spacing_m: f32,
+        doa_sector: DoaSector,
+        doa_config: SpatialDoaConfig,
+    ) -> Self {
         let ch = channels.max(1);
         let mic_positions = geometry_for_preset(preset, ch, linear2_spacing_m);
-        Self::with_geometry_and_sector(num_beams, sample_rate, mic_positions, doa_sector)
+        Self::with_geometry_and_doa_config(
+            num_beams,
+            sample_rate,
+            mic_positions,
+            doa_sector,
+            doa_config,
+        )
     }
 
     pub fn with_geometry(
@@ -153,17 +281,36 @@ impl SpatialFilterScaffold {
         mic_positions: Vec<MicPosition>,
         doa_sector: DoaSector,
     ) -> Self {
+        Self::with_geometry_and_doa_config(
+            num_beams,
+            sample_rate,
+            mic_positions,
+            doa_sector,
+            SpatialDoaConfig::default(),
+        )
+    }
+
+    pub fn with_geometry_and_doa_config(
+        num_beams: usize,
+        sample_rate: u32,
+        mic_positions: Vec<MicPosition>,
+        doa_sector: DoaSector,
+        doa_config: SpatialDoaConfig,
+    ) -> Self {
         let n = num_beams.max(1);
         let delay_len = mic_positions.len().max(1);
         let pair_lag_capacity = delay_len.saturating_sub(1) * delay_len / 2;
         let beam_delay_capacity = n.saturating_mul(delay_len);
         let pair_meta_sorted = build_pair_meta_sorted(&mic_positions);
+        let sample_rate = sample_rate.max(1);
+        let doa_config = doa_config.sanitize(sample_rate);
         Self {
             num_beams: n,
-            sample_rate: sample_rate.max(1),
+            sample_rate,
             sound_speed_mps: 343.0,
             beam_span_deg: 60.0,
             doa_sector,
+            doa_config,
             mic_positions,
             beam_buffer: Vec::new(),
             beam_delays: Vec::with_capacity(beam_delay_capacity),
@@ -172,6 +319,7 @@ impl SpatialFilterScaffold {
             pair_meta_sorted,
             pair_lags: Vec::with_capacity(pair_lag_capacity),
             coarse_angle_grid_deg: build_angle_grid_deg_for_sector(8.0, doa_sector),
+            gcc_phat: GccPhatWorkspace::new(GCC_PHAT_FFT_LEN),
         }
     }
 
@@ -233,20 +381,29 @@ impl SpatialFilterScaffold {
             channels,
             used_channels,
             max_lag,
+            self.sample_rate,
             &self.pair_meta_sorted,
+            self.doa_config,
+            &mut self.gcc_phat,
         );
-        let primary_doa = estimate_doa_two_stage(
+        let primary_doa = estimate_doa_with_band_voting(
             self.sample_rate,
             self.sound_speed_mps,
             self.doa_sector,
             &self.mic_positions,
             &mut self.doa_delay_samples,
             &self.coarse_angle_grid_deg,
+            channels,
+            used_channels,
+            max_lag,
+            &self.pair_meta_sorted,
+            self.doa_config,
             &self.pair_lags,
+            &mut self.gcc_phat,
         );
 
         let beams = self.effective_beams();
-        self.precompute_beam_delays(primary_doa.raw_deg, beams, used_channels);
+        self.precompute_beam_delays(primary_doa, beams, used_channels);
         for beam_idx in 0..beams {
             let steer_deg = self.steer_angles_deg[beam_idx];
             self.delay_and_sum(channels, used_channels, frame_len, beam_idx);
@@ -292,7 +449,12 @@ impl SpatialFilterScaffold {
         }
     }
 
-    fn precompute_beam_delays(&mut self, primary_doa: f32, beams: usize, used_channels: usize) {
+    fn precompute_beam_delays(
+        &mut self,
+        doa_estimate: DoaEstimate,
+        beams: usize,
+        used_channels: usize,
+    ) {
         let required_angles = beams;
         let required_delays = beams.saturating_mul(used_channels);
 
@@ -308,17 +470,38 @@ impl SpatialFilterScaffold {
                 .reserve(required_delays - self.beam_delays.len());
         }
 
-        let fs = self.sample_rate as f32;
-        for beam_idx in 0..beams {
-            let steer_deg = if beams == 1 {
-                primary_doa
-            } else {
-                let mid = (beams - 1) as f32 * 0.5;
-                let step = self.beam_span_deg / (beams - 1) as f32;
-                normalize_angle_deg(primary_doa + (beam_idx as f32 - mid) * step)
-            };
-            self.steer_angles_deg.push(steer_deg);
+        let primary_doa = doa_estimate.raw_deg;
+        let secondary_doa = doa_estimate.secondary_deg.filter(|secondary| {
+            beams >= 4 && angle_distance_deg(primary_doa, *secondary) >= 24.0
+        });
+        if let Some(secondary) = secondary_doa {
+            let secondary_beams = (beams / 2).max(1);
+            let primary_beams = beams.saturating_sub(secondary_beams).max(1);
+            let per_cluster_span = (self.beam_span_deg * 0.55).clamp(18.0, 36.0);
+            push_beam_cluster_angles(
+                &mut self.steer_angles_deg,
+                primary_doa,
+                primary_beams,
+                per_cluster_span,
+            );
+            push_beam_cluster_angles(
+                &mut self.steer_angles_deg,
+                secondary,
+                secondary_beams,
+                per_cluster_span,
+            );
+            self.steer_angles_deg.truncate(beams);
+        } else {
+            push_beam_cluster_angles(
+                &mut self.steer_angles_deg,
+                primary_doa,
+                beams,
+                self.beam_span_deg,
+            );
+        }
 
+        let fs = self.sample_rate as f32;
+        for &steer_deg in self.steer_angles_deg.iter().take(beams) {
             let rad = steer_deg.to_radians();
             let dir_x = rad.cos();
             let dir_y = rad.sin();
@@ -327,6 +510,191 @@ impl SpatialFilterScaffold {
                 let tau = -(pos.x_m * dir_x + pos.y_m * dir_y) / self.sound_speed_mps;
                 self.beam_delays.push(tau * fs);
             }
+        }
+    }
+}
+
+fn push_beam_cluster_angles(out: &mut Vec<f32>, center_deg: f32, count: usize, span_deg: f32) {
+    let count = count.max(1);
+    if count == 1 {
+        out.push(normalize_angle_deg(center_deg));
+        return;
+    }
+
+    let mid = (count - 1) as f32 * 0.5;
+    let step = span_deg / (count - 1) as f32;
+    for idx in 0..count {
+        let steer_deg = normalize_angle_deg(center_deg + (idx as f32 - mid) * step);
+        out.push(steer_deg);
+    }
+}
+
+struct GccPhatWorkspace {
+    fft_len: usize,
+    rfft: Arc<dyn RealToComplex<f32>>,
+    irfft: Arc<dyn ComplexToReal<f32>>,
+    fft_input: Vec<f32>,
+    fft_output: Vec<Complex32>,
+    rfft_scratch: Vec<Complex32>,
+    cross_spectrum: Vec<Complex32>,
+    corr_output: Vec<f32>,
+    irfft_scratch: Vec<Complex32>,
+    channel_spectra: Vec<Complex32>,
+    window: Vec<f32>,
+}
+
+impl GccPhatWorkspace {
+    fn new(fft_len: usize) -> Self {
+        let fft_len = fft_len.max(128).next_power_of_two();
+        let mut planner = RealFftPlanner::<f32>::new();
+        let rfft = planner.plan_fft_forward(fft_len);
+        let irfft = planner.plan_fft_inverse(fft_len);
+        let fft_input = rfft.make_input_vec();
+        let fft_output = rfft.make_output_vec();
+        let rfft_scratch = rfft.make_scratch_vec();
+        let cross_spectrum = irfft.make_input_vec();
+        let corr_output = irfft.make_output_vec();
+        let irfft_scratch = irfft.make_scratch_vec();
+
+        Self {
+            fft_len,
+            rfft,
+            irfft,
+            fft_input,
+            fft_output,
+            rfft_scratch,
+            cross_spectrum,
+            corr_output,
+            irfft_scratch,
+            channel_spectra: Vec::new(),
+            window: hann_window(fft_len),
+        }
+    }
+
+    fn prepare_channel_spectra(&mut self, channels: &[&[f32]], used_channels: usize) {
+        let bins = self.fft_output.len();
+        self.channel_spectra
+            .resize(used_channels * bins, Complex32::default());
+        for ch_idx in 0..used_channels {
+            self.transform_channel(channels[ch_idx], ch_idx, bins);
+        }
+    }
+
+    fn estimate_lag(
+        &mut self,
+        ch_a: usize,
+        ch_b: usize,
+        sample_rate: u32,
+        min_freq_hz: f32,
+        max_freq_hz: f32,
+        max_lag: i32,
+    ) -> LagEstimate {
+        let bins = self.fft_output.len();
+        let a_start = ch_a * bins;
+        let b_start = ch_b * bins;
+        let bin_hz = sample_rate as f32 / self.fft_len as f32;
+        let mut active_bins = 0usize;
+        for (bin, dst) in self.cross_spectrum.iter_mut().enumerate() {
+            let freq_hz = bin as f32 * bin_hz;
+            if bin == 0 || freq_hz < min_freq_hz || freq_hz > max_freq_hz {
+                *dst = Complex32::default();
+                continue;
+            }
+
+            let cross =
+                self.channel_spectra[a_start + bin] * self.channel_spectra[b_start + bin].conj();
+            let mag = cross.norm();
+            if mag > 1e-6 && mag.is_finite() {
+                *dst = cross / mag;
+                active_bins += 1;
+            } else {
+                *dst = Complex32::default();
+            }
+        }
+        if active_bins < 8 {
+            return LagEstimate {
+                lag_samples: 0.0,
+                best_corr: f32::NEG_INFINITY,
+                second_corr: f32::NEG_INFINITY,
+                peak_margin: 0.0,
+            };
+        }
+
+        if self
+            .irfft
+            .process_with_scratch(
+                &mut self.cross_spectrum,
+                &mut self.corr_output,
+                &mut self.irfft_scratch,
+            )
+            .is_err()
+        {
+            return LagEstimate {
+                lag_samples: 0.0,
+                best_corr: f32::NEG_INFINITY,
+                second_corr: f32::NEG_INFINITY,
+                peak_margin: 0.0,
+            };
+        }
+
+        let mut best_lag = 0i32;
+        let mut best_corr = f32::NEG_INFINITY;
+        let mut second_corr = f32::NEG_INFINITY;
+        let scale = 1.0 / self.fft_len as f32;
+
+        for lag in -max_lag..=max_lag {
+            let idx = if lag >= 0 {
+                lag as usize
+            } else {
+                self.fft_len - (-lag) as usize
+            };
+            let corr = self.corr_output[idx] * scale;
+            if corr > best_corr {
+                second_corr = best_corr;
+                best_corr = corr;
+                best_lag = lag;
+            } else if corr > second_corr {
+                second_corr = corr;
+            }
+        }
+
+        LagEstimate {
+            lag_samples: best_lag as f32,
+            best_corr,
+            second_corr,
+            peak_margin: (best_corr - second_corr).max(0.0),
+        }
+    }
+
+    fn transform_channel(&mut self, signal: &[f32], ch_idx: usize, bins: usize) {
+        self.fft_input.fill(0.0);
+        if signal.is_empty() {
+            let start = ch_idx * bins;
+            self.channel_spectra[start..start + bins].fill(Complex32::default());
+            return;
+        }
+
+        let seg_len = signal.len().min(self.fft_len);
+        let seg_start = (signal.len() - seg_len) / 2;
+        let seg = &signal[seg_start..seg_start + seg_len];
+        let mean = seg.iter().copied().sum::<f32>() / seg_len.max(1) as f32;
+        for idx in 0..seg_len {
+            self.fft_input[idx] = (seg[idx] - mean) * self.window[idx];
+        }
+
+        let start = ch_idx * bins;
+        if self
+            .rfft
+            .process_with_scratch(
+                &mut self.fft_input,
+                &mut self.fft_output,
+                &mut self.rfft_scratch,
+            )
+            .is_ok()
+        {
+            self.channel_spectra[start..start + bins].copy_from_slice(&self.fft_output);
+        } else {
+            self.channel_spectra[start..start + bins].fill(Complex32::default());
         }
     }
 }
@@ -359,7 +727,10 @@ fn build_pair_meta_sorted(mic_positions: &[MicPosition]) -> Vec<PairMeta> {
             out.push(PairMeta {
                 i,
                 j,
-                weight: distance_m.max(0.01),
+                // Long baselines help resolution, but in reflective rooms they can dominate too
+                // aggressively. A softened distance weight keeps them useful without letting a few
+                // wide pairs overpower the rest of the array.
+                weight: distance_m.max(0.01).sqrt(),
                 distance_m,
             });
         }
@@ -377,11 +748,23 @@ fn estimate_pairwise_lags_into(
     channels: &[&[f32]],
     used_channels: usize,
     max_lag: i32,
+    sample_rate: u32,
     pair_meta_sorted: &[PairMeta],
+    doa_config: SpatialDoaConfig,
+    gcc_phat: &mut GccPhatWorkspace,
 ) {
     let pairs = used_channels.saturating_sub(1) * used_channels / 2;
     out.clear();
     out.reserve(pairs.saturating_sub(out.capacity()));
+
+    if matches!(doa_config.lag_mode, TdoaLagMode::GccPhat) {
+        gcc_phat.prepare_channel_spectra(channels, used_channels);
+    }
+
+    let (min_best_corr, min_peak_margin) = match doa_config.lag_mode {
+        TdoaLagMode::XCorr => (0.10f32, 1e-3f32),
+        TdoaLagMode::GccPhat => (0.03f32, 5e-4f32),
+    };
 
     let pair_cap = if used_channels >= 8 {
         40usize
@@ -392,8 +775,20 @@ fn estimate_pairwise_lags_into(
         if meta.i >= used_channels || meta.j >= used_channels {
             continue;
         }
-        let lag = estimate_lag_normalized(channels[meta.i], channels[meta.j], max_lag);
-        if lag.best_corr < 0.1 || lag.peak_margin <= 1e-3 {
+        let lag = match doa_config.lag_mode {
+            TdoaLagMode::XCorr => {
+                estimate_lag_normalized(channels[meta.i], channels[meta.j], max_lag)
+            }
+            TdoaLagMode::GccPhat => gcc_phat.estimate_lag(
+                meta.i,
+                meta.j,
+                sample_rate,
+                doa_config.gcc_phat_min_hz,
+                doa_config.gcc_phat_max_hz,
+                max_lag,
+            ),
+        };
+        if lag.best_corr < min_best_corr || lag.peak_margin <= min_peak_margin {
             continue;
         }
         let quality = pair_quality_raw(lag.best_corr, lag.peak_margin);
@@ -425,6 +820,7 @@ fn estimate_doa_two_stage(
     doa_delay_samples: &mut Vec<f32>,
     coarse_angle_grid_deg: &[f32],
     observed: &[PairLag],
+    doa_config: SpatialDoaConfig,
 ) -> DoaEstimate {
     if observed.is_empty() {
         return DoaEstimate::invalid(0.0);
@@ -437,51 +833,222 @@ fn estimate_doa_two_stage(
         doa_delay_samples,
         coarse_angle_grid_deg,
         observed,
+        doa_config.robust_err_scale_samples,
     );
+    let mut primary = refine_doa_candidate(
+        sample_rate,
+        sound_speed_mps,
+        doa_sector,
+        mic_positions,
+        doa_delay_samples,
+        observed,
+        doa_config,
+        coarse_best.angle_deg,
+    );
+    let mut secondary = coarse_best
+        .second_angle_deg
+        .filter(|angle| angle_distance_deg(*angle, coarse_best.angle_deg) >= 18.0)
+        .map(|angle| {
+            refine_doa_candidate(
+                sample_rate,
+                sound_speed_mps,
+                doa_sector,
+                mic_positions,
+                doa_delay_samples,
+                observed,
+                doa_config,
+                angle,
+            )
+        })
+        .filter(|candidate| {
+            candidate.best_err.is_finite()
+                && angle_distance_deg(candidate.angle_deg, primary.angle_deg) >= 18.0
+        });
 
-    // Fine local search around the best coarse angle.
-    let fine_step = 2.0f32;
-    let fine_radius = 12.0f32;
-    let mut fine_grid: SmallVec<[f32; 16]> = SmallVec::new();
-    let mut angle = coarse_best.angle_deg - fine_radius;
-    while angle <= coarse_best.angle_deg + fine_radius {
-        let normalized = normalize_angle_deg(angle);
-        if angle_in_sector(normalized, doa_sector) {
-            fine_grid.push(normalized);
+    if let Some(candidate) = secondary {
+        if candidate.best_err < primary.best_err {
+            secondary = Some(primary);
+            primary = candidate;
         }
-        angle += fine_step;
-    }
-    if fine_grid.is_empty() {
-        return DoaEstimate {
-            raw_deg: coarse_best.angle_deg,
-            confidence: estimate_doa_confidence(observed, coarse_best.best_err, coarse_best.second_err),
-            best_err: coarse_best.best_err,
-            second_err: coarse_best.second_err,
-            valid_pairs: observed.len(),
-        };
     }
 
-    let refined = estimate_doa_from_lags(
+    let min_consensus_pairs = observed.len().clamp(2, 6);
+    let mut primary_inliers: SmallVec<[PairLag; 48]> = SmallVec::new();
+    collect_consistent_pairs(
         sample_rate,
         sound_speed_mps,
         mic_positions,
         doa_delay_samples,
-        &fine_grid,
+        primary.angle_deg,
         observed,
+        doa_config.pair_inlier_threshold_samples,
+        &mut primary_inliers,
     );
+    let primary_consistent = if primary_inliers.len() >= min_consensus_pairs {
+        primary_inliers.as_slice()
+    } else {
+        observed
+    };
+
+    let ambiguity_err = secondary
+        .map(|candidate| candidate.best_err)
+        .filter(|value| value.is_finite())
+        .unwrap_or(primary.second_err);
+    let base_confidence = estimate_doa_confidence(
+        primary_consistent,
+        observed.len(),
+        primary.best_err,
+        ambiguity_err,
+    );
+    let ambiguity_term = if let Some(candidate) = secondary {
+        let denom = candidate.best_err.abs().max(1e-6);
+        ((candidate.best_err - primary.best_err) / denom).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    DoaEstimate {
+        raw_deg: primary.angle_deg,
+        geometry_deg: primary.angle_deg,
+        secondary_deg: secondary.map(|candidate| candidate.angle_deg),
+        confidence: (base_confidence * (0.45 + 0.55 * ambiguity_term)).clamp(0.0, 1.0),
+        beam_score: 0.0,
+        best_err: primary.best_err,
+        second_err: ambiguity_err,
+        valid_pairs: primary.valid_pairs,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_doa_with_band_voting(
+    sample_rate: u32,
+    sound_speed_mps: f32,
+    doa_sector: DoaSector,
+    mic_positions: &[MicPosition],
+    doa_delay_samples: &mut Vec<f32>,
+    coarse_angle_grid_deg: &[f32],
+    channels: &[&[f32]],
+    used_channels: usize,
+    max_lag: i32,
+    pair_meta_sorted: &[PairMeta],
+    doa_config: SpatialDoaConfig,
+    full_band_lags: &[PairLag],
+    gcc_phat: &mut GccPhatWorkspace,
+) -> DoaEstimate {
+    let full_band = estimate_doa_two_stage(
+        sample_rate,
+        sound_speed_mps,
+        doa_sector,
+        mic_positions,
+        doa_delay_samples,
+        coarse_angle_grid_deg,
+        full_band_lags,
+        doa_config,
+    );
+    if !doa_config.band_voting_enabled
+        || doa_config.band_count <= 1
+        || !matches!(doa_config.lag_mode, TdoaLagMode::GccPhat)
+        || !full_band.raw_deg.is_finite()
+    {
+        return full_band;
+    }
+
+    let bands = split_gcc_bands(
+        doa_config.gcc_phat_min_hz,
+        doa_config.gcc_phat_max_hz,
+        doa_config.band_count,
+    );
+    if bands.len() <= 1 {
+        return full_band;
+    }
+
+    let mut vote_x = 0.0f32;
+    let mut vote_y = 0.0f32;
+    let mut vote_weight = 0.0f32;
+    let full_weight = full_band.confidence.max(0.05) * 1.5;
+    vote_x += full_weight * full_band.raw_deg.to_radians().cos();
+    vote_y += full_weight * full_band.raw_deg.to_radians().sin();
+    vote_weight += full_weight;
+
+    let mut accepted_band_count = 0usize;
+    let mut band_angle_error_sum = 0.0f32;
+    let mut tmp_band_lags = Vec::with_capacity(full_band_lags.len());
+    for (band_lo, band_hi) in bands {
+        let band_config = SpatialDoaConfig {
+            gcc_phat_min_hz: band_lo,
+            gcc_phat_max_hz: band_hi,
+            band_voting_enabled: false,
+            band_count: 1,
+            ..doa_config
+        };
+        estimate_pairwise_lags_into(
+            &mut tmp_band_lags,
+            channels,
+            used_channels,
+            max_lag,
+            sample_rate,
+            pair_meta_sorted,
+            band_config,
+            gcc_phat,
+        );
+        if tmp_band_lags.len() < full_band.valid_pairs.min(2).max(1) {
+            continue;
+        }
+        let band_est = estimate_doa_two_stage(
+            sample_rate,
+            sound_speed_mps,
+            doa_sector,
+            mic_positions,
+            doa_delay_samples,
+            coarse_angle_grid_deg,
+            &tmp_band_lags,
+            band_config,
+        );
+        if !band_est.raw_deg.is_finite() || band_est.confidence < 0.05 {
+            continue;
+        }
+        let agreement = angle_distance_deg(band_est.raw_deg, full_band.raw_deg);
+        if agreement > 55.0 {
+            continue;
+        }
+        let pair_term = band_est.valid_pairs as f32 / full_band.valid_pairs.max(1) as f32;
+        let weight = band_est.confidence * (0.5 + 0.5 * pair_term.clamp(0.0, 1.0));
+        vote_x += weight * band_est.raw_deg.to_radians().cos();
+        vote_y += weight * band_est.raw_deg.to_radians().sin();
+        vote_weight += weight;
+        band_angle_error_sum += agreement;
+        accepted_band_count += 1;
+    }
+
+    if accepted_band_count == 0 || vote_weight <= full_weight {
+        return full_band;
+    }
+
+    let voted_angle = normalize_angle_deg(vote_y.atan2(vote_x).to_degrees());
+    let avg_agreement = band_angle_error_sum / accepted_band_count as f32;
+    let agreement_term = (1.0 - avg_agreement / 45.0).clamp(0.0, 1.0);
+    let support_term =
+        (accepted_band_count as f32 / (doa_config.band_count - 1).max(1) as f32).clamp(0.0, 1.0);
+    if angle_distance_deg(voted_angle, full_band.raw_deg) > 30.0 && agreement_term < 0.45 {
+        return full_band;
+    }
 
     DoaEstimate {
-        raw_deg: refined.angle_deg,
-        confidence: estimate_doa_confidence(observed, refined.best_err, refined.second_err),
-        best_err: refined.best_err,
-        second_err: refined.second_err,
-        valid_pairs: observed.len(),
+        raw_deg: voted_angle,
+        geometry_deg: voted_angle,
+        secondary_deg: full_band.secondary_deg,
+        confidence: (full_band.confidence * (0.65 + 0.20 * agreement_term + 0.15 * support_term))
+            .clamp(0.0, 1.0),
+        beam_score: full_band.beam_score,
+        best_err: full_band.best_err,
+        second_err: full_band.second_err,
+        valid_pairs: full_band.valid_pairs,
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 struct DoaSearchResult {
     angle_deg: f32,
+    second_angle_deg: Option<f32>,
     best_err: f32,
     second_err: f32,
 }
@@ -493,19 +1060,19 @@ fn estimate_doa_from_lags(
     doa_delay_samples: &mut Vec<f32>,
     angle_grid_deg: &[f32],
     observed: &[PairLag],
+    robust_err_scale_samples: f32,
 ) -> DoaSearchResult {
     if observed.is_empty() || angle_grid_deg.is_empty() {
         return DoaSearchResult {
             angle_deg: 0.0,
+            second_angle_deg: None,
             best_err: f32::INFINITY,
             second_err: f32::INFINITY,
         };
     }
 
     let fs = sample_rate as f32;
-    let mut best_angle = 0.0f32;
-    let mut best_err = f32::INFINITY;
-    let mut second_err = f32::INFINITY;
+    let mut distinct_candidates: SmallVec<[(f32, f32); 4]> = SmallVec::new();
 
     if doa_delay_samples.len() != mic_positions.len() {
         doa_delay_samples.resize(mic_positions.len(), 0.0);
@@ -526,26 +1093,133 @@ fn estimate_doa_from_lags(
             let predicted = -(doa_delay_samples[lag.j] - doa_delay_samples[lag.i]);
             let weight = lag.weight;
             let e = predicted - lag.lag_samples;
-            err = (weight * e).mul_add(e, err);
+            err += weight * robust_tdoa_loss(e, robust_err_scale_samples);
             weight_sum += weight;
         }
         if weight_sum > 0.0 {
             err /= weight_sum;
         }
-
-        if err < best_err {
-            second_err = best_err;
-            best_err = err;
-            best_angle = angle_deg;
-        } else if err < second_err {
-            second_err = err;
-        }
+        insert_distinct_search_candidate(&mut distinct_candidates, angle_deg, err, 18.0);
     }
+
+    let (best_angle, best_err) = distinct_candidates
+        .first()
+        .copied()
+        .unwrap_or((0.0, f32::INFINITY));
+    let second = distinct_candidates.get(1).copied();
 
     DoaSearchResult {
         angle_deg: best_angle,
+        second_angle_deg: second.map(|candidate| candidate.0),
         best_err,
-        second_err,
+        second_err: second.map(|candidate| candidate.1).unwrap_or(f32::INFINITY),
+    }
+}
+
+fn insert_distinct_search_candidate(
+    out: &mut SmallVec<[(f32, f32); 4]>,
+    angle_deg: f32,
+    err: f32,
+    min_sep_deg: f32,
+) {
+    if !err.is_finite() {
+        return;
+    }
+
+    if let Some(existing) = out
+        .iter_mut()
+        .find(|candidate| angle_distance_deg(candidate.0, angle_deg) < min_sep_deg)
+    {
+        if err < existing.1 {
+            *existing = (angle_deg, err);
+        }
+    } else {
+        out.push((angle_deg, err));
+    }
+
+    out.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    if out.len() > 4 {
+        out.truncate(4);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RefinedDoaCandidate {
+    angle_deg: f32,
+    best_err: f32,
+    second_err: f32,
+    valid_pairs: usize,
+}
+
+fn refine_doa_candidate(
+    sample_rate: u32,
+    sound_speed_mps: f32,
+    doa_sector: DoaSector,
+    mic_positions: &[MicPosition],
+    doa_delay_samples: &mut Vec<f32>,
+    observed: &[PairLag],
+    doa_config: SpatialDoaConfig,
+    coarse_angle_deg: f32,
+) -> RefinedDoaCandidate {
+    let fine_grid = build_local_angle_grid(coarse_angle_deg, 12.0, 2.0, doa_sector);
+    let seed = if fine_grid.is_empty() {
+        DoaSearchResult {
+            angle_deg: coarse_angle_deg,
+            second_angle_deg: None,
+            best_err: f32::INFINITY,
+            second_err: f32::INFINITY,
+        }
+    } else {
+        estimate_doa_from_lags(
+            sample_rate,
+            sound_speed_mps,
+            mic_positions,
+            doa_delay_samples,
+            &fine_grid,
+            observed,
+            doa_config.robust_err_scale_samples,
+        )
+    };
+
+    let mut inliers: SmallVec<[PairLag; 48]> = SmallVec::new();
+    collect_consistent_pairs(
+        sample_rate,
+        sound_speed_mps,
+        mic_positions,
+        doa_delay_samples,
+        seed.angle_deg,
+        observed,
+        doa_config.pair_inlier_threshold_samples,
+        &mut inliers,
+    );
+
+    let min_consensus_pairs = observed.len().clamp(2, 6);
+    let consistent = if inliers.len() >= min_consensus_pairs {
+        inliers.as_slice()
+    } else {
+        observed
+    };
+
+    let final_grid = build_local_angle_grid(seed.angle_deg, 6.0, 1.0, doa_sector);
+    let refined = if final_grid.is_empty() {
+        seed
+    } else {
+        estimate_doa_from_lags(
+            sample_rate,
+            sound_speed_mps,
+            mic_positions,
+            doa_delay_samples,
+            &final_grid,
+            consistent,
+            doa_config.robust_err_scale_samples,
+        )
+    };
+
+    RefinedDoaCandidate {
+        angle_deg: refined.angle_deg,
+        best_err: refined.best_err,
+        second_err: refined.second_err,
+        valid_pairs: consistent.len(),
     }
 }
 
@@ -564,8 +1238,13 @@ fn pair_quality_raw(best_corr: f32, peak_margin: f32) -> f32 {
     corr * corr * margin
 }
 
-fn estimate_doa_confidence(observed: &[PairLag], best_err: f32, second_err: f32) -> f32 {
-    if observed.is_empty() {
+fn estimate_doa_confidence(
+    observed: &[PairLag],
+    total_observed: usize,
+    best_err: f32,
+    second_err: f32,
+) -> f32 {
+    if observed.is_empty() || total_observed == 0 {
         return 0.0;
     }
 
@@ -592,8 +1271,13 @@ fn estimate_doa_confidence(observed: &[PairLag], best_err: f32, second_err: f32)
         0.0
     };
     let count_term = (observed.len() as f32 / 8.0).clamp(0.0, 1.0);
+    let consensus_term = (observed.len() as f32 / total_observed as f32).clamp(0.0, 1.0);
 
-    (quality_term * (0.5 + 0.5 * contrast_term) * (0.5 + 0.5 * count_term)).clamp(0.0, 1.0)
+    (quality_term
+        * (0.45 + 0.55 * contrast_term)
+        * (0.45 + 0.55 * count_term)
+        * (0.35 + 0.65 * consensus_term))
+        .clamp(0.0, 1.0)
 }
 
 #[inline]
@@ -625,6 +1309,8 @@ fn estimate_lag_normalized(a: &[f32], b: &[f32], max_lag: i32) -> LagEstimate {
         let b_slice = &b[b_base..b_base + n_used];
 
         let mut sum_ab = 0.0f32;
+        let mut sum_a = 0.0f32;
+        let mut sum_b = 0.0f32;
         let mut sum_a2 = 0.0f32;
         let mut sum_b2 = 0.0f32;
         let mut sampled = 0usize;
@@ -632,6 +1318,8 @@ fn estimate_lag_normalized(a: &[f32], b: &[f32], max_lag: i32) -> LagEstimate {
             let av = a_slice[k];
             let bv = b_slice[k];
             sum_ab = av.mul_add(bv, sum_ab);
+            sum_a += av;
+            sum_b += bv;
             sum_a2 = av.mul_add(av, sum_a2);
             sum_b2 = bv.mul_add(bv, sum_b2);
             sampled += 1;
@@ -640,8 +1328,12 @@ fn estimate_lag_normalized(a: &[f32], b: &[f32], max_lag: i32) -> LagEstimate {
             continue;
         }
 
-        let denom = (sum_a2 * sum_b2).sqrt().max(1e-12);
-        let corr = sum_ab / denom;
+        let inv_n = 1.0 / sampled as f32;
+        let cov = sum_ab - sum_a * sum_b * inv_n;
+        let var_a = (sum_a2 - sum_a * sum_a * inv_n).max(0.0);
+        let var_b = (sum_b2 - sum_b * sum_b * inv_n).max(0.0);
+        let denom = (var_a * var_b).sqrt().max(1e-12);
+        let corr = cov / denom;
         if corr > best_corr {
             second_corr = best_corr;
             best_corr = corr;
@@ -657,6 +1349,105 @@ fn estimate_lag_normalized(a: &[f32], b: &[f32], max_lag: i32) -> LagEstimate {
         second_corr,
         peak_margin: (best_corr - second_corr).max(0.0),
     }
+}
+
+fn collect_consistent_pairs(
+    sample_rate: u32,
+    sound_speed_mps: f32,
+    mic_positions: &[MicPosition],
+    doa_delay_samples: &mut Vec<f32>,
+    angle_deg: f32,
+    observed: &[PairLag],
+    pair_inlier_threshold_samples: f32,
+    out: &mut SmallVec<[PairLag; 48]>,
+) {
+    out.clear();
+    if observed.is_empty() {
+        return;
+    }
+
+    let fs = sample_rate as f32;
+    if doa_delay_samples.len() != mic_positions.len() {
+        doa_delay_samples.resize(mic_positions.len(), 0.0);
+    }
+
+    let rad = angle_deg.to_radians();
+    let dir_x = rad.cos();
+    let dir_y = rad.sin();
+    for (idx, pos) in mic_positions.iter().enumerate() {
+        doa_delay_samples[idx] = -(pos.x_m * dir_x + pos.y_m * dir_y) * fs / sound_speed_mps;
+    }
+
+    for lag in observed {
+        let predicted = -(doa_delay_samples[lag.j] - doa_delay_samples[lag.i]);
+        if (predicted - lag.lag_samples).abs() <= pair_inlier_threshold_samples {
+            out.push(*lag);
+        }
+    }
+}
+
+fn build_local_angle_grid(
+    center_deg: f32,
+    radius_deg: f32,
+    step_deg: f32,
+    sector: DoaSector,
+) -> SmallVec<[f32; 16]> {
+    let mut grid = SmallVec::new();
+    let step = step_deg.abs().max(0.5);
+    let radius = radius_deg.abs().max(step);
+    let mut angle = center_deg - radius;
+    while angle <= center_deg + radius {
+        let normalized = normalize_angle_deg(angle);
+        if angle_in_sector(normalized, sector) {
+            grid.push(normalized);
+        }
+        angle += step;
+    }
+    grid
+}
+
+#[inline]
+fn robust_tdoa_loss(error_samples: f32, scale_samples: f32) -> f32 {
+    let scale = if scale_samples.is_finite() {
+        scale_samples.max(0.1)
+    } else {
+        TDOA_ROBUST_ERR_SCALE_SAMPLES
+    };
+    let scaled = error_samples / scale;
+    let scale_sq = scale * scale;
+    scale_sq * (1.0 + scaled * scaled).ln()
+}
+
+fn split_gcc_bands(min_hz: f32, max_hz: f32, band_count: usize) -> SmallVec<[(f32, f32); 4]> {
+    let mut out = SmallVec::new();
+    let count = band_count.clamp(1, 4);
+    let low = min_hz.max(10.0);
+    let high = max_hz.max(low + 10.0);
+    if count == 1 || high - low < 600.0 {
+        out.push((low, high));
+        return out;
+    }
+
+    let log_low = low.ln();
+    let log_high = high.ln();
+    let step = (log_high - log_low) / count as f32;
+    for idx in 0..count {
+        let band_lo = (log_low + step * idx as f32).exp();
+        let band_hi = if idx + 1 == count {
+            high
+        } else {
+            (log_low + step * (idx + 1) as f32).exp()
+        };
+        out.push((band_lo, band_hi));
+    }
+    out
+}
+
+fn hann_window(size: usize) -> Vec<f32> {
+    let size_f = size.max(1) as f32;
+    (0..size)
+        .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / size_f).cos()))
+        .collect()
 }
 
 #[inline]
@@ -689,6 +1480,11 @@ pub fn normalize_angle_deg(mut deg: f32) -> f32 {
     deg
 }
 
+#[inline]
+fn angle_distance_deg(a: f32, b: f32) -> f32 {
+    normalize_angle_deg(a - b).abs()
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 fn build_angle_grid_deg(step_deg: f32) -> Vec<f32> {
     build_angle_grid_deg_for_sector(step_deg, DoaSector::Full)
@@ -713,8 +1509,7 @@ fn build_angle_grid_deg_for_sector(step_deg: f32, sector: DoaSector) -> Vec<f32>
         out.push(angle);
         angle += step;
     }
-    if matches!(sector, DoaSector::Front)
-        && out.last().copied().unwrap_or(f32::NEG_INFINITY) < 90.0
+    if matches!(sector, DoaSector::Front) && out.last().copied().unwrap_or(f32::NEG_INFINITY) < 90.0
     {
         out.push(90.0);
     }
@@ -763,7 +1558,11 @@ fn linear2_geometry(spacing_m: f32) -> Vec<MicPosition> {
     ]
 }
 
-fn geometry_for_preset(preset: MicPreset, channels: usize, linear2_spacing_m: f32) -> Vec<MicPosition> {
+fn geometry_for_preset(
+    preset: MicPreset,
+    channels: usize,
+    linear2_spacing_m: f32,
+) -> Vec<MicPosition> {
     match preset {
         MicPreset::Default => default_geometry(channels),
         MicPreset::Linear2 => {
@@ -939,8 +1738,9 @@ fn uma16_geometry_mirrored() -> Vec<MicPosition> {
 mod tests {
     use super::{
         build_angle_grid_deg, build_angle_grid_deg_for_sector, default_geometry,
-        estimate_doa_from_lags, linear2_geometry, normalize_angle_deg, sample_linear,
-        uma16_geometry, uma16_geometry_mirrored, DoaSector, PairLag, SpatialFilterScaffold,
+        estimate_doa_from_lags, estimate_doa_two_stage, linear2_geometry, normalize_angle_deg,
+        sample_linear, uma16_geometry, uma16_geometry_mirrored, DoaSector, GccPhatWorkspace,
+        PairLag, SpatialDoaConfig, SpatialFilterScaffold, TdoaLagMode,
     };
 
     fn angle_diff_deg(a: f32, b: f32) -> f32 {
@@ -985,6 +1785,24 @@ mod tests {
         }
 
         observed
+    }
+
+    fn add_multitone_burst(dst: &mut [f32], start: usize, amp: f32, sample_rate: u32) {
+        let burst_len = 640usize;
+        let fs = sample_rate as f32;
+        let last = burst_len.saturating_sub(1).max(1) as f32;
+        for n in 0..burst_len {
+            let idx = start + n;
+            if idx >= dst.len() {
+                break;
+            }
+            let t = n as f32 / fs;
+            let env = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * n as f32 / last).cos());
+            let sample = (2.0 * std::f32::consts::PI * 420.0 * t).sin()
+                + 0.8 * (2.0 * std::f32::consts::PI * 1330.0 * t).sin()
+                + 0.6 * (2.0 * std::f32::consts::PI * 2410.0 * t).sin();
+            dst[idx] += amp * env * sample;
+        }
     }
 
     #[test]
@@ -1056,6 +1874,7 @@ mod tests {
             &mut doa_delay_samples,
             &angle_grid,
             &observed,
+            SpatialDoaConfig::default().robust_err_scale_samples,
         );
 
         assert!(
@@ -1083,6 +1902,7 @@ mod tests {
                 &mut doa_delay_samples,
                 &angle_grid,
                 &observed,
+                SpatialDoaConfig::default().robust_err_scale_samples,
             );
 
             assert!(
@@ -1115,6 +1935,7 @@ mod tests {
                 &mut doa_delay_samples,
                 &angle_grid,
                 &observed,
+                SpatialDoaConfig::default().robust_err_scale_samples,
             );
             assert!(
                 (-90.0..=90.0).contains(&est.angle_deg),
@@ -1145,6 +1966,7 @@ mod tests {
             &mut delays,
             &angle_grid,
             &observed,
+            SpatialDoaConfig::default().robust_err_scale_samples,
         );
         let est_mirrored = estimate_doa_from_lags(
             sample_rate,
@@ -1153,6 +1975,7 @@ mod tests {
             &mut delays,
             &angle_grid,
             &observed,
+            SpatialDoaConfig::default().robust_err_scale_samples,
         );
 
         assert!(
@@ -1207,8 +2030,7 @@ mod tests {
         let fs = sample_rate as f32;
 
         for (idx, pos) in mic_positions.iter().enumerate() {
-            let delay_sec =
-                -(pos.x_m * dir_x + pos.y_m * dir_y) / sound_speed;
+            let delay_sec = -(pos.x_m * dir_x + pos.y_m * dir_y) / sound_speed;
             for n in 0..len {
                 let t = n as f32 / fs - delay_sec;
                 channels[idx][n] = (2.0 * std::f32::consts::PI * freq_hz * t).sin();
@@ -1231,6 +2053,156 @@ mod tests {
         assert!(
             est.confidence < 0.15,
             "expected low-confidence periodic estimate, got {}",
+            est.confidence
+        );
+    }
+
+    #[test]
+    fn gcc_phat_pair_estimator_recovers_direct_lag_with_echo() {
+        let sample_rate = 16_000u32;
+        let len = 4096usize;
+        let mut ch0 = vec![0.0f32; len];
+        let mut ch1 = vec![0.0f32; len];
+
+        add_multitone_burst(&mut ch0, 700, 1.0, sample_rate);
+        add_multitone_burst(&mut ch1, 704, 1.0, sample_rate);
+        add_multitone_burst(&mut ch0, 1500, 0.45, sample_rate);
+        add_multitone_burst(&mut ch1, 1498, 0.45, sample_rate);
+
+        for n in 0..len {
+            let t = n as f32 / sample_rate as f32;
+            let hum = 0.08 * (2.0 * std::f32::consts::PI * 85.0 * t).sin();
+            ch0[n] += hum;
+            ch1[n] += hum;
+        }
+
+        let channels: Vec<&[f32]> = vec![&ch0, &ch1];
+        let mut gcc = GccPhatWorkspace::new(super::GCC_PHAT_FFT_LEN);
+        gcc.prepare_channel_spectra(&channels, 2);
+        let lag = gcc.estimate_lag(0, 1, sample_rate, 250.0, 6000.0, 12);
+
+        assert!(
+            (lag.lag_samples + 4.0).abs() <= 1.0,
+            "expected direct lag near -4 samples, got {}",
+            lag.lag_samples
+        );
+        assert!(lag.best_corr > 0.03, "expected usable gcc-phat peak");
+    }
+
+    #[test]
+    fn synthetic_small_room_scene_keeps_direct_path_doa() {
+        let sample_rate = 16_000u32;
+        let sound_speed = 343.0f32;
+        let angle_gt = 24.0f32;
+        let mic_positions = uma16_geometry();
+        let direct = synthetic_pair_lags(&mic_positions, sample_rate, sound_speed, angle_gt);
+        let reflection_a = synthetic_pair_lags(&mic_positions, sample_rate, sound_speed, -58.0);
+        let reflection_b = synthetic_pair_lags(&mic_positions, sample_rate, sound_speed, 78.0);
+        let mut observed = direct.clone();
+
+        for (idx, lag) in observed.iter_mut().enumerate() {
+            let mixed = 0.78 * direct[idx].lag_samples
+                + 0.16 * reflection_a[idx].lag_samples
+                + 0.06 * reflection_b[idx].lag_samples;
+            let perturb = match idx % 7 {
+                0 => 0.65,
+                3 => -0.35,
+                _ => 0.0,
+            };
+            lag.lag_samples = mixed + perturb;
+            lag.best_corr = 0.78;
+            lag.second_corr = 0.40;
+            lag.peak_margin = 0.22;
+            lag.weight =
+                lag.distance_weight * super::pair_quality_raw(lag.best_corr, lag.peak_margin);
+        }
+
+        for lag in observed.iter_mut().step_by(8).take(4) {
+            lag.lag_samples += 2.8;
+            lag.best_corr = 0.58;
+            lag.second_corr = 0.48;
+            lag.peak_margin = 0.10;
+            lag.weight =
+                lag.distance_weight * super::pair_quality_raw(lag.best_corr, lag.peak_margin);
+        }
+
+        let mut doa_delay_samples = Vec::new();
+        let est = estimate_doa_two_stage(
+            sample_rate,
+            sound_speed,
+            DoaSector::Front,
+            &mic_positions,
+            &mut doa_delay_samples,
+            &build_angle_grid_deg_for_sector(8.0, DoaSector::Front),
+            &observed,
+            SpatialDoaConfig {
+                lag_mode: TdoaLagMode::GccPhat,
+                gcc_phat_min_hz: 350.0,
+                gcc_phat_max_hz: 3200.0,
+                robust_err_scale_samples: 0.65,
+                pair_inlier_threshold_samples: 0.90,
+                band_voting_enabled: true,
+                band_count: 3,
+            },
+        );
+
+        assert!(
+            angle_diff_deg(est.raw_deg, angle_gt) <= 12.0,
+            "synthetic room estimate {} too far from ground truth {angle_gt}",
+            est.raw_deg
+        );
+        assert!(
+            est.confidence >= 0.09,
+            "expected usable confidence in synthetic room scene, got {}",
+            est.confidence
+        );
+    }
+
+    #[test]
+    fn doa_two_stage_rejects_inconsistent_pair_outliers() {
+        let sample_rate = 16_000u32;
+        let sound_speed = 343.0f32;
+        let angle_gt = 32.0f32;
+        let mic_positions = uma16_geometry();
+        let mut observed = synthetic_pair_lags(&mic_positions, sample_rate, sound_speed, angle_gt);
+        let original_pairs = observed.len();
+
+        for lag in observed.iter_mut().step_by(3).take(18) {
+            lag.lag_samples += 5.0;
+            lag.best_corr = 0.92;
+            lag.second_corr = 0.40;
+            lag.peak_margin = 0.52;
+            lag.weight =
+                lag.distance_weight * super::pair_quality_raw(lag.best_corr, lag.peak_margin);
+        }
+
+        let mut doa_delay_samples = Vec::new();
+        let est = estimate_doa_two_stage(
+            sample_rate,
+            sound_speed,
+            DoaSector::Front,
+            &mic_positions,
+            &mut doa_delay_samples,
+            &build_angle_grid_deg_for_sector(8.0, DoaSector::Front),
+            &observed,
+            SpatialDoaConfig {
+                lag_mode: TdoaLagMode::GccPhat,
+                ..SpatialDoaConfig::default()
+            },
+        );
+
+        assert!(
+            angle_diff_deg(est.raw_deg, angle_gt) <= 8.0,
+            "estimated angle {} too far from ground truth {angle_gt}",
+            est.raw_deg
+        );
+        assert!(
+            est.valid_pairs < original_pairs,
+            "expected inlier refinement to drop some inconsistent pairs"
+        );
+        assert!(
+            est.confidence > 0.15,
+            "expected inlier refinement to preserve a usable confidence, got {}",
             est.confidence
         );
     }
