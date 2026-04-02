@@ -3,8 +3,10 @@
 
 mod cli;
 mod config;
+mod direction;
 mod doa_tracker;
 mod logging;
+mod runtime;
 mod scoring;
 
 use crate::cli::{
@@ -18,11 +20,16 @@ use crate::config::{
     resolve_spatial_channels, resolve_spatial_doa_config, AdaptiveIdleConfig,
     AdaptiveIdleController, RuntimeProfile,
 };
-use crate::doa_tracker::{angle_distance_deg, DoaDecisionStatus, DoaFrameDecision, DoaTracker};
+use crate::direction::{
+    refine_doa_with_beam_evidence, should_trigger_incident, speech_priority_from_frame,
+    CustomHeadRuntime, PredictionFusionContext, PredictionFusionState,
+};
+use crate::doa_tracker::{DoaDecisionStatus, DoaFrameDecision, DoaTracker};
 use crate::logging::{
     write_recognition_log_if_enabled, DoaLogWriter, RecognitionFrameReason, RecognitionFrameStatus,
     RecognitionLogWriter,
 };
+use crate::runtime::InferenceRuntimeState;
 use crate::scoring::DoaReplayScorer;
 use clap::Parser;
 use smallvec::SmallVec;
@@ -43,7 +50,6 @@ use yamnet_rust::{
     custom_head::CustomHead,
     display::{CustomHeadView, Display, DoaView},
     feature_extraction::FeatureExtractor,
-    fusion::{finalize_fused_scores, fuse_scores_one_beam, BeamFusionArg},
     inference::YamnetModel,
     latency::{LatencyDebug, LatencyRecordInput},
     max7219::{Max7219Config, Max7219Scaffold},
@@ -51,7 +57,7 @@ use yamnet_rust::{
     resampler::Resampler,
     ring_buffer::{compute_rms, AudioRingBuffer, InterleavedRingBuffer},
     spatial::{
-        normalize_angle_deg, DoaEstimate, DoaSector, MicPreset, SpatialFilterScaffold, TdoaLagMode,
+        DoaEstimate, DoaSector, MicPreset, SpatialFilterScaffold, TdoaLagMode,
         LINEAR2_DEFAULT_SPACING_M,
     },
     spatial_calibration::{apply_channel_calibration, SpatialCalibrationArtifact},
@@ -125,144 +131,6 @@ impl ModelRuntime {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct BeamDirectionEvidence {
-    steer_deg: f32,
-    priority_score: f32,
-}
-
-fn custom_head_direction_weight(label: &str) -> f32 {
-    let normalized = label.to_ascii_lowercase();
-    if normalized.contains("speech")
-        || normalized.contains("voice")
-        || normalized.contains("vocal")
-        || normalized.contains("scream")
-        || normalized.contains("shout")
-        || normalized.contains("cry")
-        || normalized.contains("whisper")
-        || normalized.contains("human")
-        || normalized.contains("breath")
-        || normalized.contains("cough")
-    {
-        1.0
-    } else {
-        0.45
-    }
-}
-
-fn beam_direction_priority(scores: &[f32], speech_custom_score: f32, any_custom_score: f32) -> f32 {
-    let speech_score = scores.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
-    let scream_score = scores.get(418).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-    let top_score = scores
-        .iter()
-        .copied()
-        .filter(|score| score.is_finite())
-        .fold(0.0f32, f32::max)
-        .clamp(0.0, 1.0);
-    let speech_focus = speech_score
-        .max(0.85 * scream_score)
-        .max(speech_custom_score);
-    speech_focus
-        .max(0.45 * any_custom_score)
-        .max(0.35 * top_score)
-        .clamp(0.0, 1.0)
-}
-
-fn candidate_beam_support(
-    center_deg: f32,
-    evidence: &[BeamDirectionEvidence],
-) -> (f32, Option<f32>) {
-    const SUPPORT_RADIUS_DEG: f32 = 28.0;
-
-    if evidence.is_empty() {
-        return (0.0, None);
-    }
-
-    let mut x = 0.0f32;
-    let mut y = 0.0f32;
-    let mut weight_sum = 0.0f32;
-    for beam in evidence {
-        let proximity = (1.0 - angle_distance_deg(beam.steer_deg, center_deg) / SUPPORT_RADIUS_DEG)
-            .clamp(0.0, 1.0);
-        if proximity <= 0.0 {
-            continue;
-        }
-        let weight = beam.priority_score * (0.35 + 0.65 * proximity);
-        if weight <= 0.0 || !weight.is_finite() {
-            continue;
-        }
-        x += weight * beam.steer_deg.to_radians().cos();
-        y += weight * beam.steer_deg.to_radians().sin();
-        weight_sum += weight;
-    }
-
-    let mean_deg = if weight_sum > 0.0 {
-        Some(normalize_angle_deg(y.atan2(x).to_degrees()))
-    } else {
-        None
-    };
-    let support = (weight_sum / evidence.len().max(1) as f32).clamp(0.0, 1.0);
-    (support, mean_deg)
-}
-
-fn blend_direction_angles(center_deg: f32, mean_deg: Option<f32>, center_weight: f32) -> f32 {
-    let Some(mean_deg) = mean_deg else {
-        return center_deg;
-    };
-    let center_weight = center_weight.clamp(0.05, 2.0);
-    let mut x = center_weight * center_deg.to_radians().cos();
-    let mut y = center_weight * center_deg.to_radians().sin();
-    x += mean_deg.to_radians().cos();
-    y += mean_deg.to_radians().sin();
-    normalize_angle_deg(y.atan2(x).to_degrees())
-}
-
-fn refine_doa_with_beam_evidence(
-    mut estimate: DoaEstimate,
-    evidence: &[BeamDirectionEvidence],
-) -> DoaEstimate {
-    if evidence.is_empty() || !estimate.raw_deg.is_finite() {
-        return estimate;
-    }
-
-    let (primary_support, primary_mean) = candidate_beam_support(estimate.geometry_deg, evidence);
-    let mut chosen_center = estimate.geometry_deg;
-    let mut chosen_support = primary_support;
-    let mut chosen_mean = primary_mean;
-
-    if let Some(secondary_deg) = estimate.secondary_deg {
-        let (secondary_support, secondary_mean) = candidate_beam_support(secondary_deg, evidence);
-        let strong_secondary = secondary_support > (primary_support * 1.15).max(0.12);
-        let recovering_secondary =
-            primary_support < 0.08 && secondary_support > primary_support + 0.04;
-        if strong_secondary || recovering_secondary {
-            chosen_center = secondary_deg;
-            chosen_support = secondary_support;
-            chosen_mean = secondary_mean;
-        }
-    }
-
-    if chosen_support > 0.02 {
-        let center_weight = estimate.confidence.max(0.08) * (0.9 - 0.5 * chosen_support);
-        estimate.raw_deg = blend_direction_angles(chosen_center, chosen_mean, center_weight);
-        estimate.confidence =
-            (estimate.confidence * (0.88 + 0.22 * chosen_support)).clamp(0.0, 1.0);
-    }
-    estimate.beam_score = chosen_support;
-    estimate
-}
-
-fn speech_priority_from_frame(scores: &[f32], custom_views: &[CustomHeadView<'_>]) -> f32 {
-    let speech_score = scores.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
-    let scream_score = scores.get(418).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-    let mut custom_score = 0.0f32;
-    for view in custom_views {
-        let weight = custom_head_direction_weight(view.label);
-        custom_score = custom_score.max(view.score.clamp(0.0, 1.0) * weight);
-    }
-    speech_score.max(0.85 * scream_score).max(custom_score)
-}
-
 fn join_label_scores(classifier: &Classifier, labels: &[(usize, f32)]) -> String {
     let mut out = String::new();
     for (idx, (class_id, score)) in labels.iter().enumerate() {
@@ -330,37 +198,16 @@ fn join_custom_views(custom_views: &[CustomHeadView<'_>]) -> String {
     out
 }
 
-fn should_trigger_incident(
-    decision: DoaFrameDecision,
-    prev_status: Option<DoaDecisionStatus>,
-    speech_priority: f32,
-    prev_speech_priority: f32,
-) -> Option<(&'static str, &'static str)> {
-    let speech_onset = speech_priority >= 0.55 && prev_speech_priority < 0.35;
-    let strong_disagreement = decision
-        .geometry_pull_deg
-        .is_some_and(|pull| pull >= 18.0 && decision.beam_score >= 0.14);
-    let stale_transition = !matches!(prev_status, Some(DoaDecisionStatus::Stale))
-        && decision.status == DoaDecisionStatus::Stale;
-
-    if speech_onset {
-        return Some(("speech_onset", "speech_like_onset"));
-    }
-    if strong_disagreement {
-        return Some(("doa_disagreement", "geometry_vs_beam_disagreement"));
-    }
-    if stale_transition {
-        return Some(("doa_stale", "fresh_to_stale_transition"));
-    }
-    None
-}
-
-struct CustomHeadRuntime {
-    head: CustomHead,
-    smoother: MovingAverage,
-    hysteresis: Hysteresis,
-    off_threshold: f32,
-    enabled: bool,
+fn fuse_prediction(
+    inference_runtime: &mut InferenceRuntimeState,
+    prediction_fusion: &mut PredictionFusionState,
+    fusion_context: &mut PredictionFusionContext<'_>,
+    steer_deg: Option<f32>,
+    scores: &[f32],
+    embeddings: Option<&[f32]>,
+) {
+    inference_runtime.mark_success();
+    prediction_fusion.fuse_prediction(fusion_context, steer_deg, scores, embeddings);
 }
 
 fn drain_capture_queues(
@@ -810,13 +657,12 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                         threshold_source_desc,
                         path
                     );
-                    custom_heads.push(CustomHeadRuntime {
+                    custom_heads.push(CustomHeadRuntime::new(
                         head,
-                        smoother: MovingAverage::new(detection_tuning.smooth_window),
-                        hysteresis: Hysteresis::new(on_threshold, off_threshold),
+                        detection_tuning.smooth_window,
+                        on_threshold,
                         off_threshold,
-                        enabled: true,
-                    });
+                    ));
                 }
                 Err(e) => {
                     eprintln!("⚠ Warning: Failed to load custom head from {}: {}", path, e);
@@ -1234,12 +1080,6 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     let mut calibrated_planar_channels: Vec<f32> =
         Vec::with_capacity(device_chunk * spatial_channels.max(1));
     let mut resampled_buf: Vec<f32> = Vec::with_capacity(CHUNK_SAMPLES);
-    let mut fused_scores: Vec<f32> = Vec::with_capacity(YAMNET_CLASS_COUNT);
-    let mut fused_scores_second: Vec<f32> = Vec::with_capacity(YAMNET_CLASS_COUNT);
-    let mut fused_custom_probs: Vec<Option<f32>> = vec![None; custom_heads.len()];
-    let mut fused_custom_primary: Vec<f32> = vec![0.0; custom_heads.len()];
-    let mut fused_custom_secondary: Vec<f32> = vec![f32::NEG_INFINITY; custom_heads.len()];
-    let mut fused_custom_counts: Vec<u32> = vec![0; custom_heads.len()];
     let mut targets: Vec<(usize, f32)> = Vec::with_capacity(4);
     let mut top_k_raw: Vec<(usize, f32)> = Vec::with_capacity(5);
     let mut top_k: Vec<(usize, f32)> = Vec::with_capacity(5);
@@ -1248,8 +1088,8 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         Vec::with_capacity(spectrogram_len * spatial.effective_beams().max(1));
     let mut beam_steer_degs: Vec<Option<f32>> =
         Vec::with_capacity(spatial.effective_beams().max(1));
-    let mut beam_direction_evidence: Vec<BeamDirectionEvidence> =
-        Vec::with_capacity(spatial.effective_beams().max(1));
+    let mut prediction_fusion =
+        PredictionFusionState::new(custom_heads.len(), spatial.effective_beams().max(1));
     let mut capture_recorder = if args.replay_capture.is_none() {
         args.capture_prefix.as_ref().map(|prefix| {
             let mut recorder = CaptureRecorder::new(
@@ -1557,23 +1397,13 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     let mut low_rms_streak = 0u32;
     let mut last_low_rms_warn = Instant::now();
     let mut last_runtime_stats_log = Instant::now();
-    let mut onnx_inference_failures = 0u64;
-    #[allow(unused_mut)]
-    let mut rknn_inference_failures = 0u64;
-    #[allow(unused_mut)]
-    let mut backend_fallbacks = 0u64;
     let mut mono_pipeline_submit_drops = 0u64;
     let mut mono_pipeline_invalid_results = 0u64;
     let mut mono_pipeline_stale_results = 0u64;
     let mut adaptive_idle_skips = 0u64;
-    let mut beam_batch_disable_logged = false;
-    #[allow(unused_mut, unused_variables)]
-    let mut consecutive_rknn_failures = 0u32;
-    let mut last_inference_error_log = Instant::now() - Duration::from_secs(60);
     let mut last_pipeline_stale_log = Instant::now() - Duration::from_secs(60);
-    let mut last_successful_inference = Instant::now();
     let mut last_pipeline_result_frame_id: Option<u64> = None;
-    let mut missing_embeddings_once = false;
+    let mut inference_runtime = InferenceRuntimeState::new(Instant::now());
     let mut doa_tracker = DoaTracker::with_config(
         args.doa_smooth_alpha,
         args.doa_hold_frames,
@@ -1676,9 +1506,9 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
             };
             if dropped_mono > 0
                 || dropped_interleaved > 0
-                || onnx_inference_failures > 0
-                || rknn_inference_failures > 0
-                || backend_fallbacks > 0
+                || inference_runtime.onnx_failures() > 0
+                || inference_runtime.rknn_failures() > 0
+                || inference_runtime.backend_fallbacks() > 0
                 || mono_pipeline_submit_drops > 0
                 || mono_pipeline_invalid_results > 0
                 || mono_pipeline_stale_results > 0
@@ -1688,14 +1518,15 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     "Runtime stats: dropped_mono={} dropped_interleaved={} onnx_failures={} rknn_failures={} fallbacks={} pipeline_submit_drops={} pipeline_invalid_results={} pipeline_stale_results={} adaptive_idle_skips={} last_success_age={:.1}s",
                     dropped_mono,
                     dropped_interleaved,
-                    onnx_inference_failures,
-                    rknn_inference_failures,
-                    backend_fallbacks,
+                    inference_runtime.onnx_failures(),
+                    inference_runtime.rknn_failures(),
+                    inference_runtime.backend_fallbacks(),
                     mono_pipeline_submit_drops,
                     mono_pipeline_invalid_results,
                     mono_pipeline_stale_results,
                     adaptive_idle_skips,
-                    now.duration_since(last_successful_inference).as_secs_f32(),
+                    now.duration_since(inference_runtime.last_successful_inference())
+                        .as_secs_f32(),
                 );
             }
             if dropped_mono >= (device_chunk as u64).saturating_mul(4) {
@@ -1776,32 +1607,8 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     continue;
                 }
                 low_rms_streak = 0;
-                fused_scores.clear();
-                fused_scores_second.clear();
-                fused_custom_probs.fill(None);
-                if fused_custom_primary.len() != custom_heads.len() {
-                    fused_custom_primary.resize(custom_heads.len(), 0.0);
-                }
-                if fused_custom_secondary.len() != custom_heads.len() {
-                    fused_custom_secondary.resize(custom_heads.len(), f32::NEG_INFINITY);
-                }
-                if fused_custom_counts.len() != custom_heads.len() {
-                    fused_custom_counts.resize(custom_heads.len(), 0);
-                }
-                match args.beam_fusion {
-                    BeamFusionArg::Max | BeamFusionArg::Mean => {
-                        fused_custom_primary.fill(0.0);
-                        fused_custom_secondary.fill(f32::NEG_INFINITY);
-                    }
-                    BeamFusionArg::Max2Mean => {
-                        fused_custom_primary.fill(f32::NEG_INFINITY);
-                        fused_custom_secondary.fill(f32::NEG_INFINITY);
-                    }
-                }
-                fused_custom_counts.fill(0);
-                beam_direction_evidence.clear();
+                prediction_fusion.reset(args.beam_fusion, custom_heads.len());
                 beam_steer_degs.clear();
-                let mut ok_beams = 0usize;
                 let mut doa_estimate: Option<DoaEstimate> = None;
                 let mut used_pipeline_mono = false;
                 #[allow(unused_mut)]
@@ -1813,126 +1620,11 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 let mut total_inference_time = Duration::default();
 
                 {
-                    let mut fuse_prediction =
-                        |steer_deg: Option<f32>, scores: &[f32], embeddings: Option<&[f32]>| {
-                            last_successful_inference = Instant::now();
-                            fuse_scores_one_beam(
-                                args.beam_fusion,
-                                &mut fused_scores,
-                                &mut fused_scores_second,
-                                scores,
-                            );
-
-                            let mut beam_speech_custom = 0.0f32;
-                            let mut beam_any_custom = 0.0f32;
-                            if !custom_heads.is_empty() {
-                                match embeddings {
-                                    Some(embeddings) => {
-                                        for (idx, runtime) in custom_heads.iter_mut().enumerate() {
-                                            if !runtime.enabled {
-                                                continue;
-                                            }
-                                            match runtime.head.score_prob_with_options(
-                                                embeddings,
-                                                use_artifact_calibration,
-                                            ) {
-                                                Ok(mut prob) => {
-                                                    if !runtime
-                                                        .head
-                                                        .extra_yamnet_class_ids()
-                                                        .is_empty()
-                                                    {
-                                                        let mut extra = 0.0f32;
-                                                        for &class_id in
-                                                            runtime.head.extra_yamnet_class_ids()
-                                                        {
-                                                            if let Some(&score) =
-                                                                scores.get(class_id)
-                                                            {
-                                                                extra = extra.max(score);
-                                                            }
-                                                        }
-                                                        prob = prob.max(extra);
-                                                    }
-                                                    if !prob.is_finite() {
-                                                        eprintln!(
-                                                        "Disabling custom head '{}': non-finite probability",
-                                                        runtime.head.positive_label()
-                                                    );
-                                                        runtime.enabled = false;
-                                                        continue;
-                                                    }
-                                                    let p = prob.clamp(0.0, 1.0);
-                                                    beam_any_custom = beam_any_custom.max(p);
-                                                    beam_speech_custom = beam_speech_custom.max(
-                                                        p * custom_head_direction_weight(
-                                                            runtime.head.positive_label(),
-                                                        ),
-                                                    );
-                                                    fused_custom_counts[idx] =
-                                                        fused_custom_counts[idx].saturating_add(1);
-                                                    match args.beam_fusion {
-                                                        BeamFusionArg::Max => {
-                                                            fused_custom_primary[idx] =
-                                                                fused_custom_primary[idx].max(p);
-                                                        }
-                                                        BeamFusionArg::Mean => {
-                                                            fused_custom_primary[idx] += p;
-                                                        }
-                                                        BeamFusionArg::Max2Mean => {
-                                                            if p >= fused_custom_primary[idx] {
-                                                                fused_custom_secondary[idx] =
-                                                                    fused_custom_primary[idx];
-                                                                fused_custom_primary[idx] = p;
-                                                            } else if p > fused_custom_secondary
-                                                                [idx]
-                                                            {
-                                                                fused_custom_secondary[idx] = p;
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                Err(err) => {
-                                                    eprintln!(
-                                                        "Disabling custom head '{}': {}",
-                                                        runtime.head.positive_label(),
-                                                        err
-                                                    );
-                                                    runtime.enabled = false;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    None => {
-                                        if !missing_embeddings_once {
-                                            eprintln!(
-                                            "Disabling all custom heads: model output missing embeddings"
-                                        );
-                                            missing_embeddings_once = true;
-                                        }
-                                        for runtime in &mut custom_heads {
-                                            runtime.enabled = false;
-                                        }
-                                    }
-                                }
-                            }
-
-                            if let Some(steer_deg) = steer_deg {
-                                let priority_score = beam_direction_priority(
-                                    scores,
-                                    beam_speech_custom,
-                                    beam_any_custom,
-                                );
-                                if priority_score > 0.0 && priority_score.is_finite() {
-                                    beam_direction_evidence.push(BeamDirectionEvidence {
-                                        steer_deg,
-                                        priority_score,
-                                    });
-                                }
-                            }
-
-                            ok_beams += 1;
-                        };
+                    let mut fusion_context = PredictionFusionContext {
+                        beam_fusion: args.beam_fusion,
+                        custom_heads: &mut custom_heads,
+                        use_artifact_calibration,
+                    };
 
                     let spatial_ready = spatial_enabled
                         && spatial_ring
@@ -2035,49 +1727,30 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                                                 .copied()
                                                                 .flatten();
                                                             fuse_prediction(
+                                                                &mut inference_runtime,
+                                                                &mut prediction_fusion,
+                                                                &mut fusion_context,
                                                                 steer_deg,
                                                                 scores,
                                                                 batch_pred.embeddings_at(beam_idx),
                                                             );
                                                         } else {
-                                                            onnx_inference_failures =
-                                                                onnx_inference_failures
-                                                                    .saturating_add(1);
-                                                            if Instant::now().duration_since(
-                                                                last_inference_error_log,
-                                                            ) >= Duration::from_secs(5)
-                                                            {
-                                                                eprintln!(
-                                                                    "Batched output size mismatch: expected {}, got {}",
+                                                            inference_runtime
+                                                                .note_batched_onnx_output_mismatch(
                                                                     YAMNET_CLASS_COUNT,
-                                                                    scores.len()
+                                                                    scores.len(),
                                                                 );
-                                                                last_inference_error_log =
-                                                                    Instant::now();
-                                                            }
                                                         }
                                                     }
                                                 }
                                                 Err(err) => {
-                                                    onnx_inference_failures =
-                                                        onnx_inference_failures.saturating_add(1);
-                                                    if Instant::now()
-                                                        .duration_since(last_inference_error_log)
-                                                        >= Duration::from_secs(5)
-                                                    {
-                                                        eprintln!(
-                                                            "ONNX batch inference error: {}",
-                                                            err
-                                                        );
-                                                        last_inference_error_log = Instant::now();
-                                                    }
-                                                    beam_batch_enabled = false;
-                                                    if !beam_batch_disable_logged {
-                                                        eprintln!(
-                                                            "⚠ Disabling beam batching for this run and falling back to per-beam inference."
-                                                        );
-                                                        beam_batch_disable_logged = true;
-                                                    }
+                                                    inference_runtime.onnx_error(
+                                                        "ONNX batch inference error",
+                                                        &err,
+                                                    );
+                                                    inference_runtime.disable_beam_batch(
+                                                        &mut beam_batch_enabled,
+                                                    );
                                                     batch_failed = true;
                                                 }
                                             }
@@ -2095,29 +1768,24 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                                             .get(beam_idx)
                                                             .copied()
                                                             .flatten();
-                                                        fuse_prediction(steer_deg, scores, None);
+                                                        fuse_prediction(
+                                                            &mut inference_runtime,
+                                                            &mut prediction_fusion,
+                                                            &mut fusion_context,
+                                                            steer_deg,
+                                                            scores,
+                                                            None,
+                                                        );
                                                     }
                                                 }
                                                 Err(err) => {
-                                                    onnx_inference_failures =
-                                                        onnx_inference_failures.saturating_add(1);
-                                                    if Instant::now()
-                                                        .duration_since(last_inference_error_log)
-                                                        >= Duration::from_secs(5)
-                                                    {
-                                                        eprintln!(
-                                                            "ONNX batch inference error: {}",
-                                                            err
-                                                        );
-                                                        last_inference_error_log = Instant::now();
-                                                    }
-                                                    beam_batch_enabled = false;
-                                                    if !beam_batch_disable_logged {
-                                                        eprintln!(
-                                                            "⚠ Disabling beam batching for this run and falling back to per-beam inference."
-                                                        );
-                                                        beam_batch_disable_logged = true;
-                                                    }
+                                                    inference_runtime.onnx_error(
+                                                        "ONNX batch inference error",
+                                                        &err,
+                                                    );
+                                                    inference_runtime.disable_beam_batch(
+                                                        &mut beam_batch_enabled,
+                                                    );
                                                     batch_failed = true;
                                                 }
                                             }
@@ -2157,31 +1825,23 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                                                     .copied()
                                                                     .flatten();
                                                                 fuse_prediction(
+                                                                    &mut inference_runtime,
+                                                                    &mut prediction_fusion,
+                                                                    &mut fusion_context,
                                                                     steer_deg,
                                                                     pred_view.scores,
                                                                     pred_view.embeddings,
                                                                 );
                                                             } else {
-                                                                onnx_inference_failures =
-                                                                    onnx_inference_failures
-                                                                        .saturating_add(1);
+                                                                inference_runtime
+                                                                    .note_onnx_output_mismatch();
                                                             }
                                                         }
                                                         Err(err) => {
-                                                            onnx_inference_failures =
-                                                                onnx_inference_failures
-                                                                    .saturating_add(1);
-                                                            if Instant::now().duration_since(
-                                                                last_inference_error_log,
-                                                            ) >= Duration::from_secs(5)
-                                                            {
-                                                                eprintln!(
-                                                                    "ONNX fallback inference error: {}",
-                                                                    err
-                                                                );
-                                                                last_inference_error_log =
-                                                                    Instant::now();
-                                                            }
+                                                            inference_runtime.onnx_error(
+                                                                "ONNX fallback inference error",
+                                                                &err,
+                                                            );
                                                         }
                                                     }
                                                 } else {
@@ -2193,29 +1853,23 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                                                     .copied()
                                                                     .flatten();
                                                                 fuse_prediction(
-                                                                    steer_deg, scores, None,
+                                                                    &mut inference_runtime,
+                                                                    &mut prediction_fusion,
+                                                                    &mut fusion_context,
+                                                                    steer_deg,
+                                                                    scores,
+                                                                    None,
                                                                 );
                                                             } else {
-                                                                onnx_inference_failures =
-                                                                    onnx_inference_failures
-                                                                        .saturating_add(1);
+                                                                inference_runtime
+                                                                    .note_onnx_output_mismatch();
                                                             }
                                                         }
                                                         Err(err) => {
-                                                            onnx_inference_failures =
-                                                                onnx_inference_failures
-                                                                    .saturating_add(1);
-                                                            if Instant::now().duration_since(
-                                                                last_inference_error_log,
-                                                            ) >= Duration::from_secs(5)
-                                                            {
-                                                                eprintln!(
-                                                                    "ONNX fallback inference error: {}",
-                                                                    err
-                                                                );
-                                                                last_inference_error_log =
-                                                                    Instant::now();
-                                                            }
+                                                            inference_runtime.onnx_error(
+                                                                "ONNX fallback inference error",
+                                                                &err,
+                                                            );
                                                         }
                                                     }
                                                 }
@@ -2225,44 +1879,30 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                                 match rknn_model.predict(spec) {
                                                     Ok(scores) => {
                                                         if scores.len() == YAMNET_CLASS_COUNT {
-                                                            consecutive_rknn_failures = 0;
+                                                            inference_runtime.rknn_success();
                                                             let steer_deg = beam_steer_degs
                                                                 .get(beam_idx)
                                                                 .copied()
                                                                 .flatten();
                                                             fuse_prediction(
-                                                                steer_deg, scores, None,
+                                                                &mut inference_runtime,
+                                                                &mut prediction_fusion,
+                                                                &mut fusion_context,
+                                                                steer_deg,
+                                                                scores,
+                                                                None,
                                                             );
                                                         } else {
-                                                            rknn_inference_failures =
-                                                                rknn_inference_failures
-                                                                    .saturating_add(1);
+                                                            inference_runtime.rknn_bad_output_len();
                                                         }
                                                     }
                                                     Err(err) => {
-                                                        rknn_inference_failures =
-                                                            rknn_inference_failures
-                                                                .saturating_add(1);
-                                                        consecutive_rknn_failures =
-                                                            consecutive_rknn_failures
-                                                                .saturating_add(1);
-                                                        if Instant::now().duration_since(
-                                                            last_inference_error_log,
-                                                        ) >= Duration::from_secs(5)
-                                                        {
-                                                            eprintln!(
-                                                                "RKNN inference error: {}",
-                                                                err
+                                                        fallback_requested |= inference_runtime
+                                                            .rknn_error(
+                                                                &err,
+                                                                backend_auto,
+                                                                args.backend_fallback_threshold,
                                                             );
-                                                            last_inference_error_log =
-                                                                Instant::now();
-                                                        }
-                                                        if backend_auto
-                                                            && consecutive_rknn_failures
-                                                                >= args.backend_fallback_threshold
-                                                        {
-                                                            fallback_requested = true;
-                                                        }
                                                     }
                                                 }
                                             }
@@ -2302,31 +1942,23 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                                             == YAMNET_CLASS_COUNT
                                                         {
                                                             fuse_prediction(
+                                                                &mut inference_runtime,
+                                                                &mut prediction_fusion,
+                                                                &mut fusion_context,
                                                                 steer_deg,
                                                                 pred_view.scores,
                                                                 pred_view.embeddings,
                                                             );
                                                         } else {
-                                                            onnx_inference_failures =
-                                                                onnx_inference_failures
-                                                                    .saturating_add(1);
+                                                            inference_runtime
+                                                                .note_onnx_output_mismatch();
                                                         }
                                                     }
                                                     Err(err) => {
-                                                        onnx_inference_failures =
-                                                            onnx_inference_failures
-                                                                .saturating_add(1);
-                                                        if Instant::now().duration_since(
-                                                            last_inference_error_log,
-                                                        ) >= Duration::from_secs(5)
-                                                        {
-                                                            eprintln!(
-                                                                "ONNX inference error: {}",
-                                                                err
-                                                            );
-                                                            last_inference_error_log =
-                                                                Instant::now();
-                                                        }
+                                                        inference_runtime.onnx_error(
+                                                            "ONNX inference error",
+                                                            &err,
+                                                        );
                                                     }
                                                 }
                                             } else {
@@ -2334,29 +1966,23 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                                     Ok(scores) => {
                                                         if scores.len() == YAMNET_CLASS_COUNT {
                                                             fuse_prediction(
-                                                                steer_deg, scores, None,
+                                                                &mut inference_runtime,
+                                                                &mut prediction_fusion,
+                                                                &mut fusion_context,
+                                                                steer_deg,
+                                                                scores,
+                                                                None,
                                                             );
                                                         } else {
-                                                            onnx_inference_failures =
-                                                                onnx_inference_failures
-                                                                    .saturating_add(1);
+                                                            inference_runtime
+                                                                .note_onnx_output_mismatch();
                                                         }
                                                     }
                                                     Err(err) => {
-                                                        onnx_inference_failures =
-                                                            onnx_inference_failures
-                                                                .saturating_add(1);
-                                                        if Instant::now().duration_since(
-                                                            last_inference_error_log,
-                                                        ) >= Duration::from_secs(5)
-                                                        {
-                                                            eprintln!(
-                                                                "ONNX inference error: {}",
-                                                                err
-                                                            );
-                                                            last_inference_error_log =
-                                                                Instant::now();
-                                                        }
+                                                        inference_runtime.onnx_error(
+                                                            "ONNX inference error",
+                                                            &err,
+                                                        );
                                                     }
                                                 }
                                             }
@@ -2366,32 +1992,26 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                             match rknn_model.predict(spec) {
                                                 Ok(scores) => {
                                                     if scores.len() == YAMNET_CLASS_COUNT {
-                                                        consecutive_rknn_failures = 0;
-                                                        fuse_prediction(steer_deg, scores, None);
+                                                        inference_runtime.rknn_success();
+                                                        fuse_prediction(
+                                                            &mut inference_runtime,
+                                                            &mut prediction_fusion,
+                                                            &mut fusion_context,
+                                                            steer_deg,
+                                                            scores,
+                                                            None,
+                                                        );
                                                     } else {
-                                                        rknn_inference_failures =
-                                                            rknn_inference_failures
-                                                                .saturating_add(1);
+                                                        inference_runtime.rknn_bad_output_len();
                                                     }
                                                 }
                                                 Err(err) => {
-                                                    rknn_inference_failures =
-                                                        rknn_inference_failures.saturating_add(1);
-                                                    consecutive_rknn_failures =
-                                                        consecutive_rknn_failures.saturating_add(1);
-                                                    if Instant::now()
-                                                        .duration_since(last_inference_error_log)
-                                                        >= Duration::from_secs(5)
-                                                    {
-                                                        eprintln!("RKNN inference error: {}", err);
-                                                        last_inference_error_log = Instant::now();
-                                                    }
-                                                    if backend_auto
-                                                        && consecutive_rknn_failures
-                                                            >= args.backend_fallback_threshold
-                                                    {
-                                                        fallback_requested = true;
-                                                    }
+                                                    fallback_requested |= inference_runtime
+                                                        .rknn_error(
+                                                            &err,
+                                                            backend_auto,
+                                                            args.backend_fallback_threshold,
+                                                        );
                                                 }
                                             }
                                         }
@@ -2439,6 +2059,9 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                     total_inference_time += result.inference_time;
                                     if result.scores.len() == YAMNET_CLASS_COUNT {
                                         fuse_prediction(
+                                            &mut inference_runtime,
+                                            &mut prediction_fusion,
+                                            &mut fusion_context,
                                             None,
                                             &result.scores,
                                             result.embeddings.as_deref(),
@@ -2470,47 +2093,41 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                             Ok(pred_view) => {
                                                 if pred_view.scores.len() == YAMNET_CLASS_COUNT {
                                                     fuse_prediction(
+                                                        &mut inference_runtime,
+                                                        &mut prediction_fusion,
+                                                        &mut fusion_context,
                                                         None,
                                                         pred_view.scores,
                                                         pred_view.embeddings,
                                                     );
                                                 } else {
-                                                    onnx_inference_failures =
-                                                        onnx_inference_failures.saturating_add(1);
+                                                    inference_runtime.note_onnx_output_mismatch();
                                                 }
                                             }
                                             Err(err) => {
-                                                onnx_inference_failures =
-                                                    onnx_inference_failures.saturating_add(1);
-                                                if Instant::now()
-                                                    .duration_since(last_inference_error_log)
-                                                    >= Duration::from_secs(5)
-                                                {
-                                                    eprintln!("ONNX inference error: {}", err);
-                                                    last_inference_error_log = Instant::now();
-                                                }
+                                                inference_runtime
+                                                    .onnx_error("ONNX inference error", &err);
                                             }
                                         }
                                     } else {
                                         match onnx_model.predict(spec) {
                                             Ok(scores) => {
                                                 if scores.len() == YAMNET_CLASS_COUNT {
-                                                    fuse_prediction(None, scores, None);
+                                                    fuse_prediction(
+                                                        &mut inference_runtime,
+                                                        &mut prediction_fusion,
+                                                        &mut fusion_context,
+                                                        None,
+                                                        scores,
+                                                        None,
+                                                    );
                                                 } else {
-                                                    onnx_inference_failures =
-                                                        onnx_inference_failures.saturating_add(1);
+                                                    inference_runtime.note_onnx_output_mismatch();
                                                 }
                                             }
                                             Err(err) => {
-                                                onnx_inference_failures =
-                                                    onnx_inference_failures.saturating_add(1);
-                                                if Instant::now()
-                                                    .duration_since(last_inference_error_log)
-                                                    >= Duration::from_secs(5)
-                                                {
-                                                    eprintln!("ONNX inference error: {}", err);
-                                                    last_inference_error_log = Instant::now();
-                                                }
+                                                inference_runtime
+                                                    .onnx_error("ONNX inference error", &err);
                                             }
                                         }
                                     }
@@ -2519,30 +2136,25 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                 ModelRuntime::Rknn(rknn_model) => match rknn_model.predict(spec) {
                                     Ok(scores) => {
                                         if scores.len() == YAMNET_CLASS_COUNT {
-                                            consecutive_rknn_failures = 0;
-                                            fuse_prediction(None, scores, None);
+                                            inference_runtime.rknn_success();
+                                            fuse_prediction(
+                                                &mut inference_runtime,
+                                                &mut prediction_fusion,
+                                                &mut fusion_context,
+                                                None,
+                                                scores,
+                                                None,
+                                            );
                                         } else {
-                                            rknn_inference_failures =
-                                                rknn_inference_failures.saturating_add(1);
+                                            inference_runtime.rknn_bad_output_len();
                                         }
                                     }
                                     Err(err) => {
-                                        rknn_inference_failures =
-                                            rknn_inference_failures.saturating_add(1);
-                                        consecutive_rknn_failures =
-                                            consecutive_rknn_failures.saturating_add(1);
-                                        if Instant::now().duration_since(last_inference_error_log)
-                                            >= Duration::from_secs(5)
-                                        {
-                                            eprintln!("RKNN inference error: {}", err);
-                                            last_inference_error_log = Instant::now();
-                                        }
-                                        if backend_auto
-                                            && consecutive_rknn_failures
-                                                >= args.backend_fallback_threshold
-                                        {
-                                            fallback_requested = true;
-                                        }
+                                        fallback_requested |= inference_runtime.rknn_error(
+                                            &err,
+                                            backend_auto,
+                                            args.backend_fallback_threshold,
+                                        );
                                     }
                                 },
                             }
@@ -2559,13 +2171,12 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     {
                         eprintln!(
                             "RKNN unhealthy ({} consecutive failures). Attempting fallback to ONNX...",
-                            consecutive_rknn_failures
+                            inference_runtime.consecutive_rknn_failures()
                         );
                         match YamnetModel::new(&args.model, ort_threads) {
                             Ok(onnx_model) => {
                                 model = ModelRuntime::Onnx(onnx_model);
-                                backend_fallbacks = backend_fallbacks.saturating_add(1);
-                                consecutive_rknn_failures = 0;
+                                inference_runtime.note_backend_fallback_success();
                                 eprintln!("Backend fallback complete: using ONNX.");
                             }
                             Err(err) => {
@@ -2574,7 +2185,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                      Resetting failure counter and continuing with RKNN."
                                 );
                                 // Reset counter to avoid re-triggering fallback every single frame.
-                                consecutive_rknn_failures = 0;
+                                inference_runtime.note_backend_fallback_failure();
                             }
                         }
                     }
@@ -2583,7 +2194,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 if let Some(estimate) = doa_estimate {
                     doa_estimate = Some(refine_doa_with_beam_evidence(
                         estimate,
-                        &beam_direction_evidence,
+                        prediction_fusion.direction_evidence(),
                     ));
                 }
 
@@ -2605,37 +2216,8 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     }
                 }
 
-                if ok_beams > 0 {
-                    finalize_fused_scores(
-                        args.beam_fusion,
-                        &mut fused_scores,
-                        &fused_scores_second,
-                        ok_beams,
-                    );
-                    for idx in 0..custom_heads.len() {
-                        let count = fused_custom_counts[idx];
-                        if count == 0 {
-                            fused_custom_probs[idx] = None;
-                            continue;
-                        }
-                        let value = match args.beam_fusion {
-                            BeamFusionArg::Max => fused_custom_primary[idx],
-                            BeamFusionArg::Mean => fused_custom_primary[idx] / count as f32,
-                            BeamFusionArg::Max2Mean => {
-                                if count >= 2 && fused_custom_secondary[idx].is_finite() {
-                                    0.5 * (fused_custom_primary[idx] + fused_custom_secondary[idx])
-                                } else {
-                                    fused_custom_primary[idx]
-                                }
-                            }
-                        };
-                        fused_custom_probs[idx] = if value.is_finite() {
-                            Some(value.clamp(0.0, 1.0))
-                        } else {
-                            None
-                        };
-                    }
-
+                if prediction_fusion.ok_beams() > 0 {
+                    prediction_fusion.finalize(args.beam_fusion);
                     if args.profile {
                         eprintln!(
                             "FFT: {:.2}ms | Inference: {:.2}ms",
@@ -2644,7 +2226,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                         );
                     }
 
-                    let smoothed = smoother.update(&fused_scores);
+                    let smoothed = smoother.update(prediction_fusion.scores());
                     let states = hysteresis.update(smoothed);
 
                     classifier.check_targets_from_state_into(smoothed, states, &mut targets);
@@ -2665,7 +2247,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                         if !runtime.enabled {
                             continue;
                         }
-                        if let Some(raw_prob) = fused_custom_probs[idx] {
+                        if let Some(raw_prob) = prediction_fusion.custom_prob(idx) {
                             let smoothed_prob = runtime.smoother.update(&[raw_prob])[0];
                             let active = runtime.hysteresis.update(&[smoothed_prob])[0];
                             if active || smoothed_prob >= runtime.off_threshold {
@@ -2678,7 +2260,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                         }
                     }
                     frame_speech_priority =
-                        speech_priority_from_frame(&fused_scores, &custom_views);
+                        speech_priority_from_frame(prediction_fusion.scores(), &custom_views);
                     let has_active_custom = custom_views.iter().any(|view| view.active);
                     let (recognition_status, recognition_reason) = if !targets.is_empty() {
                         (
@@ -2756,7 +2338,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                         "",
                     );
                 }
-                if adaptive_idle_enabled && ok_beams > 0 {
+                if adaptive_idle_enabled && prediction_fusion.ok_beams() > 0 {
                     adaptive_idle.note_inference_activity(inference_activity);
                 }
                 if let Some(scorer) = replay_scorer.as_mut() {
@@ -2782,7 +2364,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                         frame_start,
                         frame_done: Instant::now(),
                         backend: model.backend_name(),
-                        ok_beams,
+                        ok_beams: prediction_fusion.ok_beams(),
                         rms,
                         total_fft: total_fft_time,
                         total_inference: total_inference_time,
@@ -2928,45 +2510,4 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
 
     println!("\nStopped.");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::angle_distance_deg;
-    use super::{refine_doa_with_beam_evidence, BeamDirectionEvidence};
-    use yamnet_rust::spatial::DoaEstimate;
-
-    #[test]
-    fn beam_refinement_can_prefer_secondary_speech_candidate() {
-        let estimate = DoaEstimate {
-            raw_deg: 18.0,
-            geometry_deg: 18.0,
-            secondary_deg: Some(72.0),
-            confidence: 0.42,
-            beam_score: 0.0,
-            best_err: 0.16,
-            second_err: 0.19,
-            valid_pairs: 10,
-        };
-        let evidence = [
-            BeamDirectionEvidence {
-                steer_deg: 68.0,
-                priority_score: 0.82,
-            },
-            BeamDirectionEvidence {
-                steer_deg: 74.0,
-                priority_score: 0.88,
-            },
-            BeamDirectionEvidence {
-                steer_deg: 24.0,
-                priority_score: 0.18,
-            },
-        ];
-        let refined = refine_doa_with_beam_evidence(estimate, &evidence);
-        assert!(
-            angle_distance_deg(refined.raw_deg, 72.0) < angle_distance_deg(refined.raw_deg, 18.0),
-            "expected beam evidence to pull direction toward the stronger secondary candidate"
-        );
-        assert!(refined.beam_score > 0.2);
-    }
 }
