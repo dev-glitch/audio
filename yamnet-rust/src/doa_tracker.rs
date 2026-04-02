@@ -1,0 +1,556 @@
+use yamnet_rust::spatial::{normalize_angle_deg, DoaEstimate};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DoaFrameDecision {
+    pub(crate) raw_deg: Option<f32>,
+    pub(crate) geometry_deg: Option<f32>,
+    pub(crate) secondary_deg: Option<f32>,
+    pub(crate) output_deg: Option<f32>,
+    pub(crate) confidence: f32,
+    pub(crate) beam_score: f32,
+    pub(crate) geometry_pull_deg: Option<f32>,
+    pub(crate) secondary_gap_deg: Option<f32>,
+    pub(crate) best_err: Option<f32>,
+    pub(crate) second_err: Option<f32>,
+    pub(crate) valid_pairs: usize,
+    pub(crate) status: DoaDecisionStatus,
+    pub(crate) reason: DoaDecisionReason,
+    pub(crate) jump_deg: Option<f32>,
+    pub(crate) rms_ratio: Option<f32>,
+    pub(crate) stale_frames: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum DoaDecisionStatus {
+    Accepted,
+    Held,
+    Stale,
+    #[default]
+    Suppressed,
+}
+
+impl DoaDecisionStatus {
+    pub(crate) fn csv_name(self) -> &'static str {
+        match self {
+            DoaDecisionStatus::Accepted => "accepted",
+            DoaDecisionStatus::Held => "held",
+            DoaDecisionStatus::Stale => "stale",
+            DoaDecisionStatus::Suppressed => "suppressed",
+        }
+    }
+
+    pub(crate) fn display_name(self) -> &'static str {
+        match self {
+            DoaDecisionStatus::Accepted => "fresh",
+            DoaDecisionStatus::Held => "hold",
+            DoaDecisionStatus::Stale => "stale",
+            DoaDecisionStatus::Suppressed => "suppressed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum DoaDecisionReason {
+    Accepted,
+    AcceptedStrongJump,
+    AcceptedOnsetJump,
+    #[default]
+    NoEstimate,
+    LowRms,
+    LowConfidence,
+    LowPairs,
+    InvalidAngle,
+    JumpGuardPending,
+}
+
+impl DoaDecisionReason {
+    pub(crate) fn csv_name(self) -> &'static str {
+        match self {
+            DoaDecisionReason::Accepted => "accepted",
+            DoaDecisionReason::AcceptedStrongJump => "accepted_strong_jump",
+            DoaDecisionReason::AcceptedOnsetJump => "accepted_onset_jump",
+            DoaDecisionReason::NoEstimate => "no_estimate",
+            DoaDecisionReason::LowRms => "low_rms",
+            DoaDecisionReason::LowConfidence => "low_confidence",
+            DoaDecisionReason::LowPairs => "low_pairs",
+            DoaDecisionReason::InvalidAngle => "invalid_angle",
+            DoaDecisionReason::JumpGuardPending => "jump_guard_pending",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DoaJumpAction {
+    AcceptNormal,
+    AcceptStrongJump,
+    AcceptOnsetJump,
+    Delay,
+}
+
+struct DoaSmoother {
+    alpha: f32,
+    state_xy: Option<(f32, f32)>,
+}
+
+impl DoaSmoother {
+    fn new(alpha: f32) -> Self {
+        Self {
+            alpha: alpha.clamp(0.0, 0.9999),
+            state_xy: None,
+        }
+    }
+
+    fn update_deg(&mut self, doa_deg: f32) -> f32 {
+        if self.alpha <= 0.0 {
+            return doa_deg;
+        }
+        let rad = doa_deg.to_radians();
+        let x = rad.cos();
+        let y = rad.sin();
+        let (sx, sy) = match self.state_xy {
+            None => (x, y),
+            Some((sx, sy)) => {
+                let a = self.alpha;
+                let nx = a.mul_add(sx - x, x);
+                let ny = a.mul_add(sy - y, y);
+                let norm = nx.mul_add(nx, ny * ny).sqrt().max(1e-9);
+                (nx / norm, ny / norm)
+            }
+        };
+        self.state_xy = Some((sx, sy));
+        sy.atan2(sx).to_degrees()
+    }
+}
+
+pub(crate) struct DoaTracker {
+    smoother: DoaSmoother,
+    last_output_deg: Option<f32>,
+    rejected_frames: usize,
+    hold_frames: usize,
+    pub(crate) prev_rms: Option<f32>,
+    pending_jump_deg: Option<f32>,
+    pending_jump_streak: usize,
+    config: DoaTrackerConfig,
+}
+
+impl DoaTracker {
+    #[cfg(test)]
+    fn new(alpha: f32, hold_frames: usize) -> Self {
+        Self::with_config(alpha, hold_frames, DoaTrackerConfig::default())
+    }
+
+    pub(crate) fn with_config(alpha: f32, hold_frames: usize, config: DoaTrackerConfig) -> Self {
+        Self {
+            smoother: DoaSmoother::new(alpha),
+            last_output_deg: None,
+            rejected_frames: 0,
+            hold_frames,
+            prev_rms: None,
+            pending_jump_deg: None,
+            pending_jump_streak: 0,
+            config: config.sanitized(),
+        }
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        estimate: Option<DoaEstimate>,
+        rms: f32,
+        min_rms: f32,
+        min_confidence: f32,
+        min_valid_pairs: usize,
+        offset_deg: f32,
+    ) -> DoaFrameDecision {
+        let rms_ratio = compute_rms_ratio(self.prev_rms, rms);
+        let jump_deg = estimate.and_then(|est| {
+            self.last_output_deg.map(|prev| {
+                let candidate_output = normalize_angle_deg(est.raw_deg + offset_deg);
+                angle_distance_deg(candidate_output, prev)
+            })
+        });
+        let mut decision = DoaFrameDecision {
+            raw_deg: estimate.map(|est| est.raw_deg),
+            geometry_deg: estimate.map(|est| est.geometry_deg),
+            secondary_deg: estimate.and_then(|est| est.secondary_deg),
+            output_deg: None,
+            confidence: estimate.map(|est| est.confidence).unwrap_or(0.0),
+            beam_score: estimate.map(|est| est.beam_score).unwrap_or(0.0),
+            geometry_pull_deg: estimate
+                .map(|est| angle_distance_deg(est.raw_deg, est.geometry_deg)),
+            secondary_gap_deg: estimate.and_then(|est| {
+                est.secondary_deg
+                    .map(|secondary| angle_distance_deg(est.geometry_deg, secondary))
+            }),
+            best_err: estimate.and_then(|est| est.best_err.is_finite().then_some(est.best_err)),
+            second_err: estimate
+                .and_then(|est| est.second_err.is_finite().then_some(est.second_err)),
+            valid_pairs: estimate.map(|est| est.valid_pairs).unwrap_or(0),
+            status: DoaDecisionStatus::Suppressed,
+            reason: DoaDecisionReason::NoEstimate,
+            jump_deg,
+            rms_ratio,
+            stale_frames: self.rejected_frames,
+        };
+
+        let accepted = match estimate {
+            None => {
+                decision.reason = DoaDecisionReason::NoEstimate;
+                false
+            }
+            Some(_) if rms < min_rms => {
+                decision.reason = DoaDecisionReason::LowRms;
+                false
+            }
+            Some(est) if est.confidence < min_confidence => {
+                decision.reason = DoaDecisionReason::LowConfidence;
+                false
+            }
+            Some(est) if est.valid_pairs < min_valid_pairs => {
+                decision.reason = DoaDecisionReason::LowPairs;
+                false
+            }
+            Some(est) if !est.raw_deg.is_finite() => {
+                decision.reason = DoaDecisionReason::InvalidAngle;
+                false
+            }
+            Some(_) => true,
+        };
+
+        if accepted {
+            let est = estimate.expect("accepted estimate must exist");
+            let raw = est.raw_deg;
+            let candidate_output = normalize_angle_deg(raw + offset_deg);
+            match self.jump_action(candidate_output, est.confidence, min_confidence, rms) {
+                DoaJumpAction::Delay => {
+                    decision.reason = DoaDecisionReason::JumpGuardPending;
+                    let delayed = self.reject(decision);
+                    self.prev_rms = Some(rms);
+                    return delayed;
+                }
+                DoaJumpAction::AcceptNormal => {
+                    decision.reason = DoaDecisionReason::Accepted;
+                }
+                DoaJumpAction::AcceptStrongJump => {
+                    decision.reason = DoaDecisionReason::AcceptedStrongJump;
+                }
+                DoaJumpAction::AcceptOnsetJump => {
+                    decision.reason = DoaDecisionReason::AcceptedOnsetJump;
+                }
+            }
+
+            self.clear_pending_jump();
+            let smoothed = self.smoother.update_deg(raw);
+            let output = normalize_angle_deg(smoothed + offset_deg);
+            self.last_output_deg = Some(output);
+            self.rejected_frames = 0;
+            decision.stale_frames = 0;
+            decision.output_deg = Some(output);
+            decision.status = DoaDecisionStatus::Accepted;
+            self.prev_rms = Some(rms);
+            return decision;
+        }
+
+        self.clear_pending_jump();
+        let rejected = self.reject(decision);
+        self.prev_rms = Some(rms);
+        rejected
+    }
+
+    fn jump_action(
+        &mut self,
+        candidate_output: f32,
+        confidence: f32,
+        min_confidence: f32,
+        rms: f32,
+    ) -> DoaJumpAction {
+        const DOA_JUMP_CONFIDENCE_MARGIN: f32 = 0.20;
+        const DOA_JUMP_CONFIDENCE_FLOOR: f32 = 0.45;
+
+        let Some(prev) = self.last_output_deg else {
+            return DoaJumpAction::AcceptNormal;
+        };
+        let jump_deg = angle_distance_deg(candidate_output, prev);
+        if jump_deg <= self.config.jump_guard_deg {
+            return DoaJumpAction::AcceptNormal;
+        }
+
+        let strong_jump = confidence
+            >= (min_confidence + DOA_JUMP_CONFIDENCE_MARGIN).max(DOA_JUMP_CONFIDENCE_FLOOR);
+        if strong_jump {
+            return DoaJumpAction::AcceptStrongJump;
+        }
+        if self.has_fresh_onset(rms) {
+            return DoaJumpAction::AcceptOnsetJump;
+        }
+
+        let pending_match_deg = (self.config.jump_guard_deg * 0.4).clamp(10.0, 30.0);
+
+        match self.pending_jump_deg {
+            Some(pending) if angle_distance_deg(candidate_output, pending) <= pending_match_deg => {
+                self.pending_jump_streak = self.pending_jump_streak.saturating_add(1);
+            }
+            _ => {
+                self.pending_jump_deg = Some(candidate_output);
+                self.pending_jump_streak = 1;
+            }
+        }
+
+        if self.pending_jump_streak < self.config.jump_confirm_frames {
+            DoaJumpAction::Delay
+        } else {
+            DoaJumpAction::AcceptNormal
+        }
+    }
+
+    fn clear_pending_jump(&mut self) {
+        self.pending_jump_deg = None;
+        self.pending_jump_streak = 0;
+    }
+
+    fn has_fresh_onset(&self, rms: f32) -> bool {
+        if self.config.onset_rms_ratio <= 0.0 {
+            return false;
+        }
+
+        let Some(prev_rms) = self.prev_rms else {
+            return false;
+        };
+        if prev_rms <= 1e-6 {
+            return rms >= 1e-4;
+        }
+        rms >= prev_rms * self.config.onset_rms_ratio
+    }
+
+    fn reject(&mut self, mut decision: DoaFrameDecision) -> DoaFrameDecision {
+        if let Some(prev) = self.last_output_deg {
+            self.rejected_frames = self.rejected_frames.saturating_add(1);
+            decision.output_deg = Some(prev);
+            decision.stale_frames = self.rejected_frames;
+            decision.status = if self.rejected_frames <= self.hold_frames {
+                DoaDecisionStatus::Held
+            } else {
+                DoaDecisionStatus::Stale
+            };
+            return decision;
+        }
+
+        self.last_output_deg = None;
+        self.rejected_frames = 0;
+        decision.stale_frames = 0;
+        decision.status = DoaDecisionStatus::Suppressed;
+        decision
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DoaTrackerConfig {
+    pub(crate) jump_guard_deg: f32,
+    pub(crate) jump_confirm_frames: usize,
+    pub(crate) onset_rms_ratio: f32,
+}
+
+impl Default for DoaTrackerConfig {
+    fn default() -> Self {
+        Self {
+            jump_guard_deg: 75.0,
+            jump_confirm_frames: 2,
+            onset_rms_ratio: 1.08,
+        }
+    }
+}
+
+impl DoaTrackerConfig {
+    fn sanitized(self) -> Self {
+        Self {
+            jump_guard_deg: if self.jump_guard_deg.is_finite() {
+                self.jump_guard_deg.max(5.0)
+            } else {
+                75.0
+            },
+            jump_confirm_frames: self.jump_confirm_frames.max(1),
+            onset_rms_ratio: if self.onset_rms_ratio.is_finite() {
+                self.onset_rms_ratio
+            } else {
+                1.08
+            },
+        }
+    }
+}
+
+pub(crate) fn angle_distance_deg(a: f32, b: f32) -> f32 {
+    normalize_angle_deg(a - b).abs()
+}
+
+fn compute_rms_ratio(prev_rms: Option<f32>, rms: f32) -> Option<f32> {
+    let prev = prev_rms?;
+    if prev <= 1e-9 {
+        if rms <= 1e-9 {
+            Some(1.0)
+        } else {
+            None
+        }
+    } else {
+        Some(rms / prev)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DoaDecisionReason, DoaDecisionStatus, DoaTracker, DoaTrackerConfig};
+    use yamnet_rust::spatial::DoaEstimate;
+
+    #[test]
+    fn doa_tracker_holds_last_good_angle_for_three_frames() {
+        let mut tracker = DoaTracker::new(0.0, 3);
+        let accepted = tracker.update(
+            Some(DoaEstimate {
+                raw_deg: 12.0,
+                geometry_deg: 12.0,
+                secondary_deg: Some(58.0),
+                confidence: 0.8,
+                beam_score: 0.0,
+                best_err: 0.1,
+                second_err: 0.4,
+                valid_pairs: 8,
+            }),
+            0.1,
+            0.01,
+            0.15,
+            4,
+            0.0,
+        );
+        assert_eq!(accepted.output_deg, Some(12.0));
+        assert_eq!(accepted.status, DoaDecisionStatus::Accepted);
+        assert_eq!(accepted.reason, DoaDecisionReason::Accepted);
+
+        for _ in 0..3 {
+            let held = tracker.update(None, 0.1, 0.01, 0.15, 4, 0.0);
+            assert_eq!(held.output_deg, Some(12.0));
+            assert_eq!(held.status, DoaDecisionStatus::Held);
+            assert_eq!(held.reason, DoaDecisionReason::NoEstimate);
+        }
+
+        let stale = tracker.update(None, 0.1, 0.01, 0.15, 4, 0.0);
+        assert_eq!(stale.output_deg, Some(12.0));
+        assert_eq!(stale.status, DoaDecisionStatus::Stale);
+        assert_eq!(stale.reason, DoaDecisionReason::NoEstimate);
+        assert_eq!(stale.stale_frames, 4);
+    }
+
+    #[test]
+    fn doa_tracker_delays_weak_large_jumps_until_confirmed() {
+        let mut tracker = DoaTracker::new(0.0, 3);
+        let accepted = tracker.update(
+            Some(DoaEstimate {
+                raw_deg: 12.0,
+                geometry_deg: 12.0,
+                secondary_deg: None,
+                confidence: 0.8,
+                beam_score: 0.0,
+                best_err: 0.1,
+                second_err: 0.4,
+                valid_pairs: 8,
+            }),
+            0.1,
+            0.01,
+            0.15,
+            4,
+            0.0,
+        );
+        assert_eq!(accepted.output_deg, Some(12.0));
+
+        let first_jump = tracker.update(
+            Some(DoaEstimate {
+                raw_deg: 150.0,
+                geometry_deg: 150.0,
+                secondary_deg: Some(-40.0),
+                confidence: 0.28,
+                beam_score: 0.0,
+                best_err: 0.1,
+                second_err: 0.5,
+                valid_pairs: 8,
+            }),
+            0.1,
+            0.01,
+            0.15,
+            4,
+            0.0,
+        );
+        assert_eq!(first_jump.output_deg, Some(12.0));
+        assert_eq!(first_jump.status, DoaDecisionStatus::Held);
+        assert_eq!(first_jump.reason, DoaDecisionReason::JumpGuardPending);
+
+        let confirmed_jump = tracker.update(
+            Some(DoaEstimate {
+                raw_deg: 148.0,
+                geometry_deg: 148.0,
+                secondary_deg: Some(-44.0),
+                confidence: 0.28,
+                beam_score: 0.0,
+                best_err: 0.1,
+                second_err: 0.5,
+                valid_pairs: 8,
+            }),
+            0.1,
+            0.01,
+            0.15,
+            4,
+            0.0,
+        );
+        assert_eq!(confirmed_jump.output_deg, Some(148.0));
+        assert_eq!(confirmed_jump.status, DoaDecisionStatus::Accepted);
+        assert_eq!(confirmed_jump.reason, DoaDecisionReason::Accepted);
+    }
+
+    #[test]
+    fn doa_tracker_allows_large_jump_on_fresh_onset() {
+        let mut tracker = DoaTracker::with_config(
+            0.0,
+            3,
+            DoaTrackerConfig {
+                jump_guard_deg: 75.0,
+                jump_confirm_frames: 2,
+                onset_rms_ratio: 1.05,
+            },
+        );
+        let accepted = tracker.update(
+            Some(DoaEstimate {
+                raw_deg: 12.0,
+                geometry_deg: 12.0,
+                secondary_deg: None,
+                confidence: 0.8,
+                beam_score: 0.0,
+                best_err: 0.1,
+                second_err: 0.4,
+                valid_pairs: 8,
+            }),
+            0.10,
+            0.01,
+            0.15,
+            4,
+            0.0,
+        );
+        assert_eq!(accepted.output_deg, Some(12.0));
+
+        let onset_jump = tracker.update(
+            Some(DoaEstimate {
+                raw_deg: 150.0,
+                geometry_deg: 150.0,
+                secondary_deg: Some(-42.0),
+                confidence: 0.28,
+                beam_score: 0.0,
+                best_err: 0.1,
+                second_err: 0.5,
+                valid_pairs: 8,
+            }),
+            0.115,
+            0.01,
+            0.15,
+            4,
+            0.0,
+        );
+        assert_eq!(onset_jump.output_deg, Some(150.0));
+        assert_eq!(onset_jump.status, DoaDecisionStatus::Accepted);
+        assert_eq!(onset_jump.reason, DoaDecisionReason::AcceptedOnsetJump);
+    }
+}

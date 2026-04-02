@@ -116,6 +116,8 @@ recommend_path = out_root / "recommended_runtime_args.txt"
 PRESETS = ("uma16", "uma16-mirrored")
 
 def normalize(angle):
+    if not math.isfinite(angle):
+        return 0.0
     while angle <= -180.0:
         angle += 360.0
     while angle > 180.0:
