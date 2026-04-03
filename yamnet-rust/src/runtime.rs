@@ -1,8 +1,73 @@
 use std::fmt::Display;
 use std::time::{Duration, Instant};
+#[cfg(feature = "rknn")]
+use yamnet_rust::rknn_runtime::RKNNRuntime;
+use yamnet_rust::{feature_extraction::FeatureExtractor, inference::YamnetModel};
 
 const INFERENCE_ERROR_LOG_THROTTLE: Duration = Duration::from_secs(5);
 const INFERENCE_ERROR_LOG_PRIME: Duration = Duration::from_secs(60);
+
+pub(crate) enum ModelRuntime {
+    Onnx(YamnetModel),
+    #[cfg(feature = "rknn")]
+    Rknn(RKNNRuntime),
+}
+
+pub(crate) const YAMNET_CLASS_COUNT: usize = 521;
+
+#[inline]
+pub(crate) fn maybe_simulate_delay(delay: Option<Duration>) {
+    yamnet_rust::maybe_simulate_delay(delay);
+}
+
+#[inline]
+pub(crate) fn compute_spec_with_optional_delay<'a>(
+    extractor: &'a mut FeatureExtractor,
+    waveform_16k: &[f32],
+    latency_enabled: bool,
+    total_fft_time: &mut Duration,
+    delay: Option<Duration>,
+) -> &'a [f32] {
+    if latency_enabled {
+        let t_fft_start = Instant::now();
+        let spec = extractor.compute_log_mel_spectrogram(waveform_16k);
+        maybe_simulate_delay(delay);
+        *total_fft_time += t_fft_start.elapsed();
+        spec
+    } else {
+        let spec = extractor.compute_log_mel_spectrogram(waveform_16k);
+        maybe_simulate_delay(delay);
+        spec
+    }
+}
+
+impl ModelRuntime {
+    pub(crate) fn backend_name(&self) -> &'static str {
+        match self {
+            Self::Onnx(_) => "onnx",
+            #[cfg(feature = "rknn")]
+            Self::Rknn(_) => "rknn",
+        }
+    }
+
+    pub(crate) fn has_embeddings(&self) -> bool {
+        match self {
+            Self::Onnx(model) => model.has_embeddings(),
+            #[cfg(feature = "rknn")]
+            Self::Rknn(_) => false,
+        }
+    }
+
+    pub(crate) fn describe_io(&self) -> String {
+        match self {
+            Self::Onnx(model) => model.describe_io(),
+            #[cfg(feature = "rknn")]
+            Self::Rknn(_) => {
+                "RKNN backend: spectrogram input [1,96,64], scores output [1,521]".to_string()
+            }
+        }
+    }
+}
 
 pub(crate) struct InferenceRuntimeState {
     onnx_inference_failures: u64,

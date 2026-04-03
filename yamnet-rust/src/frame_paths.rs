@@ -1,7 +1,7 @@
 use crate::direction::{PredictionFusionContext, PredictionFusionState};
-use crate::runtime::InferenceRuntimeState;
-use crate::{
-    compute_spec_with_optional_delay, maybe_simulate_delay, ModelRuntime, YAMNET_CLASS_COUNT,
+use crate::runtime::{
+    compute_spec_with_optional_delay, maybe_simulate_delay, InferenceRuntimeState, ModelRuntime,
+    YAMNET_CLASS_COUNT,
 };
 use smallvec::SmallVec;
 use std::time::{Duration, Instant};
