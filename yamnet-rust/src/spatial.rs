@@ -471,9 +471,9 @@ impl SpatialFilterScaffold {
         }
 
         let primary_doa = doa_estimate.raw_deg;
-        let secondary_doa = doa_estimate.secondary_deg.filter(|secondary| {
-            beams >= 4 && angle_distance_deg(primary_doa, *secondary) >= 24.0
-        });
+        let secondary_doa = doa_estimate
+            .secondary_deg
+            .filter(|secondary| beams >= 4 && angle_distance_deg(primary_doa, *secondary) >= 24.0);
         if let Some(secondary) = secondary_doa {
             let secondary_beams = (beams / 2).max(1);
             let primary_beams = beams.saturating_sub(secondary_beams).max(1);

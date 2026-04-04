@@ -295,10 +295,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    println!(
-        "Tap rounds: {}",
-        rounds,
-    );
+    println!("Tap rounds: {}", rounds,);
     println!(
         "Tip: play a short noise burst near the target mic each round (tap/sweep/click). Keep other sounds quiet.\n"
     );
@@ -510,15 +507,21 @@ fn run_known_angle_capture(
 ) -> Result<()> {
     let capture_dir = PathBuf::from(&args.capture_dir);
     fs::create_dir_all(&capture_dir).with_context(|| {
-        format!("Failed to create capture directory '{}'", capture_dir.display())
+        format!(
+            "Failed to create capture directory '{}'",
+            capture_dir.display()
+        )
     })?;
 
     let mut captures: Vec<KnownAngleRoundArtifact> = Vec::with_capacity(angles_deg.len());
     for (round, angle_deg) in angles_deg.iter().copied().enumerate() {
-        let label = capture_labels
-            .get(round)
-            .cloned()
-            .unwrap_or_else(|| format!("{}_{:03.0}deg", args.capture_name_prefix, normalize_angle_360(angle_deg)));
+        let label = capture_labels.get(round).cloned().unwrap_or_else(|| {
+            format!(
+                "{}_{:03.0}deg",
+                args.capture_name_prefix,
+                normalize_angle_360(angle_deg)
+            )
+        });
         println!(
             "Round {}/{} [{} | {:.1} deg]: place the source at this azimuth, keep the box orientation fixed, then wait...",
             round + 1,
@@ -565,7 +568,10 @@ fn run_known_angle_capture(
         }
         println!();
 
-        let frames = mono.len().min(interleaved.len() / used_channels.max(1)).max(1);
+        let frames = mono
+            .len()
+            .min(interleaved.len() / used_channels.max(1))
+            .max(1);
         let prefix = capture_dir.join(label.clone());
         let mut recorder = CaptureRecorder::with_target_frames(
             &prefix,
@@ -723,9 +729,7 @@ fn collect_capture_window(
     let mut interleaved = Vec::<f32>::with_capacity(target_frames.saturating_mul(channels));
     let deadline = Instant::now() + timeout;
 
-    while mono.len() < target_frames
-        || interleaved.len() < target_frames.saturating_mul(channels)
-    {
+    while mono.len() < target_frames || interleaved.len() < target_frames.saturating_mul(channels) {
         let mut got_any = false;
         while let Some(chunk) = capture.buffer_queue.pop() {
             mono.extend_from_slice(&chunk);
@@ -743,7 +747,8 @@ fn collect_capture_window(
                 break;
             }
         }
-        if mono.len() >= target_frames && interleaved.len() >= target_frames.saturating_mul(channels)
+        if mono.len() >= target_frames
+            && interleaved.len() >= target_frames.saturating_mul(channels)
         {
             break;
         }

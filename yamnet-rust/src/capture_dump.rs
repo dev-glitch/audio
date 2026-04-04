@@ -255,8 +255,7 @@ impl IncidentCaptureManager {
         channel_mode: impl Into<String>,
     ) -> Self {
         let sample_rate = sample_rate.max(1);
-        let pre_roll_frames =
-            ((pre_roll_sec.max(0.0) * sample_rate as f32).ceil() as usize).max(0);
+        let pre_roll_frames = ((pre_roll_sec.max(0.0) * sample_rate as f32).ceil() as usize).max(0);
         let post_roll_frames =
             ((post_roll_sec.max(0.1) * sample_rate as f32).ceil() as usize).max(1);
         let cooldown_ms = (cooldown_sec.max(0.0) * 1000.0).round() as u128;
@@ -314,7 +313,10 @@ impl IncidentCaptureManager {
             return Ok(());
         }
 
-        let total_frames = self.pre_roll_frames.saturating_add(self.post_roll_frames).max(1);
+        let total_frames = self
+            .pre_roll_frames
+            .saturating_add(self.post_roll_frames)
+            .max(1);
         let safe_label = sanitize_label_fragment(label);
         let prefix = self
             .base_dir
@@ -374,7 +376,11 @@ impl IncidentCaptureManager {
     }
 
     fn maybe_finalize_active(&mut self) -> Result<()> {
-        if self.active.as_ref().is_some_and(CaptureRecorder::is_complete) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(CaptureRecorder::is_complete)
+        {
             let path = self
                 .active
                 .as_mut()
@@ -640,21 +646,17 @@ mod tests {
                 .expect("system clock after epoch")
                 .as_nanos()
         ));
-        let mut manager = IncidentCaptureManager::new(
-            &base,
-            0.5,
-            0.5,
-            0.0,
-            10,
-            2,
-            "Test Device",
-            "first",
-        );
-        manager.observe_mono_chunk(&[1.0, 2.0, 3.0]).expect("observe mono");
+        let mut manager =
+            IncidentCaptureManager::new(&base, 0.5, 0.5, 0.0, 10, 2, "Test Device", "first");
+        manager
+            .observe_mono_chunk(&[1.0, 2.0, 3.0])
+            .expect("observe mono");
         manager
             .observe_interleaved_chunk(&[11.0, 12.0, 21.0, 22.0, 31.0, 32.0])
             .expect("observe spatial");
-        manager.observe_mono_chunk(&[4.0, 5.0, 6.0]).expect("observe mono");
+        manager
+            .observe_mono_chunk(&[4.0, 5.0, 6.0])
+            .expect("observe mono");
         manager
             .observe_interleaved_chunk(&[41.0, 42.0, 51.0, 52.0, 61.0, 62.0])
             .expect("observe spatial");
@@ -662,7 +664,9 @@ mod tests {
         manager
             .trigger("speech_onset", "speech_like_onset", 1234)
             .expect("trigger incident");
-        manager.observe_mono_chunk(&[7.0, 8.0, 9.0]).expect("observe mono");
+        manager
+            .observe_mono_chunk(&[7.0, 8.0, 9.0])
+            .expect("observe mono");
         manager
             .observe_interleaved_chunk(&[71.0, 72.0, 81.0, 82.0, 91.0, 92.0])
             .expect("observe spatial");
@@ -680,7 +684,10 @@ mod tests {
         let mut mono = Vec::new();
         let mut spatial = Vec::new();
         assert!(replay.feed_next(16, &mut mono, &mut spatial));
-        assert_eq!(mono, vec![2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]);
+        assert_eq!(
+            mono,
+            vec![2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]
+        );
         assert_eq!(spatial.len(), 20);
 
         let _ = fs::remove_file(manifest);
