@@ -188,10 +188,13 @@ pub fn transpose_interleaved_to_planar(
     debug_assert_eq!(interleaved.len(), device_chunk * spatial_channels);
     debug_assert_eq!(planar_out.len(), device_chunk * spatial_channels);
 
-    for t in 0..device_chunk {
-        let base = t * spatial_channels;
-        for ch in 0..spatial_channels {
-            planar_out[ch * device_chunk + t] = interleaved[base + ch];
+    // Channel-major: write each channel's planar output contiguously.
+    // Reads stride through interleaved data, but writes are sequential,
+    // which is more cache-friendly for large channel counts.
+    for ch in 0..spatial_channels {
+        let dst_base = ch * device_chunk;
+        for t in 0..device_chunk {
+            planar_out[dst_base + t] = interleaved[t * spatial_channels + ch];
         }
     }
 }

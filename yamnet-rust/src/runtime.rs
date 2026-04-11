@@ -2,7 +2,8 @@ use std::fmt::Display;
 use std::time::{Duration, Instant};
 #[cfg(feature = "rknn")]
 use yamnet_rust::rknn_runtime::RKNNRuntime;
-use yamnet_rust::{feature_extraction::FeatureExtractor, inference::YamnetModel};
+use yamnet_rust::{feature_extraction::FeatureExtractor, inference::YamnetModel, inference::InferenceBackend, inference::PredictionView, inference::BatchPredictionView};
+use anyhow::Result;
 
 const INFERENCE_ERROR_LOG_THROTTLE: Duration = Duration::from_secs(5);
 const INFERENCE_ERROR_LOG_PRIME: Duration = Duration::from_secs(60);
@@ -41,30 +42,68 @@ pub(crate) fn compute_spec_with_optional_delay<'a>(
     }
 }
 
-impl ModelRuntime {
-    pub(crate) fn backend_name(&self) -> &'static str {
+impl InferenceBackend for ModelRuntime {
+    fn backend_name(&self) -> &'static str {
         match self {
-            Self::Onnx(_) => "onnx",
+            Self::Onnx(model) => model.backend_name(),
             #[cfg(feature = "rknn")]
-            Self::Rknn(_) => "rknn",
+            Self::Rknn(model) => model.backend_name(),
         }
     }
 
-    pub(crate) fn has_embeddings(&self) -> bool {
+    fn has_embeddings(&self) -> bool {
         match self {
             Self::Onnx(model) => model.has_embeddings(),
             #[cfg(feature = "rknn")]
-            Self::Rknn(_) => false,
+            Self::Rknn(model) => model.has_embeddings(),
         }
     }
 
-    pub(crate) fn describe_io(&self) -> String {
+    fn describe_io(&self) -> String {
         match self {
             Self::Onnx(model) => model.describe_io(),
             #[cfg(feature = "rknn")]
-            Self::Rknn(_) => {
-                "RKNN backend: spectrogram input [1,96,64], scores output [1,521]".to_string()
-            }
+            Self::Rknn(model) => model.describe_io(),
+        }
+    }
+
+    fn predict(&mut self, spectrogram: &[f32]) -> Result<&[f32]> {
+        match self {
+            Self::Onnx(model) => model.predict(spectrogram),
+            #[cfg(feature = "rknn")]
+            Self::Rknn(model) => model.predict(spectrogram),
+        }
+    }
+
+    fn predict_with_embeddings(&mut self, spectrogram: &[f32]) -> Result<PredictionView<'_>> {
+        match self {
+            Self::Onnx(model) => model.predict_with_embeddings(spectrogram),
+            #[cfg(feature = "rknn")]
+            Self::Rknn(model) => model.predict_with_embeddings(spectrogram),
+        }
+    }
+
+    fn predict_batch_scores(
+        &mut self,
+        spectrogram_batch: &[f32],
+        batch_size: usize,
+    ) -> Result<&[f32]> {
+        match self {
+            Self::Onnx(model) => model.predict_batch_scores(spectrogram_batch, batch_size),
+            #[cfg(feature = "rknn")]
+            Self::Rknn(model) => model.predict_batch_scores(spectrogram_batch, batch_size),
+        }
+    }
+
+    fn predict_batch_with_embeddings(
+        &mut self,
+        spectrogram_batch: &[f32],
+        batch_size: usize,
+    ) -> Result<BatchPredictionView<'_>> {
+        match self {
+            Self::Onnx(model) => model.predict_batch_with_embeddings(spectrogram_batch, batch_size),
+            #[cfg(feature = "rknn")]
+            Self::Rknn(model) => model.predict_batch_with_embeddings(spectrogram_batch, batch_size),
         }
     }
 }

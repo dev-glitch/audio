@@ -54,7 +54,7 @@ use yamnet_rust::{
     custom_head::CustomHead,
     display::Display,
     feature_extraction::FeatureExtractor,
-    inference::YamnetModel,
+    inference::{YamnetModel, InferenceBackend},
     latency::{LatencyDebug, LatencyRecordInput},
     max7219::{Max7219Config, Max7219Scaffold},
     pipeline::Pipeline,

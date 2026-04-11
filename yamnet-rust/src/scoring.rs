@@ -1,5 +1,6 @@
 use crate::doa_tracker::{angle_distance_deg, DoaDecisionStatus, DoaFrameDecision};
 use serde::Serialize;
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct DoaReplayScoreSummary {
@@ -9,6 +10,7 @@ pub(crate) struct DoaReplayScoreSummary {
     pub(crate) held_frames: usize,
     pub(crate) stale_frames: usize,
     pub(crate) suppressed_frames: usize,
+    pub(crate) reason_counts: HashMap<String, usize>,
     pub(crate) speech_like_frames: usize,
     pub(crate) speech_like_onsets: usize,
     pub(crate) speech_onset_resolved: usize,
@@ -30,6 +32,7 @@ pub(crate) struct DoaReplayScorer {
     held_frames: usize,
     stale_frames: usize,
     suppressed_frames: usize,
+    reason_counts: HashMap<String, usize>,
     speech_like_frames: usize,
     speech_like_onsets: usize,
     speech_onset_resolved: usize,
@@ -56,6 +59,7 @@ impl DoaReplayScorer {
             held_frames: 0,
             stale_frames: 0,
             suppressed_frames: 0,
+            reason_counts: HashMap::new(),
             speech_like_frames: 0,
             speech_like_onsets: 0,
             speech_onset_resolved: 0,
@@ -90,6 +94,7 @@ impl DoaReplayScorer {
             DoaDecisionStatus::Stale => self.stale_frames += 1,
             DoaDecisionStatus::Suppressed => self.suppressed_frames += 1,
         }
+        *self.reason_counts.entry(decision.reason.csv_name().to_string()).or_default() += 1;
 
         if speech_priority >= SPEECH_ONSET_ENTER {
             self.speech_like_frames += 1;
@@ -145,6 +150,7 @@ impl DoaReplayScorer {
             held_frames: self.held_frames,
             stale_frames: self.stale_frames,
             suppressed_frames: self.suppressed_frames,
+            reason_counts: self.reason_counts.clone(),
             speech_like_frames: self.speech_like_frames,
             speech_like_onsets: self.speech_like_onsets,
             speech_onset_resolved: self.speech_onset_resolved,

@@ -385,6 +385,7 @@ impl SpatialFilterScaffold {
             &self.pair_meta_sorted,
             self.doa_config,
             &mut self.gcc_phat,
+            false, // spectra not cached yet — compute channel FFTs
         );
         let primary_doa = estimate_doa_with_band_voting(
             self.sample_rate,
@@ -431,21 +432,27 @@ impl SpatialFilterScaffold {
         frame_len: usize,
         beam_idx: usize,
     ) {
-        self.beam_buffer.clear();
         self.beam_buffer.resize(frame_len, 0.0);
+        // Zero-fill once; then accumulate channel contributions.
+        self.beam_buffer.fill(0.0);
 
         let delay_slice_start = beam_idx * used_channels;
         let delay_slice_end = delay_slice_start + used_channels;
         let delay_samples = &self.beam_delays[delay_slice_start..delay_slice_end];
+        let inv_ch = 1.0 / used_channels as f32;
 
-        for (n, dst) in self.beam_buffer.iter_mut().enumerate() {
-            let mut sum = 0.0f32;
-            for (ch_idx, ch) in channels.iter().take(used_channels).enumerate() {
+        // Channel-major loop order: stream through each channel's samples
+        // contiguously for cache-friendly sequential reads.
+        for (ch_idx, ch) in channels.iter().take(used_channels).enumerate() {
+            let delay = delay_samples[ch_idx];
+            for (n, dst) in self.beam_buffer.iter_mut().enumerate() {
                 // x_i(t) = s(t - tau_i), so align via x_i(t + tau_i)
-                let src_idx = n as f32 + delay_samples[ch_idx];
-                sum += sample_linear(ch, src_idx);
+                *dst += sample_linear(ch, n as f32 + delay);
             }
-            *dst = sum / used_channels as f32;
+        }
+        // Normalize after all channels are accumulated.
+        for dst in self.beam_buffer.iter_mut() {
+            *dst *= inv_ch;
         }
     }
 
@@ -753,12 +760,13 @@ fn estimate_pairwise_lags_into(
     pair_meta_sorted: &[PairMeta],
     doa_config: SpatialDoaConfig,
     gcc_phat: &mut GccPhatWorkspace,
+    spectra_cached: bool,
 ) {
     let pairs = used_channels.saturating_sub(1) * used_channels / 2;
     out.clear();
     out.reserve(pairs.saturating_sub(out.capacity()));
 
-    if matches!(doa_config.lag_mode, TdoaLagMode::GccPhat) {
+    if matches!(doa_config.lag_mode, TdoaLagMode::GccPhat) && !spectra_cached {
         gcc_phat.prepare_channel_spectra(channels, used_channels);
     }
 
@@ -982,6 +990,9 @@ fn estimate_doa_with_band_voting(
             band_count: 1,
             ..doa_config
         };
+        // Reuse channel spectra from the full-band pass — the FFTs are
+        // identical across bands; only the cross-spectrum frequency filter
+        // differs. This eliminates band_count × used_channels redundant FFTs.
         estimate_pairwise_lags_into(
             &mut tmp_band_lags,
             channels,
@@ -991,6 +1002,7 @@ fn estimate_doa_with_band_voting(
             pair_meta_sorted,
             band_config,
             gcc_phat,
+            true, // spectra already cached from full-band pass
         );
         if tmp_band_lags.len() < full_band.valid_pairs.clamp(1, 2) {
             continue;
@@ -1459,7 +1471,7 @@ fn hann_window(size: usize) -> Vec<f32> {
         .collect()
 }
 
-#[inline]
+#[inline(always)]
 fn sample_linear(signal: &[f32], idx: f32) -> f32 {
     if signal.is_empty() {
         return 0.0;

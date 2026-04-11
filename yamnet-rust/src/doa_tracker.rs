@@ -20,6 +20,21 @@ pub(crate) struct DoaFrameDecision {
     pub(crate) stale_frames: usize,
 }
 
+impl DoaFrameDecision {
+    pub(crate) fn diagnostic_summary(&self) -> String {
+        let status = self.status.display_name();
+        let reason = self.reason.csv_name();
+        let out_str = self.output_deg.map_or("None".to_string(), |d| format!("{:.1}°", d));
+        let conf = self.confidence;
+        let rms_r = self.rms_ratio.unwrap_or(0.0);
+        let jump = self.jump_deg.unwrap_or(0.0);
+        
+        format!(
+            "[{status} | {reason}] out={out_str} | conf={conf:.3} jump={jump:.1}° rms_ratio={rms_r:.2}"
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) enum DoaDecisionStatus {
     Accepted,

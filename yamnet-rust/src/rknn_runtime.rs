@@ -4,6 +4,7 @@
 use anyhow::{Context, Result};
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::path::Path;
+use crate::inference::{InferenceBackend, PredictionView, BatchPredictionView};
 
 #[link(name = "rknnrt")]
 extern "C" {
@@ -256,6 +257,61 @@ impl RKNNRuntime {
         self.scores_buffer.extend_from_slice(scores_slice);
 
         Ok(&self.scores_buffer)
+    }
+}
+
+impl InferenceBackend for RKNNRuntime {
+    fn backend_name(&self) -> &'static str {
+        "rknn"
+    }
+
+    fn has_embeddings(&self) -> bool {
+        false
+    }
+
+    fn describe_io(&self) -> String {
+        "RKNN backend: spectrogram input [1,96,64], scores output [1,521]".to_string()
+    }
+
+    fn predict(&mut self, spectrogram: &[f32]) -> Result<&[f32]> {
+        self.predict(spectrogram)
+    }
+
+    fn predict_with_embeddings(&mut self, spectrogram: &[f32]) -> Result<PredictionView<'_>> {
+        let scores = self.predict(spectrogram)?;
+        Ok(PredictionView {
+            scores,
+            embeddings: None,
+        })
+    }
+
+    fn predict_batch_scores(
+        &mut self,
+        spectrogram_batch: &[f32],
+        batch_size: usize,
+    ) -> Result<&[f32]> {
+        if batch_size != 1 {
+            anyhow::bail!("RKNN backend only supports batch size 1, requested {}", batch_size);
+        }
+        self.predict(spectrogram_batch)
+    }
+
+    fn predict_batch_with_embeddings(
+        &mut self,
+        spectrogram_batch: &[f32],
+        batch_size: usize,
+    ) -> Result<BatchPredictionView<'_>> {
+        if batch_size != 1 {
+            anyhow::bail!("RKNN backend only supports batch size 1, requested {}", batch_size);
+        }
+        let scores = self.predict(spectrogram_batch)?;
+        Ok(BatchPredictionView {
+            batch_size: 1,
+            score_stride: scores.len(),
+            embedding_stride: 0,
+            scores,
+            embeddings: None,
+        })
     }
 }
 

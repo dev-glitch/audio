@@ -59,6 +59,24 @@ pub const EMBEDDING_LEN: usize = 1024;
 const SCORES_LEN_I64: i64 = SCORES_LEN as i64;
 const EMBEDDING_LEN_I64: i64 = EMBEDDING_LEN as i64;
 
+pub trait InferenceBackend {
+    fn backend_name(&self) -> &'static str;
+    fn has_embeddings(&self) -> bool;
+    fn describe_io(&self) -> String;
+    fn predict(&mut self, spectrogram: &[f32]) -> Result<&[f32]>;
+    fn predict_with_embeddings(&mut self, spectrogram: &[f32]) -> Result<PredictionView<'_>>;
+    fn predict_batch_scores(
+        &mut self,
+        spectrogram_batch: &[f32],
+        batch_size: usize,
+    ) -> Result<&[f32]>;
+    fn predict_batch_with_embeddings(
+        &mut self,
+        spectrogram_batch: &[f32],
+        batch_size: usize,
+    ) -> Result<BatchPredictionView<'_>>;
+}
+
 impl YamnetModel {
     pub fn new<P: AsRef<Path>>(model_path: P, intra_threads: usize) -> Result<Self> {
         let model_path = model_path.as_ref();
@@ -112,8 +130,22 @@ impl YamnetModel {
     pub fn has_embeddings(&self) -> bool {
         self.embedding_output_idx.is_some()
     }
+}
 
-    pub fn predict(&mut self, spectrogram: &[f32]) -> Result<&[f32]> {
+impl InferenceBackend for YamnetModel {
+    fn backend_name(&self) -> &'static str {
+        "onnx"
+    }
+
+    fn has_embeddings(&self) -> bool {
+        self.embedding_output_idx.is_some()
+    }
+
+    fn describe_io(&self) -> String {
+        self.describe_io()
+    }
+
+    fn predict(&mut self, spectrogram: &[f32]) -> Result<&[f32]> {
         self.predict_batch_scores(spectrogram, 1)
     }
 
@@ -169,8 +201,8 @@ impl YamnetModel {
                     emb_data.len()
                 );
             }
-            self.embedding_buffer.resize(emb_data.len(), 0.0);
-            self.embedding_buffer.copy_from_slice(emb_data);
+            self.embedding_buffer.clear();
+            self.embedding_buffer.extend_from_slice(emb_data);
             Some(self.embedding_buffer.as_slice())
         } else {
             None
@@ -237,8 +269,8 @@ fn extract_scores_from_outputs(
             score_data.len()
         );
     }
-    scores_buffer.resize(score_data.len(), 0.0);
-    scores_buffer.copy_from_slice(score_data);
+    scores_buffer.clear();
+    scores_buffer.extend_from_slice(score_data);
     Ok(())
 }
 
