@@ -100,7 +100,7 @@ pub(crate) fn handle_active_frame_post(ctx: ActiveFramePostCtx<'_>) -> ActiveFra
             if let Some(raw_prob) = prediction_fusion.custom_prob(idx) {
                 let smoothed_prob = runtime.smoother.update(&[raw_prob])[0];
                 let active = runtime.hysteresis.update(&[smoothed_prob])[0];
-                if active || smoothed_prob >= runtime.off_threshold {
+                if active || smoothed_prob >= runtime.monitor_threshold {
                     custom_views.push(CustomHeadView {
                         label: runtime.head.positive_label(),
                         score: smoothed_prob,

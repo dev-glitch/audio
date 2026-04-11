@@ -107,14 +107,15 @@ The official Orange Pi Ubuntu `25.02` image boots and reaches the direct link, b
 - The tuned runtime path currently uses:
   - `--channel-mode first`
   - `--input-gain 16`
+  - `--spatial-channel-map 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15`
   - `--startup-silence-sec 0`
   - `--min-rms 0.0001`
   - `--doa-min-rms 0.0002`
-  - `--doa-min-confidence 0.0003`
+  - `--doa-min-confidence 0.00002`
   - `--doa-smooth-alpha 0.92`
   - `--doa-hold-frames 8`
-- These settings are encoded in `run_uma16_runtime.sh` and `yamnet-orangepi.env`.
-- The service now writes DoA diagnostics to `/tmp/yamnet-orangepi-doa.csv` on the board.
+- These settings are encoded in `run_uma16_runtime.sh`, `yamnet-orangepi.env`, and `bootstrap_orangepi_headless.sh`.
+- The service now writes recognition diagnostics to `/tmp/yamnet-orangepi-recognition.csv` and DoA diagnostics to `/tmp/yamnet-orangepi-doa.csv` on the board.
 
 ## Current Constraint
 

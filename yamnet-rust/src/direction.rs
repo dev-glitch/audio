@@ -17,7 +17,7 @@ pub(crate) struct CustomHeadRuntime {
     pub(crate) head: CustomHead,
     pub(crate) smoother: MovingAverage,
     pub(crate) hysteresis: Hysteresis,
-    pub(crate) off_threshold: f32,
+    pub(crate) monitor_threshold: f32,
     pub(crate) enabled: bool,
 }
 
@@ -32,7 +32,7 @@ impl CustomHeadRuntime {
             head,
             smoother: MovingAverage::new(smooth_window),
             hysteresis: Hysteresis::new(on_threshold, off_threshold),
-            off_threshold,
+            monitor_threshold: on_threshold,
             enabled: true,
         }
     }

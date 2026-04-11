@@ -11,6 +11,7 @@ mod frame_post;
 mod logging;
 mod runtime;
 mod scoring;
+mod validation;
 
 use crate::capture_runtime::{channel_mode_name, drain_capture_queues, run_startup_silence_check};
 use crate::cli::{
@@ -73,48 +74,7 @@ fn parse_optional_delay_ms(value_ms: f32, arg_name: &str) -> anyhow::Result<Opti
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    if !args.custom_head_on.is_finite() || !args.custom_head_off.is_finite() {
-        anyhow::bail!(
-            "--custom-head-on/off must be finite values, got on={} off={}",
-            args.custom_head_on,
-            args.custom_head_off
-        );
-    }
-    if !(0.0..=1.0).contains(&args.custom_head_on) || !(0.0..=1.0).contains(&args.custom_head_off) {
-        anyhow::bail!(
-            "--custom-head-on/off must be within [0, 1], got on={} off={}",
-            args.custom_head_on,
-            args.custom_head_off
-        );
-    }
-    if args.custom_head_on < args.custom_head_off {
-        anyhow::bail!(
-            "--custom-head-on ({}) must be >= --custom-head-off ({})",
-            args.custom_head_on,
-            args.custom_head_off
-        );
-    }
-    if !args.hysteresis_on.is_finite() || !args.hysteresis_off.is_finite() {
-        anyhow::bail!(
-            "--hysteresis-on/off must be finite values, got on={} off={}",
-            args.hysteresis_on,
-            args.hysteresis_off
-        );
-    }
-    if !(0.0..=1.0).contains(&args.hysteresis_on) || !(0.0..=1.0).contains(&args.hysteresis_off) {
-        anyhow::bail!(
-            "--hysteresis-on/off must be within [0, 1], got on={} off={}",
-            args.hysteresis_on,
-            args.hysteresis_off
-        );
-    }
-    if args.hysteresis_on < args.hysteresis_off {
-        anyhow::bail!(
-            "--hysteresis-on ({}) must be >= --hysteresis-off ({})",
-            args.hysteresis_on,
-            args.hysteresis_off
-        );
-    }
+    validation::validate_cli_args(&args)?;
     let use_artifact_calibration = matches!(
         args.custom_head_calibration,
         CustomHeadCalibrationArg::Artifact
@@ -124,110 +84,6 @@ fn main() -> anyhow::Result<()> {
         AudioCapture::list_input_devices()?;
         return Ok(());
     }
-    if args.replay_capture.is_some() && args.capture_prefix.is_some() {
-        anyhow::bail!("--replay-capture and --capture-prefix cannot be used together");
-    }
-    if !args.capture_sec.is_finite() || args.capture_sec <= 0.0 {
-        anyhow::bail!(
-            "--capture-sec must be finite and > 0.0, got {}",
-            args.capture_sec
-        );
-    }
-    if let Some(value) = args.capture_known_angle_deg {
-        if !value.is_finite() {
-            anyhow::bail!("--capture-known-angle-deg must be finite, got {}", value);
-        }
-    }
-    if !args.incident_preroll_sec.is_finite() || args.incident_preroll_sec < 0.0 {
-        anyhow::bail!(
-            "--incident-preroll-sec must be finite and >= 0.0, got {}",
-            args.incident_preroll_sec
-        );
-    }
-    if args.incident_preroll_sec > 30.0 {
-        eprintln!(
-            "⚠ --incident-preroll-sec={:.1} is large. Estimated preroll memory with 16ch@48kHz: ~{:.0}MB. Consider reducing.",
-            args.incident_preroll_sec,
-            args.incident_preroll_sec * 48000.0 * 16.0 * 4.0 / 1_048_576.0
-        );
-    }
-    if !args.incident_postroll_sec.is_finite() || args.incident_postroll_sec <= 0.0 {
-        anyhow::bail!(
-            "--incident-postroll-sec must be finite and > 0.0, got {}",
-            args.incident_postroll_sec
-        );
-    }
-    if !args.incident_cooldown_sec.is_finite() || args.incident_cooldown_sec < 0.0 {
-        anyhow::bail!(
-            "--incident-cooldown-sec must be finite and >= 0.0, got {}",
-            args.incident_cooldown_sec
-        );
-    }
-    if let Some(value) = args.replay_known_angle_deg {
-        if !value.is_finite() {
-            anyhow::bail!("--replay-known-angle-deg must be finite, got {}", value);
-        }
-    }
-    if matches!(args.adaptive_detection_profile, ToggleArg::On) {
-        eprintln!(
-            "⚠ --adaptive-detection-profile is reserved and currently ignored; use explicit --detection-profile or --hop-sec/--smooth-window tuning instead."
-        );
-    }
-    if args.capture_prefix.is_none()
-        && (args.capture_label.is_some()
-            || args.capture_notes.is_some()
-            || args.capture_known_angle_deg.is_some())
-    {
-        eprintln!(
-            "⚠ --capture-label/--capture-notes/--capture-known-angle-deg currently apply only to --capture-prefix sessions."
-        );
-    }
-
-    if let Some(value) = args.smooth_window {
-        if value == 0 {
-            anyhow::bail!("--smooth-window must be >= 1");
-        }
-    }
-    if let Some(value) = args.idle_hop_multiplier {
-        if value == 0 {
-            anyhow::bail!("--idle-hop-multiplier must be >= 1");
-        }
-    }
-    if let Some(value) = args.idle_onset_rms_ratio {
-        if !value.is_finite() || value <= 0.0 {
-            anyhow::bail!(
-                "--idle-onset-rms-ratio must be finite and > 0.0, got {}",
-                value
-            );
-        }
-    }
-    if let Some(value) = args.noise_alpha {
-        if !value.is_finite() || !(0.0..1.0).contains(&value) {
-            anyhow::bail!(
-                "--noise-alpha must be finite and within [0, 1), got {}",
-                value
-            );
-        }
-    }
-    if let Some(value) = args.noise_reduction {
-        if !value.is_finite() || value < 0.0 {
-            anyhow::bail!("--noise-reduction must be finite and >= 0.0, got {}", value);
-        }
-    }
-    if let Some(value) = args.noise_update_rms {
-        if !value.is_finite() || value < 0.0 {
-            anyhow::bail!(
-                "--noise-update-rms must be finite and >= 0.0, got {}",
-                value
-            );
-        }
-    }
-    if let Some(value) = args.hop_sec {
-        if !value.is_finite() || value <= 0.0 {
-            anyhow::bail!("--hop-sec must be finite and > 0.0, got {}", value);
-        }
-    }
-
     let detection_tuning = resolve_detection_tuning(
         args.detection_profile,
         args.hop_sec,
@@ -242,33 +98,7 @@ fn main() -> anyhow::Result<()> {
         args.noise_reduction,
         args.noise_update_rms,
     );
-    if !detection_tuning.hop_sec.is_finite() || detection_tuning.hop_sec <= 0.0 {
-        anyhow::bail!(
-            "Resolved hop_sec must be finite and > 0.0, got {}",
-            detection_tuning.hop_sec
-        );
-    }
-    if detection_tuning.smooth_window == 0 {
-        anyhow::bail!("Resolved smooth_window must be >= 1");
-    }
-    if !audio_tuning.noise_alpha.is_finite() || !(0.0..1.0).contains(&audio_tuning.noise_alpha) {
-        anyhow::bail!(
-            "Resolved noise_alpha must be finite and within [0, 1), got {}",
-            audio_tuning.noise_alpha
-        );
-    }
-    if !audio_tuning.noise_reduction.is_finite() || audio_tuning.noise_reduction < 0.0 {
-        anyhow::bail!(
-            "Resolved noise_reduction must be finite and >= 0.0, got {}",
-            audio_tuning.noise_reduction
-        );
-    }
-    if !audio_tuning.noise_update_rms.is_finite() || audio_tuning.noise_update_rms < 0.0 {
-        anyhow::bail!(
-            "Resolved noise_update_rms must be finite and >= 0.0, got {}",
-            audio_tuning.noise_update_rms
-        );
-    }
+    validation::validate_resolved_tunings(&detection_tuning, &audio_tuning)?;
     let adaptive_idle_config = AdaptiveIdleConfig {
         hop_multiplier: detection_tuning.idle_hop_multiplier,
         onset_rms_ratio: detection_tuning.idle_onset_rms_ratio,
@@ -423,6 +253,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
             }
         }
     }
+
     let need_embeddings = !custom_heads.is_empty();
 
     let channel_mode = if let Some(idx) = args.channel_index {
@@ -437,83 +268,6 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
 
     let want_spatial = args.spatial_channels > 1;
     let strict_startup = !args.lenient_startup;
-
-    if !args.input_gain.is_finite() || args.input_gain <= 0.0 {
-        anyhow::bail!(
-            "--input-gain must be finite and > 0.0, got {}",
-            args.input_gain
-        );
-    }
-    if args.input_gain > 100.0 {
-        anyhow::bail!(
-            "--input-gain must be <= 100.0 to prevent NaN propagation, got {}",
-            args.input_gain
-        );
-    }
-    if args.backend_fallback_threshold == 0 {
-        anyhow::bail!("--backend-fallback-threshold must be >= 1");
-    }
-    if args.latency_report_sec <= 0.0 {
-        anyhow::bail!("--latency-report-sec must be > 0.0");
-    }
-    if args.latency_report_window == 0 {
-        anyhow::bail!("--latency-report-window must be >= 1");
-    }
-    if !args.doa_min_confidence.is_finite() || args.doa_min_confidence < 0.0 {
-        anyhow::bail!(
-            "--doa-min-confidence must be finite and >= 0.0, got {}",
-            args.doa_min_confidence
-        );
-    }
-    if let Some(value) = args.doa_gcc_min_hz {
-        if !value.is_finite() || value < 0.0 {
-            anyhow::bail!("--doa-gcc-min-hz must be finite and >= 0.0, got {}", value);
-        }
-    }
-    if let Some(value) = args.doa_gcc_max_hz {
-        if !value.is_finite() || value < 0.0 {
-            anyhow::bail!("--doa-gcc-max-hz must be finite and >= 0.0, got {}", value);
-        }
-    }
-    if let Some(value) = args.doa_inlier_threshold_samples {
-        if !value.is_finite() || value <= 0.0 {
-            anyhow::bail!(
-                "--doa-inlier-threshold-samples must be finite and > 0.0, got {}",
-                value
-            );
-        }
-    }
-    if let Some(value) = args.doa_robust_err_scale_samples {
-        if !value.is_finite() || value <= 0.0 {
-            anyhow::bail!(
-                "--doa-robust-err-scale-samples must be finite and > 0.0, got {}",
-                value
-            );
-        }
-    }
-    if let Some(value) = args.doa_band_count {
-        if value == 0 {
-            anyhow::bail!("--doa-band-count must be >= 1");
-        }
-    }
-    if let Some(value) = args.doa_jump_guard_deg {
-        if !value.is_finite() || value <= 0.0 {
-            anyhow::bail!(
-                "--doa-jump-guard-deg must be finite and > 0.0, got {}",
-                value
-            );
-        }
-    }
-    if let Some(value) = args.doa_jump_confirm_frames {
-        if value == 0 {
-            anyhow::bail!("--doa-jump-confirm-frames must be >= 1");
-        }
-    }
-    if let Some(value) = args.doa_onset_rms_ratio {
-        if !value.is_finite() {
-            anyhow::bail!("--doa-onset-rms-ratio must be finite, got {}", value);
-        }
-    }
     let simulate_fft_delay =
         parse_optional_delay_ms(args.simulate_fft_delay_ms, "--simulate-fft-delay-ms")?;
     let simulate_inference_delay = parse_optional_delay_ms(
@@ -901,6 +655,18 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     let hop_sec = current_detection_tuning
         .hop_sec
         .clamp(0.05, CHUNK_DURATION_SEC);
+    let replay_hop_chunk = ((hop_sec * device_rate as f32).ceil() as usize).max(1);
+    let replay_total_frames = replay_capture
+        .as_ref()
+        .map(ReplayCapture::total_frames)
+        .unwrap_or(0);
+    let replay_expected_windows = if replay_total_frames >= device_chunk {
+        1 + (replay_total_frames - device_chunk) / replay_hop_chunk
+    } else {
+        0
+    };
+    let mut replay_total_fed_frames = 0usize;
+    let mut replay_windows_processed = 0usize;
     println!(
         "Inference hop: {:.2}s (patch {:.2}s), beams: {} (effective: {})",
         hop_sec,
@@ -939,7 +705,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     }
 
     println!(
-        "Startup summary: backend={} profile={:?} device='{}' capture={}ch@{}Hz spatial(requested/resolved)={}/{} strict_startup={} input_gain={:.2} queue_cap={} pool_cap={} fallback_threshold={} beam_fusion={:?} beam_batch={:?} pipeline={} detection_profile={} audio_profile={} hop_sec={:.2} smooth_window={} idle_hop_multiplier={} custom_head_threshold_source={:?} custom_head_calibration={:?} doa_sector={} doa_room_profile={} doa_lag_mode={} doa_min_rms={:.4} doa_min_confidence={:.2} doa_hold_frames={} doa_min_pairs={} sim_fft_delay_ms={:.2} sim_inference_delay_ms={:.2}",
+        "Startup summary: backend={} profile={:?} device='{}' capture={}ch@{}Hz spatial(requested/resolved)={}/{} strict_startup={} input_gain={:.2} queue_cap={} pool_cap={} fallback_threshold={} beam_fusion={:?} beam_batch={:?} pipeline={} detection_profile={} audio_profile={} hop_sec={:.2} smooth_window={} idle_hop_multiplier={} custom_head_threshold_source={:?} custom_head_calibration={:?} doa_sector={} doa_room_profile={} doa_lag_mode={} doa_min_rms={:.4} doa_min_confidence={:.2e} doa_hold_frames={} doa_min_pairs={} sim_fft_delay_ms={:.2} sim_inference_delay_ms={:.2}",
         model.backend_name(),
         runtime_profile,
         device_name,
@@ -1202,12 +968,19 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 incident_capture.as_mut(),
             )
         } else if let Some(replay) = replay_capture.as_mut() {
-            let fed = replay.feed_next(
-                device_chunk,
-                &mut replay_mono_chunk,
-                &mut replay_interleaved_chunk,
-            );
+            let next_required_frames =
+                device_chunk + replay_windows_processed.saturating_mul(replay_hop_chunk);
+            let frames_needed = next_required_frames.saturating_sub(replay_total_fed_frames);
+            let feed_frames = frames_needed.min(replay_hop_chunk).max(1);
+            let fed = replay_total_fed_frames < next_required_frames
+                && replay.feed_next(
+                    feed_frames,
+                    &mut replay_mono_chunk,
+                    &mut replay_interleaved_chunk,
+                );
             if fed {
+                replay_total_fed_frames =
+                    replay_total_fed_frames.saturating_add(replay_mono_chunk.len());
                 audio_ring.push_slice(&replay_mono_chunk);
                 if let Some(ring) = spatial_ring.as_mut() {
                     if !replay_interleaved_chunk.is_empty() {
@@ -1242,7 +1015,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         if replay_capture
             .as_ref()
             .is_some_and(ReplayCapture::is_exhausted)
-            && available < device_chunk
+            && replay_windows_processed >= replay_expected_windows
         {
             break;
         }
@@ -1306,10 +1079,19 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
             last_no_audio_warn = now;
         }
 
-        if available >= device_chunk && now >= next_process {
+        let replay_window_ready = replay_capture.is_some()
+            && replay_total_fed_frames
+                >= device_chunk + replay_windows_processed.saturating_mul(replay_hop_chunk);
+        if (replay_capture.is_some() && replay_window_ready)
+            || (replay_capture.is_none() && available >= device_chunk && now >= next_process)
+        {
             frame_counter = frame_counter.saturating_add(1);
             let frame_start = now;
-            let frame_timestamp_ms = frame_start.duration_since(run_start).as_millis();
+            let frame_timestamp_ms = if replay_capture.is_some() {
+                ((replay_windows_processed as f32) * hop_sec * 1000.0).round() as u128
+            } else {
+                frame_start.duration_since(run_start).as_millis()
+            };
             // Zero-copy path: borrow directly from ring buffer when contiguous.
             let (slice_a, slice_b) = audio_ring.latest_slices(device_chunk);
             let device_audio: &[f32] = if slice_b.is_empty() {
@@ -1325,6 +1107,9 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
             // Validate RMS is finite before processing
             if !rms.is_finite() {
                 eprintln!("Warning: Invalid RMS value detected, skipping frame");
+                if replay_capture.is_some() {
+                    replay_windows_processed = replay_windows_processed.saturating_add(1);
+                }
                 next_process += chunk_duration;
                 while next_process <= now {
                     next_process += chunk_duration;
@@ -1352,6 +1137,9 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     // Keep DoA tracker's RMS history current even during idle skips,
                     // so the onset-jump detector doesn't see a stale ratio on resume.
                     doa_tracker.prev_rms = Some(rms);
+                    if replay_capture.is_some() {
+                        replay_windows_processed = replay_windows_processed.saturating_add(1);
+                    }
                     next_process += chunk_duration;
                     while next_process <= now {
                         next_process += chunk_duration;
@@ -1625,10 +1413,15 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
             while next_process <= now {
                 next_process += chunk_duration;
             }
+            if replay_capture.is_some() {
+                replay_windows_processed = replay_windows_processed.saturating_add(1);
+            }
             continue;
         }
 
-        let sleep_for = if now < next_process {
+        let sleep_for = if replay_capture.is_some() {
+            Duration::from_millis(0)
+        } else if now < next_process {
             (next_process - now).min(Duration::from_millis(10))
         } else {
             Duration::from_millis(2)

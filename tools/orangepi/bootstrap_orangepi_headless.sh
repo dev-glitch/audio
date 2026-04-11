@@ -5,19 +5,38 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TARGET_USER="${TARGET_USER:-orangepi}"
 TARGET_HOST="${TARGET_HOST:-}"
 TARGET_PORT="${TARGET_PORT:-22}"
-LAN_DEVICE="${LAN_DEVICE:-en5}"
+LAN_DEVICE="${LAN_DEVICE:-}"
 STATIC_FALLBACK_HOST="${STATIC_FALLBACK_HOST:-192.168.77.2}"
 SSH_KEY_PATH="${SSH_KEY_PATH:-$HOME/.ssh/id_ed25519_orangepi}"
 REMOTE_REPO="${REMOTE_REPO:-~/yamnet}"
+STARTUP_SILENCE_RMS="${STARTUP_SILENCE_RMS:-0.0015}"
+DOA_MIN_CONFIDENCE="${DOA_MIN_CONFIDENCE:-0.00002}"
+DOA_SECTOR="${DOA_SECTOR:-full}"
+SPATIAL_CHANNEL_MAP="${SPATIAL_CHANNEL_MAP:-0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}"
+RECOGNITION_LOG_FILE="${RECOGNITION_LOG_FILE:-/tmp/yamnet-orangepi-recognition.csv}"
+DOA_LOG_FILE="${DOA_LOG_FILE:-/tmp/yamnet-orangepi-doa.csv}"
 LIVE_ARGS_DEFAULT=(
   --model ../yamnet_with_embeddings.onnx
   --class-map ../yamnet_class_map.csv
   --custom-head models/rescue_combined_head.json
   --input-device uma
-  --mic-preset uma16
+  --channel-mode first
+  --input-gain 16
+  --mic-preset uma16-mirrored
   --spatial-channels 16
+  --spatial-channel-map "${SPATIAL_CHANNEL_MAP}"
   --num-beams 3
   --hop-sec 0.48
+  --startup-silence-sec 0
+  --startup-silence-rms "${STARTUP_SILENCE_RMS}"
+  --min-rms 0.0001
+  --doa-min-rms 0.0002
+  --doa-min-confidence "${DOA_MIN_CONFIDENCE}"
+  --doa-smooth-alpha 0.92
+  --doa-hold-frames 8
+  --doa-sector "${DOA_SECTOR}"
+  --recognition-log-file "${RECOGNITION_LOG_FILE}"
+  --doa-log-file "${DOA_LOG_FILE}"
 )
 
 usage() {
@@ -36,7 +55,7 @@ Bootstraps an Orange Pi 5 Pro over SSH:
 
 If --host is omitted, the script tries:
   - ${STATIC_FALLBACK_HOST}
-  - SSH hosts discovered on the current ${LAN_DEVICE} /24 subnet
+  - SSH hosts discovered on the detected USB Ethernet /24 subnet
 EOF
 }
 
@@ -47,8 +66,48 @@ need() {
   }
 }
 
+detect_lan_device() {
+  local device line service
+  service=""
+  device=""
+
+  while IFS= read -r line; do
+    if [[ "$line" == Hardware\ Port:* ]]; then
+      service="${line#Hardware Port: }"
+    elif [[ "$line" == Device:* ]]; then
+      device="${line#Device: }"
+      if [[ "$service" == USB\ 10/100/1000\ LAN* ]]; then
+        if ifconfig "$device" 2>/dev/null | rg -q 'status: active'; then
+          printf '%s\n' "$device"
+          return 0
+        fi
+      fi
+    fi
+  done < <(networksetup -listallhardwareports)
+
+  while IFS= read -r line; do
+    if [[ "$line" == Hardware\ Port:* ]]; then
+      service="${line#Hardware Port: }"
+    elif [[ "$line" == Device:* ]]; then
+      device="${line#Device: }"
+      if [[ "$service" == USB\ 10/100/1000\ LAN* ]]; then
+        printf '%s\n' "$device"
+        return 0
+      fi
+    fi
+  done < <(networksetup -listallhardwareports)
+
+  return 1
+}
+
 discover_subnet() {
   local ip
+  if [[ -z "$LAN_DEVICE" ]]; then
+    LAN_DEVICE="$(detect_lan_device || true)"
+  fi
+  if [[ -z "$LAN_DEVICE" ]]; then
+    return 1
+  fi
   ip="$(ipconfig getifaddr "$LAN_DEVICE" 2>/dev/null || true)"
   if [[ -z "$ip" ]]; then
     return 1
@@ -132,6 +191,8 @@ need ssh-keygen
 need rsync
 need nc
 need ipconfig
+need ifconfig
+need networksetup
 
 if [[ ! -f "$SSH_KEY_PATH" ]]; then
   mkdir -p "$(dirname "$SSH_KEY_PATH")"

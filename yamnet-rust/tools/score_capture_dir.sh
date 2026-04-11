@@ -107,7 +107,21 @@ if [[ ! -x "${binary}" ]]; then
   cargo build --manifest-path "${project_dir}/Cargo.toml" --release
 fi
 
-python3 - "${captures_dir}" "${out_dir}" "${known_angle_override}" "${model}" "${class_map}" "${spatial_channel_map}" "${pattern}" "${binary}" "${extra_args[@]}" <<'PY'
+python_args=(
+  "${captures_dir}"
+  "${out_dir}"
+  "${known_angle_override}"
+  "${model}"
+  "${class_map}"
+  "${spatial_channel_map}"
+  "${pattern}"
+  "${binary}"
+)
+if ((${#extra_args[@]} > 0)); then
+  python_args+=("${extra_args[@]}")
+fi
+
+python3 - "${python_args[@]}" <<'PY'
 import json
 import pathlib
 import subprocess

@@ -24,6 +24,14 @@ pub struct Display {
     full_buf: String,
 }
 
+fn format_confidence(value: f32) -> String {
+    if value.abs() >= 0.01 {
+        format!("{value:.2}")
+    } else {
+        format!("{value:.2e}")
+    }
+}
+
 impl Default for Display {
     fn default() -> Self {
         Self::new()
@@ -124,8 +132,12 @@ impl Display {
             if let Some(doa) = doa {
                 let _ = write!(
                     self.full_buf,
-                    "\n[{}] (RMS: {:.4}, DoA: {:.1}deg, {}, conf: {:.2}",
-                    timestamp, rms, doa.output_deg, doa.status, doa.confidence
+                    "\n[{}] (RMS: {:.4}, DoA: {:.1}deg, {}, conf: {}",
+                    timestamp,
+                    rms,
+                    doa.output_deg,
+                    doa.status,
+                    format_confidence(doa.confidence)
                 );
                 if let Some(secondary_deg) = doa.secondary_deg {
                     let _ = write!(self.full_buf, ", alt: {:.1}deg", secondary_deg);

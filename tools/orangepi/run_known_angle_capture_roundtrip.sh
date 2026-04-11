@@ -9,7 +9,8 @@ target_user="${TARGET_USER:-orangepi}"
 target_port="${TARGET_PORT:-22}"
 ssh_key_path="${SSH_KEY_PATH:-$HOME/.ssh/id_ed25519_orangepi}"
 remote_root="${REMOTE_ROOT:-/home/${target_user}/yamnet}"
-remote_runtime_dir="${REMOTE_RUNTIME_DIR:-${remote_root}/yamnet-rust}"
+remote_runtime_dir_override="${REMOTE_RUNTIME_DIR:-}"
+remote_runtime_dir=""
 remote_work_root="${REMOTE_WORK_ROOT:-/tmp/yamnet_known_angle_roundtrip}"
 local_work_root="${LOCAL_WORK_ROOT:-${repo_root}/artifacts/orangepi_known_angle_roundtrip}"
 input_device="${YAMNET_INPUT_DEVICE:-uma}"
@@ -31,19 +32,23 @@ pull_enabled="on"
 local_score_enabled="on"
 local_report_enabled="on"
 spatial_channel_map=""
-notes_template="${NOTES_TEMPLATE:-known-angle capture at {angle} deg}"
+if [[ -n "${NOTES_TEMPLATE:-}" ]]; then
+  notes_template="${NOTES_TEMPLATE}"
+else
+  notes_template='known-angle capture at {angle} deg'
+fi
 capture_label_prefix="${CAPTURE_LABEL_PREFIX:-angle}"
 local_model="${LOCAL_MODEL:-${repo_root}/yamnet_with_embeddings.onnx}"
 local_class_map="${LOCAL_CLASS_MAP:-${repo_root}/yamnet_class_map.csv}"
 score_extra_args=()
-run_id="$(date +%Y%m%d_%H%M%S)"
-local_work_dir="${local_work_root}/${run_id}"
-remote_work_dir="${remote_work_root}/${run_id}"
-remote_channel_map_json="${remote_work_dir}/channel-map/channel_map_latest.json"
-local_channel_map_json="${local_work_dir}/channel-map/channel_map_latest.json"
-local_captures_dir="${local_work_dir}/captures"
-local_scores_dir="${local_work_dir}/scores"
-local_report_dir="${local_work_dir}/report"
+run_id=""
+local_work_dir=""
+remote_work_dir=""
+remote_channel_map_json=""
+local_channel_map_json=""
+local_captures_dir=""
+local_scores_dir=""
+local_report_dir=""
 
 usage() {
   cat <<EOF
@@ -144,6 +149,37 @@ join_by_comma() {
 ssh_base=(ssh -i "${ssh_key_path}" -p "${target_port}" -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new "${target_user}@${target_host}")
 ssh_tty_base=(ssh -tt -i "${ssh_key_path}" -p "${target_port}" -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new "${target_user}@${target_host}")
 
+configure_ssh() {
+  ssh_base=(
+    ssh
+    -i "${ssh_key_path}"
+    -p "${target_port}"
+    -o ConnectTimeout=10
+    -o StrictHostKeyChecking=accept-new
+    "${target_user}@${target_host}"
+  )
+  ssh_tty_base=(
+    ssh
+    -tt
+    -i "${ssh_key_path}"
+    -p "${target_port}"
+    -o ConnectTimeout=10
+    -o StrictHostKeyChecking=accept-new
+    "${target_user}@${target_host}"
+  )
+}
+
+build_remote_stdin_cmd() {
+  local cmd="bash -s --"
+  local arg=""
+  local quoted=""
+  for arg in "$@"; do
+    printf -v quoted '%q' "${arg}"
+    cmd+=" ${quoted}"
+  done
+  printf '%s' "${cmd}"
+}
+
 ssh_run() {
   "${ssh_base[@]}" "$@"
 }
@@ -175,7 +211,8 @@ remote_helper_preflight() {
   local max_lag="$7"
   local input_device="$8"
 
-  ssh_run_tty bash -s -- \
+  local remote_cmd=""
+  remote_cmd="$(build_remote_stdin_cmd \
     "${remote_runtime_dir}" \
     "${helper_output_json}" \
     "${rounds}" \
@@ -184,7 +221,9 @@ remote_helper_preflight() {
     "${countdown_sec}" \
     "${inter_round_sec}" \
     "${max_lag}" \
-    "${input_device}" <<'REMOTE'
+    "${input_device}")"
+
+  ssh_run_tty "${remote_cmd}" <<'REMOTE'
 set -euo pipefail
 remote_runtime_dir="$1"
 helper_output_json="$2"
@@ -246,7 +285,8 @@ remote_known_angle_capture_session() {
   local inter_round_sec="${10}"
   local capture_name_prefix="${11}"
 
-  ssh_run_tty bash -s -- \
+  local remote_cmd=""
+  remote_cmd="$(build_remote_stdin_cmd \
     "${remote_runtime_dir}" \
     "${remote_capture_dir}" \
     "${remote_output_json}" \
@@ -258,7 +298,9 @@ remote_known_angle_capture_session() {
     "${sample_sec}" \
     "${countdown_sec}" \
     "${inter_round_sec}" \
-    "${capture_name_prefix}" <<'REMOTE'
+    "${capture_name_prefix}")"
+
+  ssh_run_tty "${remote_cmd}" <<'REMOTE'
 set -euo pipefail
 remote_runtime_dir="$1"
 remote_capture_dir="$2"
@@ -450,6 +492,21 @@ if [[ -z "${angles_csv}" ]]; then
   exit 2
 fi
 
+configure_ssh
+if [[ -n "${remote_runtime_dir_override}" ]]; then
+  remote_runtime_dir="${remote_runtime_dir_override}"
+else
+  remote_runtime_dir="${remote_root}/yamnet-rust"
+fi
+run_id="$(date +%Y%m%d_%H%M%S)"
+local_work_dir="${local_work_root}/${run_id}"
+remote_work_dir="${remote_work_root}/${run_id}"
+remote_channel_map_json="${remote_work_dir}/channel-map/channel_map_latest.json"
+local_channel_map_json="${local_work_dir}/channel-map/channel_map_latest.json"
+local_captures_dir="${local_work_dir}/captures"
+local_scores_dir="${local_work_dir}/scores"
+local_report_dir="${local_work_dir}/report"
+
 mkdir -p "${local_work_dir}"
 
 IFS=, read -r -a angles_raw <<< "${angles_csv}"
@@ -502,7 +559,7 @@ if [[ "${helper_labels_count}" -ne "${helper_rounds}" ]]; then
   exit 2
 fi
 
-helper_output_json="${remote_work_root}/${run_id}/channel-map/channel_map_latest.json"
+helper_output_json="${remote_channel_map_json}"
 spatial_map_csv="${spatial_channel_map}"
 resolved_labels_csv="$(join_by_comma "${labels[@]}")"
 
@@ -511,7 +568,13 @@ echo "Orange Pi: ${target_user}@${target_host}:${target_port}"
 echo "Remote workdir: ${remote_work_dir}"
 echo "Local workdir:  ${local_work_dir}"
 
-ssh_run bash -lc "mkdir -p $(q "${remote_work_dir}") $(q "${remote_work_dir}/captures") $(q "${remote_work_dir}/channel-map")"
+ssh_run "$(build_remote_stdin_cmd \
+  "${remote_work_dir}" \
+  "${remote_work_dir}/captures" \
+  "${remote_work_dir}/channel-map")" <<'REMOTE'
+set -euo pipefail
+mkdir -p "$1" "$2" "$3"
+REMOTE
 
 if [[ "${helper_enabled}" == "on" && -z "${spatial_map_csv}" ]]; then
   echo
@@ -624,8 +687,6 @@ PY
   fi
 fi
 
-local_captures_dir="${local_work_dir}/captures"
-local_scores_dir="${local_work_dir}/scores"
 mkdir -p "${local_scores_dir}"
 mkdir -p "${local_report_dir}"
 
