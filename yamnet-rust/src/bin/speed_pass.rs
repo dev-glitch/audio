@@ -1,4 +1,8 @@
 use clap::Parser;
+use serde::Serialize;
+use std::fs::File;
+use std::io::BufWriter;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use yamnet_rust::{
     feature_extraction::FeatureExtractor, inference::YamnetModel, CHUNK_DURATION_SEC,
@@ -45,6 +49,10 @@ struct Args {
     /// Artificial delay after inference stage, in milliseconds.
     #[arg(long, default_value_t = 0.0)]
     simulate_inference_delay_ms: f32,
+
+    /// Optional path for a machine-readable summary JSON artifact.
+    #[arg(long)]
+    summary_json: Option<PathBuf>,
 }
 
 use yamnet_rust::maybe_simulate_delay;
@@ -61,7 +69,7 @@ fn emit_synth_waveform(frame_idx: u64, out: &mut [f32]) {
     }
 }
 
-fn summarize_ms(samples: &[Duration]) -> Option<(f32, f32, f32, f32, f32)> {
+fn summarize_ms(samples: &[Duration]) -> Option<TimingStats> {
     if samples.is_empty() {
         return None;
     }
@@ -77,7 +85,111 @@ fn summarize_ms(samples: &[Duration]) -> Option<(f32, f32, f32, f32, f32)> {
         .saturating_sub(1)
         .min(len - 1)];
     let max = ms[len - 1];
-    Some((mean, p50, p95, p99, max))
+    Some(TimingStats {
+        mean_ms: mean,
+        p50_ms: p50,
+        p95_ms: p95,
+        p99_ms: p99,
+        max_ms: max,
+    })
+}
+
+#[derive(Debug, Serialize, Clone, Copy)]
+struct TimingStats {
+    mean_ms: f32,
+    p50_ms: f32,
+    p95_ms: f32,
+    p99_ms: f32,
+    max_ms: f32,
+}
+
+#[derive(Debug, Serialize)]
+struct SpeedPassReport {
+    model: String,
+    seconds: f32,
+    hop_sec: f32,
+    batch_size: usize,
+    ort_threads: usize,
+    warmup_frames: usize,
+    simulate_fft_delay_ms: f32,
+    simulate_inference_delay_ms: f32,
+    measured_frames: usize,
+    total_frames: usize,
+    scheduled_total_sec: f32,
+    elapsed_wall_sec: f32,
+    deadline_misses: usize,
+    deadline_miss_pct: f32,
+    max_lateness_ms: f32,
+    budget_ms: f32,
+    timings: SpeedPassTimings,
+}
+
+#[derive(Debug, Serialize)]
+struct SpeedPassTimings {
+    fft: TimingStats,
+    inference: TimingStats,
+    stage: TimingStats,
+}
+
+fn build_report(
+    args: &Args,
+    hop_sec: f32,
+    measured_frames: usize,
+    total_frames: usize,
+    elapsed: Duration,
+    deadline_misses: usize,
+    max_lateness: Duration,
+    fft_stats: TimingStats,
+    inf_stats: TimingStats,
+    stage_stats: TimingStats,
+) -> SpeedPassReport {
+    let budget_ms = hop_sec * 1000.0;
+    let deadline_miss_pct = if measured_frames == 0 {
+        0.0
+    } else {
+        deadline_misses as f32 * 100.0 / measured_frames as f32
+    };
+
+    SpeedPassReport {
+        model: args.model.clone(),
+        seconds: args.seconds,
+        hop_sec,
+        batch_size: args.batch_size,
+        ort_threads: args.ort_threads.unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 4)
+        }),
+        warmup_frames: args.warmup_frames,
+        simulate_fft_delay_ms: args.simulate_fft_delay_ms,
+        simulate_inference_delay_ms: args.simulate_inference_delay_ms,
+        measured_frames,
+        total_frames,
+        scheduled_total_sec: total_frames as f32 * hop_sec,
+        elapsed_wall_sec: elapsed.as_secs_f32(),
+        deadline_misses,
+        deadline_miss_pct,
+        max_lateness_ms: max_lateness.as_secs_f32() * 1000.0,
+        budget_ms,
+        timings: SpeedPassTimings {
+            fft: fft_stats,
+            inference: inf_stats,
+            stage: stage_stats,
+        },
+    }
+}
+
+fn write_summary_json(path: &PathBuf, report: &SpeedPassReport) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let file = File::create(path)?;
+    let writer = BufWriter::new(file);
+    serde_json::to_writer_pretty(writer, report)?;
+    Ok(())
 }
 
 fn main() -> anyhow::Result<()> {
@@ -181,54 +293,181 @@ fn main() -> anyhow::Result<()> {
     }
 
     let elapsed = start.elapsed();
-    let (fft_mean, fft_p50, fft_p95, fft_p99, fft_max) =
-        summarize_ms(&fft_samples).unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0));
-    let (inf_mean, inf_p50, inf_p95, inf_p99, inf_max) =
-        summarize_ms(&inf_samples).unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0));
-    let (stage_mean, stage_p50, stage_p95, stage_p99, stage_max) =
-        summarize_ms(&stage_samples).unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0));
-
-    let budget_ms = hop_sec * 1000.0;
-    let miss_pct = if measured_frames == 0 {
-        0.0
-    } else {
-        deadline_misses as f32 * 100.0 / measured_frames as f32
-    };
+    let fft_stats = summarize_ms(&fft_samples).unwrap_or(TimingStats {
+        mean_ms: 0.0,
+        p50_ms: 0.0,
+        p95_ms: 0.0,
+        p99_ms: 0.0,
+        max_ms: 0.0,
+    });
+    let inf_stats = summarize_ms(&inf_samples).unwrap_or(TimingStats {
+        mean_ms: 0.0,
+        p50_ms: 0.0,
+        p95_ms: 0.0,
+        p99_ms: 0.0,
+        max_ms: 0.0,
+    });
+    let stage_stats = summarize_ms(&stage_samples).unwrap_or(TimingStats {
+        mean_ms: 0.0,
+        p50_ms: 0.0,
+        p95_ms: 0.0,
+        p99_ms: 0.0,
+        max_ms: 0.0,
+    });
+    let report = build_report(
+        &args,
+        hop_sec,
+        measured_frames,
+        total_frames,
+        elapsed,
+        deadline_misses,
+        max_lateness,
+        fft_stats,
+        inf_stats,
+        stage_stats,
+    );
 
     println!(
         "FFT ms      mean/p50/p95/p99/max = {:.2}/{:.2}/{:.2}/{:.2}/{:.2}",
-        fft_mean, fft_p50, fft_p95, fft_p99, fft_max
+        report.timings.fft.mean_ms,
+        report.timings.fft.p50_ms,
+        report.timings.fft.p95_ms,
+        report.timings.fft.p99_ms,
+        report.timings.fft.max_ms
     );
     println!(
         "Inference ms mean/p50/p95/p99/max = {:.2}/{:.2}/{:.2}/{:.2}/{:.2}",
-        inf_mean, inf_p50, inf_p95, inf_p99, inf_max
+        report.timings.inference.mean_ms,
+        report.timings.inference.p50_ms,
+        report.timings.inference.p95_ms,
+        report.timings.inference.p99_ms,
+        report.timings.inference.max_ms
     );
     println!(
         "Stage ms    mean/p50/p95/p99/max = {:.2}/{:.2}/{:.2}/{:.2}/{:.2} (budget {:.2}ms, utilization {:.1}%)",
-        stage_mean,
-        stage_p50,
-        stage_p95,
-        stage_p99,
-        stage_max,
-        budget_ms,
-        if budget_ms > 0.0 {
-            stage_mean * 100.0 / budget_ms
+        report.timings.stage.mean_ms,
+        report.timings.stage.p50_ms,
+        report.timings.stage.p95_ms,
+        report.timings.stage.p99_ms,
+        report.timings.stage.max_ms,
+        report.budget_ms,
+        if report.budget_ms > 0.0 {
+            report.timings.stage.mean_ms * 100.0 / report.budget_ms
         } else {
             0.0
         }
     );
     println!(
         "Deadline misses: {}/{} ({:.1}%), max lateness {:.2}ms",
-        deadline_misses,
-        measured_frames,
-        miss_pct,
-        max_lateness.as_secs_f32() * 1000.0
+        report.deadline_misses,
+        report.measured_frames,
+        report.deadline_miss_pct,
+        report.max_lateness_ms
     );
     println!(
-        "Elapsed wall time: {:.2}s (target {:.2}s)",
-        elapsed.as_secs_f32(),
-        args.seconds
+        "Elapsed wall time: {:.2}s (scheduled {:.2}s, measured target {:.2}s)",
+        report.elapsed_wall_sec, report.scheduled_total_sec, report.seconds
     );
 
+    if let Some(path) = args.summary_json.as_ref() {
+        write_summary_json(path, &report)?;
+        println!("Summary JSON written to {}", path.display());
+    }
+
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_report, summarize_ms, TimingStats};
+    use std::fs;
+    use std::time::Duration;
+
+    #[test]
+    fn summarize_ms_computes_expected_percentiles() {
+        let stats = summarize_ms(&[
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Duration::from_millis(30),
+            Duration::from_millis(40),
+        ])
+        .expect("stats");
+
+        assert_eq!(stats.mean_ms, 25.0);
+        assert_eq!(stats.p50_ms, 30.0);
+        assert_eq!(stats.p95_ms, 40.0);
+        assert_eq!(stats.p99_ms, 40.0);
+        assert_eq!(stats.max_ms, 40.0);
+    }
+
+    #[test]
+    fn summary_json_round_trips_and_keeps_config() {
+        let args = super::Args {
+            model: "model.onnx".to_string(),
+            seconds: 12.5,
+            hop_sec: 0.48,
+            batch_size: 3,
+            ort_threads: Some(2),
+            warmup_frames: 4,
+            simulate_fft_delay_ms: 1.5,
+            simulate_inference_delay_ms: 6.0,
+            summary_json: None,
+        };
+        let report = build_report(
+            &args,
+            0.48,
+            8,
+            12,
+            Duration::from_secs_f32(13.0),
+            2,
+            Duration::from_millis(7),
+            TimingStats {
+                mean_ms: 1.0,
+                p50_ms: 1.0,
+                p95_ms: 1.0,
+                p99_ms: 1.0,
+                max_ms: 1.0,
+            },
+            TimingStats {
+                mean_ms: 2.0,
+                p50_ms: 2.0,
+                p95_ms: 2.0,
+                p99_ms: 2.0,
+                max_ms: 2.0,
+            },
+            TimingStats {
+                mean_ms: 3.0,
+                p50_ms: 3.0,
+                p95_ms: 3.0,
+                p99_ms: 3.0,
+                max_ms: 3.0,
+            },
+        );
+
+        let json = serde_json::to_value(&report).expect("json");
+        assert_eq!(json["model"], "model.onnx");
+        assert_eq!(json["timings"]["stage"]["mean_ms"], 3.0);
+        assert_eq!(json["deadline_misses"], 2);
+        assert_eq!(json["budget_ms"], 480.0);
+        let scheduled = json["scheduled_total_sec"]
+            .as_f64()
+            .expect("scheduled_total_sec");
+        assert!(
+            (scheduled - 5.76).abs() < 1e-6,
+            "scheduled_total_sec={scheduled}"
+        );
+
+        let path = std::env::temp_dir().join(format!(
+            "speed_pass_summary_{}_{}.json",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let writer = super::write_summary_json(&path, &report);
+        assert!(writer.is_ok());
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("read json")).expect("parse");
+        assert_eq!(parsed["ort_threads"], 2);
+        assert_eq!(parsed["timings"]["fft"]["max_ms"], 1.0);
+        let _ = fs::remove_file(path);
+    }
 }

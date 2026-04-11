@@ -7,10 +7,15 @@ Use this file to record baseline and post-change metrics for:
 Recommended benchmark harness:
 - `tools/benchmark_modes.sh`
 - `tools/simulated_speed_pass.sh` (offline, no mic hardware required)
+- `tools/compare_speed_pass_json.py` (compare/report helper for `speed_pass --summary-json` artifacts)
+- Directory compare mode matches same-named JSON summaries. `tools/benchmark_modes.sh` clears old `*.json` speed-pass artifacts before generating a new set.
 
 Offline synthetic speed pass (single scenario):
-- `cargo run --release --bin speed_pass -- --model ../yamnet_with_embeddings.onnx --hop-sec 0.48 --seconds 30 --batch-size 3`
+- `cargo run --release --bin speed_pass -- --model ../yamnet_with_embeddings.onnx --hop-sec 0.48 --seconds 30 --batch-size 3 --summary-json /tmp/speed_pass_summary.json`
 - Use `--simulate-fft-delay-ms` and `--simulate-inference-delay-ms` to emulate weaker hardware.
+- The JSON summary captures the run metadata, timing percentiles, and miss counters without parsing terminal output.
+- `tools/benchmark_modes.sh` can turn those JSON summaries into a gate when `PERF_BASELINE_DIR` is set.
+- `tools/compare_speed_pass_json.py` emits both a JSON report and a human-readable summary.
 
 ## Baseline Capture Template
 
@@ -46,6 +51,7 @@ Mode:
 - queue spikes:
 - backend instability:
 - observed false positives/negatives:
+- summary_json_artifact:
 
 ## Comparison Rules
 

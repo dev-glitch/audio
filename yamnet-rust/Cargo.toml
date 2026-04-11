@@ -18,7 +18,7 @@ realfft = "3.4"
 # ndarray will use pure Rust fallback which is fast enough for this application size, or we can use "matrixmultiply-threading"
 
 # Inference (ONNX Runtime)
-ort = "2.0.0-rc.9"
+ort = "2.0.0-rc.11"
 
 # Concurrency
 crossbeam = "0.8"
@@ -47,6 +47,14 @@ criterion = { version = "0.5", features = ["html_reports"] }
 
 [[bench]]
 name = "feature_extraction"
+harness = false
+
+[[bench]]
+name = "frame_paths"
+harness = false
+
+[[bench]]
+name = "inference"
 harness = false
 
 [[bench]]

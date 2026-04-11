@@ -7,6 +7,10 @@ use yamnet_rust::{
     temporal::{Hysteresis, MovingAverage},
 };
 
+const SPEECH_CLASS_ID: usize = 0;
+const SCREAM_CLASS_ID: usize = 418;
+const SILENCE_CLASS_ID: usize = 494;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BeamDirectionEvidence {
     pub(crate) steer_deg: f32,
@@ -288,20 +292,43 @@ fn custom_head_direction_weight(label: &str) -> f32 {
 }
 
 fn beam_direction_priority(scores: &[f32], speech_custom_score: f32, any_custom_score: f32) -> f32 {
-    let speech_score = scores.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
-    let scream_score = scores.get(418).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-    let top_score = scores
-        .iter()
+    let speech_score = scores
+        .get(SPEECH_CLASS_ID)
         .copied()
-        .filter(|score| score.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let scream_score = scores
+        .get(SCREAM_CLASS_ID)
+        .copied()
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let silence_score = scores
+        .get(SILENCE_CLASS_ID)
+        .copied()
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let top_non_silence = scores
+        .iter()
+        .enumerate()
+        .filter(|(class_id, score)| *class_id != SILENCE_CLASS_ID && score.is_finite())
+        .map(|(_, score)| *score)
         .fold(0.0f32, f32::max)
         .clamp(0.0, 1.0);
+    let silence_dominated = silence_score >= 0.985
+        && speech_score <= 0.02
+        && scream_score <= 0.08
+        && any_custom_score <= 0.20
+        && top_non_silence <= 0.20;
+    if silence_dominated {
+        return 0.0;
+    }
+
     let speech_focus = speech_score
         .max(0.85 * scream_score)
         .max(speech_custom_score);
     speech_focus
-        .max(0.45 * any_custom_score)
-        .max(0.35 * top_score)
+        .max(0.25 * any_custom_score)
+        .max(0.20 * top_non_silence)
         .clamp(0.0, 1.0)
 }
 
@@ -430,7 +457,7 @@ pub(crate) fn should_trigger_incident(
 
 #[cfg(test)]
 mod tests {
-    use super::{refine_doa_with_beam_evidence, BeamDirectionEvidence};
+    use super::{beam_direction_priority, refine_doa_with_beam_evidence, BeamDirectionEvidence};
     use crate::doa_tracker::angle_distance_deg;
     use yamnet_rust::spatial::DoaEstimate;
 
@@ -466,5 +493,25 @@ mod tests {
             "expected beam evidence to pull direction toward the stronger secondary candidate"
         );
         assert!(refined.beam_score > 0.2);
+    }
+
+    #[test]
+    fn beam_priority_drops_to_zero_for_silence_dominated_frames() {
+        let mut scores = vec![0.0f32; 521];
+        scores[494] = 0.999;
+        scores[0] = 0.001;
+        scores[418] = 0.001;
+        scores[75] = 0.05;
+        assert_eq!(beam_direction_priority(&scores, 0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn beam_priority_stays_nonzero_for_speech_like_frames() {
+        let mut scores = vec![0.0f32; 521];
+        scores[494] = 0.15;
+        scores[0] = 0.62;
+        scores[418] = 0.08;
+        scores[75] = 0.12;
+        assert!(beam_direction_priority(&scores, 0.0, 0.0) > 0.4);
     }
 }

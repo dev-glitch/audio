@@ -177,3 +177,21 @@ pub fn compute_rms(samples: &[f32]) -> f32 {
     }
     (acc / samples.len() as f32).sqrt()
 }
+
+#[inline]
+pub fn transpose_interleaved_to_planar(
+    interleaved: &[f32],
+    spatial_channels: usize,
+    device_chunk: usize,
+    planar_out: &mut [f32],
+) {
+    debug_assert_eq!(interleaved.len(), device_chunk * spatial_channels);
+    debug_assert_eq!(planar_out.len(), device_chunk * spatial_channels);
+
+    for t in 0..device_chunk {
+        let base = t * spatial_channels;
+        for ch in 0..spatial_channels {
+            planar_out[ch * device_chunk + t] = interleaved[base + ch];
+        }
+    }
+}

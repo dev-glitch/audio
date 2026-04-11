@@ -14,6 +14,17 @@ use yamnet_rust::{
     temporal::{Hysteresis, MovingAverage},
 };
 
+const SPEECH_CLASS_ID: usize = 0;
+const SCREAM_CLASS_ID: usize = 418;
+const SILENCE_CLASS_ID: usize = 494;
+
+const CUSTOM_HEAD_SILENCE_RMS_MAX: f32 = 0.0018;
+const CUSTOM_HEAD_SILENCE_SCORE_MIN: f32 = 0.985;
+const CUSTOM_HEAD_SPEECH_SCORE_MAX: f32 = 0.02;
+const CUSTOM_HEAD_SCREAM_SCORE_MAX: f32 = 0.08;
+const CUSTOM_HEAD_NON_SILENCE_MAX: f32 = 0.20;
+const CUSTOM_HEAD_SILENCE_DAMPING: f32 = 0.20;
+
 pub(crate) struct ActiveFramePostCtx<'a> {
     pub(crate) classifier: &'a Classifier,
     pub(crate) threshold: f32,
@@ -92,13 +103,17 @@ pub(crate) fn handle_active_frame_post(ctx: ActiveFramePostCtx<'_>) -> ActiveFra
             top_k.push(top_k_raw[0]);
         }
 
+        let dampen_custom_heads = should_dampen_custom_heads(smoothed, rms);
         let mut custom_views: Vec<CustomHeadView<'_>> = Vec::with_capacity(custom_heads.len());
         for (idx, runtime) in custom_heads.iter_mut().enumerate() {
             if !runtime.enabled {
                 continue;
             }
             if let Some(raw_prob) = prediction_fusion.custom_prob(idx) {
-                let smoothed_prob = runtime.smoother.update(&[raw_prob])[0];
+                let mut smoothed_prob = runtime.smoother.update(&[raw_prob])[0];
+                if dampen_custom_heads {
+                    smoothed_prob *= CUSTOM_HEAD_SILENCE_DAMPING;
+                }
                 let active = runtime.hysteresis.update(&[smoothed_prob])[0];
                 if active || smoothed_prob >= runtime.monitor_threshold {
                     custom_views.push(CustomHeadView {
@@ -261,4 +276,80 @@ fn join_custom_views(custom_views: &[CustomHeadView<'_>]) -> String {
         }
     }
     out
+}
+
+fn should_dampen_custom_heads(scores: &[f32], rms: f32) -> bool {
+    if !rms.is_finite() || rms > CUSTOM_HEAD_SILENCE_RMS_MAX {
+        return false;
+    }
+
+    let silence_score = scores
+        .get(SILENCE_CLASS_ID)
+        .copied()
+        .unwrap_or_default()
+        .clamp(0.0, 1.0);
+    if silence_score < CUSTOM_HEAD_SILENCE_SCORE_MIN {
+        return false;
+    }
+
+    let speech_score = scores
+        .get(SPEECH_CLASS_ID)
+        .copied()
+        .unwrap_or_default()
+        .clamp(0.0, 1.0);
+    if speech_score > CUSTOM_HEAD_SPEECH_SCORE_MAX {
+        return false;
+    }
+
+    let scream_score = scores
+        .get(SCREAM_CLASS_ID)
+        .copied()
+        .unwrap_or_default()
+        .clamp(0.0, 1.0);
+    if scream_score > CUSTOM_HEAD_SCREAM_SCORE_MAX {
+        return false;
+    }
+
+    let strongest_non_silence = scores
+        .iter()
+        .enumerate()
+        .filter(|(idx, score)| *idx != SILENCE_CLASS_ID && score.is_finite())
+        .fold(0.0f32, |acc, (_, score)| acc.max(*score))
+        .clamp(0.0, 1.0);
+    strongest_non_silence <= CUSTOM_HEAD_NON_SILENCE_MAX
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_dampen_custom_heads;
+
+    #[test]
+    fn custom_heads_are_dampened_for_silence_dominated_frames() {
+        let mut scores = vec![0.0f32; 521];
+        scores[494] = 0.999;
+        scores[0] = 0.001;
+        scores[418] = 0.002;
+        scores[37] = 0.05;
+        assert!(should_dampen_custom_heads(&scores, 0.0007));
+    }
+
+    #[test]
+    fn custom_heads_are_not_dampened_when_non_silence_signal_is_strong() {
+        let mut scores = vec![0.0f32; 521];
+        scores[494] = 0.99;
+        scores[0] = 0.01;
+        scores[418] = 0.02;
+        scores[120] = 0.45;
+        assert!(!should_dampen_custom_heads(&scores, 0.0007));
+    }
+
+    #[test]
+    fn custom_heads_are_not_dampened_when_rms_is_high() {
+        let mut scores = vec![0.0f32; 521];
+        scores[494] = 0.999;
+        scores[0] = 0.001;
+        scores[418] = 0.001;
+        scores[88] = 0.04;
+        assert!(!should_dampen_custom_heads(&scores, 0.01));
+    }
 }

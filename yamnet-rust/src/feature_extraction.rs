@@ -9,6 +9,8 @@ use crate::{
     HOP_LENGTH, LOG_OFFSET, MEL_BANDS, N_FFT, PATCH_FRAMES, WIN_LENGTH,
 };
 
+const LOG_MEL_LEN: usize = PATCH_FRAMES * MEL_BANDS;
+
 pub struct FeatureExtractor {
     rfft: Arc<dyn RealToComplex<f32>>,
     fft_input: Vec<f32>,
@@ -74,115 +76,216 @@ impl FeatureExtractor {
 
     #[inline]
     pub fn compute_log_mel_spectrogram(&mut self, waveform: &[f32]) -> &[f32] {
-        if waveform.is_empty() {
-            self.log_mel.fill(self.log_offset_ln);
-            return &self.log_mel;
-        }
-
-        let mut sum = 0.0f32;
-        let mut sum_sq = 0.0f32;
-        for &x in waveform {
-            sum += x;
-            sum_sq = x.mul_add(x, sum_sq);
-        }
-        let n_inv = 1.0 / waveform.len() as f32;
-        let waveform_mean = sum * n_inv;
-        let mean_sq = waveform_mean * waveform_mean;
-        let waveform_rms = (sum_sq * n_inv - mean_sq).max(0.0).sqrt();
-
-        let padded_len = self.padded_waveform.len();
-        let copy_len = waveform.len().min(padded_len);
-        for (dst, &src) in self.padded_waveform[..copy_len]
-            .iter_mut()
-            .zip(&waveform[..copy_len])
-        {
-            *dst = src - waveform_mean;
-        }
-        if copy_len < padded_len {
-            self.padded_waveform[copy_len..padded_len].fill(0.0);
-        }
-
-        let mut frame_idx = 0usize;
-        while frame_idx < PATCH_FRAMES {
-            let start = frame_idx * HOP_LENGTH;
-            let end = start + WIN_LENGTH;
-            if end > self.padded_waveform.len() {
-                break;
-            }
-            let src_slice = &self.padded_waveform[start..start + WIN_LENGTH];
-            for (j, dst) in self.fft_input[..WIN_LENGTH].iter_mut().enumerate() {
-                *dst = src_slice[j] * self.window[j];
-            }
-            self.fft_input[WIN_LENGTH..N_FFT].fill(0.0);
-
-            if self
-                .rfft
-                .process_with_scratch(
-                    &mut self.fft_input,
-                    &mut self.fft_output,
-                    &mut self.fft_scratch,
-                )
-                .is_ok()
-            {
-                for (dst, src) in self.frame_spectrum.iter_mut().zip(&self.fft_output) {
-                    let norm = src.norm();
-                    *dst = if norm.is_finite() { norm } else { 0.0 };
-                }
-            } else {
-                self.frame_spectrum.fill(0.0);
-            }
-
-            let mel_row_base = frame_idx * MEL_BANDS;
-            for mel_idx in 0..MEL_BANDS {
-                let start_bin = START_BINS[mel_idx];
-                let w_start = ROW_OFFSETS[mel_idx];
-                let w_end = ROW_OFFSETS[mel_idx + 1];
-                let w_len = w_end - w_start;
-
-                let spec_slice = &self.frame_spectrum[start_bin..start_bin + w_len];
-                let weight_slice = &WEIGHTS[w_start..w_end];
-
-                let mut acc = 0.0f32;
-                for w in 0..w_len {
-                    acc = spec_slice[w].mul_add(weight_slice[w], acc);
-                }
-                self.mel_linear[mel_row_base + mel_idx] = acc;
-            }
-            frame_idx += 1;
-        }
-
-        if waveform_rms <= self.noise_update_rms && waveform_rms.is_finite() {
-            self.mel_band_means.fill(0.0);
-            for row in 0..PATCH_FRAMES {
-                let row_slice = &self.mel_linear[row * MEL_BANDS..(row + 1) * MEL_BANDS];
-                for (band, &v) in row_slice.iter().enumerate() {
-                    if v.is_finite() {
-                        self.mel_band_means[band] += v;
-                    }
-                }
-            }
-            let inv_frames = 1.0 / PATCH_FRAMES as f32;
-            for (band, &mean_sum) in self.mel_band_means.iter().enumerate() {
-                let mean_val = mean_sum * inv_frames;
-                if mean_val.is_finite() {
-                    self.noise_floor[band] = self
-                        .noise_alpha
-                        .mul_add(self.noise_floor[band] - mean_val, mean_val);
-                }
-            }
-        }
-
-        for row in 0..PATCH_FRAMES {
-            let src_row = &self.mel_linear[row * MEL_BANDS..(row + 1) * MEL_BANDS];
-            let dst_row = &mut self.log_mel[row * MEL_BANDS..(row + 1) * MEL_BANDS];
-            for band in 0..MEL_BANDS {
-                let reduced =
-                    (src_row[band] - self.noise_reduction * self.noise_floor[band]).max(0.0);
-                dst_row[band] = (reduced + LOG_OFFSET).ln();
-            }
-        }
-
+        let Self {
+            rfft,
+            fft_input,
+            fft_output,
+            fft_scratch,
+            frame_spectrum,
+            window,
+            padded_waveform,
+            mel_linear,
+            mel_band_means,
+            log_mel,
+            noise_floor,
+            noise_alpha,
+            noise_reduction,
+            noise_update_rms,
+            log_offset_ln,
+        } = self;
+        write_log_mel_spectrogram_impl(
+            rfft,
+            fft_input,
+            fft_output,
+            fft_scratch,
+            frame_spectrum,
+            window,
+            padded_waveform,
+            mel_linear,
+            mel_band_means,
+            noise_floor,
+            *noise_alpha,
+            *noise_reduction,
+            *noise_update_rms,
+            *log_offset_ln,
+            waveform,
+            log_mel.as_mut_slice(),
+        );
         &self.log_mel
+    }
+
+    /// Write the computed log-mel spectrogram into a reusable caller-provided buffer.
+    ///
+    /// This keeps the FFT stage from copying through the extractor's internal `log_mel`
+    /// scratch buffer when the caller already owns a pooled output vector.
+    #[inline]
+    pub fn compute_log_mel_spectrogram_into(&mut self, waveform: &[f32], out: &mut Vec<f32>) {
+        out.clear();
+        if out.capacity() < LOG_MEL_LEN {
+            out.reserve_exact(LOG_MEL_LEN);
+        }
+        // SAFETY: the helper below writes every element before the vector is read.
+        unsafe {
+            out.set_len(LOG_MEL_LEN);
+        }
+        let Self {
+            rfft,
+            fft_input,
+            fft_output,
+            fft_scratch,
+            frame_spectrum,
+            window,
+            padded_waveform,
+            mel_linear,
+            mel_band_means,
+            noise_floor,
+            noise_alpha,
+            noise_reduction,
+            noise_update_rms,
+            log_offset_ln,
+            ..
+        } = self;
+        write_log_mel_spectrogram_impl(
+            rfft,
+            fft_input,
+            fft_output,
+            fft_scratch,
+            frame_spectrum,
+            window,
+            padded_waveform,
+            mel_linear,
+            mel_band_means,
+            noise_floor,
+            *noise_alpha,
+            *noise_reduction,
+            *noise_update_rms,
+            *log_offset_ln,
+            waveform,
+            out.as_mut_slice(),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn write_log_mel_spectrogram_impl(
+    rfft: &Arc<dyn RealToComplex<f32>>,
+    fft_input: &mut [f32],
+    fft_output: &mut [Complex32],
+    fft_scratch: &mut [Complex32],
+    frame_spectrum: &mut [f32],
+    window: &[f32],
+    padded_waveform: &mut [f32],
+    mel_linear: &mut [f32],
+    mel_band_means: &mut [f32],
+    noise_floor: &mut [f32],
+    noise_alpha: f32,
+    noise_reduction: f32,
+    noise_update_rms: f32,
+    log_offset_ln: f32,
+    waveform: &[f32],
+    out: &mut [f32],
+) {
+    debug_assert_eq!(out.len(), LOG_MEL_LEN);
+
+    if waveform.is_empty() {
+        out.fill(log_offset_ln);
+        return;
+    }
+
+    let mut sum = 0.0f32;
+    let mut sum_sq = 0.0f32;
+    for &x in waveform {
+        sum += x;
+        sum_sq = x.mul_add(x, sum_sq);
+    }
+    let n_inv = 1.0 / waveform.len() as f32;
+    let waveform_mean = sum * n_inv;
+    let mean_sq = waveform_mean * waveform_mean;
+    let waveform_rms = (sum_sq * n_inv - mean_sq).max(0.0).sqrt();
+
+    let padded_len = padded_waveform.len();
+    let copy_len = waveform.len().min(padded_len);
+    for (dst, &src) in padded_waveform[..copy_len]
+        .iter_mut()
+        .zip(&waveform[..copy_len])
+    {
+        *dst = src - waveform_mean;
+    }
+    if copy_len < padded_len {
+        padded_waveform[copy_len..padded_len].fill(0.0);
+    }
+
+    let mut frame_idx = 0usize;
+    while frame_idx < PATCH_FRAMES {
+        let start = frame_idx * HOP_LENGTH;
+        let end = start + WIN_LENGTH;
+        if end > padded_waveform.len() {
+            break;
+        }
+        let src_slice = &padded_waveform[start..start + WIN_LENGTH];
+        for (j, dst) in fft_input[..WIN_LENGTH].iter_mut().enumerate() {
+            *dst = src_slice[j] * window[j];
+        }
+        fft_input[WIN_LENGTH..N_FFT].fill(0.0);
+
+        if rfft
+            .process_with_scratch(fft_input, fft_output, fft_scratch)
+            .is_ok()
+        {
+            for (dst, src) in frame_spectrum.iter_mut().zip(fft_output.iter()) {
+                let norm = src.norm();
+                *dst = if norm.is_finite() { norm } else { 0.0 };
+            }
+        } else {
+            frame_spectrum.fill(0.0);
+        }
+
+        let mel_row_base = frame_idx * MEL_BANDS;
+        for mel_idx in 0..MEL_BANDS {
+            let start_bin = START_BINS[mel_idx];
+            let w_start = ROW_OFFSETS[mel_idx];
+            let w_end = ROW_OFFSETS[mel_idx + 1];
+            let w_len = w_end - w_start;
+
+            let spec_slice = &frame_spectrum[start_bin..start_bin + w_len];
+            let weight_slice = &WEIGHTS[w_start..w_end];
+
+            let mut acc = 0.0f32;
+            for w in 0..w_len {
+                acc = spec_slice[w].mul_add(weight_slice[w], acc);
+            }
+            mel_linear[mel_row_base + mel_idx] = acc;
+        }
+        frame_idx += 1;
+    }
+
+    if waveform_rms <= noise_update_rms && waveform_rms.is_finite() {
+        mel_band_means.fill(0.0);
+        for row in 0..PATCH_FRAMES {
+            let row_slice = &mel_linear[row * MEL_BANDS..(row + 1) * MEL_BANDS];
+            for (band, &v) in row_slice.iter().enumerate() {
+                if v.is_finite() {
+                    mel_band_means[band] += v;
+                }
+            }
+        }
+        let inv_frames = 1.0 / PATCH_FRAMES as f32;
+        for (band, &mean_sum) in mel_band_means.iter().enumerate() {
+            let mean_val = mean_sum * inv_frames;
+            if mean_val.is_finite() {
+                noise_floor[band] = noise_alpha.mul_add(noise_floor[band] - mean_val, mean_val);
+            }
+        }
+    }
+
+    for row in 0..PATCH_FRAMES {
+        let src_row = &mel_linear[row * MEL_BANDS..(row + 1) * MEL_BANDS];
+        let dst_row = &mut out[row * MEL_BANDS..(row + 1) * MEL_BANDS];
+        for band in 0..MEL_BANDS {
+            let reduced = (src_row[band] - noise_reduction * noise_floor[band]).max(0.0);
+            dst_row[band] = (reduced + LOG_OFFSET).ln();
+        }
     }
 }
 
@@ -206,6 +309,24 @@ mod tests {
         let spec = extractor.compute_log_mel_spectrogram(&waveform);
         assert_eq!(spec.len(), 96 * 64);
         assert!(spec.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn direct_write_matches_internal_buffer() {
+        let waveform = vec![0.015f32; CHUNK_SAMPLES];
+
+        let mut reference = FeatureExtractor::new();
+        let expected = reference.compute_log_mel_spectrogram(&waveform).to_vec();
+
+        let mut extractor = FeatureExtractor::new();
+        let mut out = Vec::with_capacity(expected.len() + 8);
+        let cap_before = out.capacity();
+
+        extractor.compute_log_mel_spectrogram_into(&waveform, &mut out);
+
+        assert_eq!(out.len(), expected.len());
+        assert_eq!(out.capacity(), cap_before);
+        assert_eq!(out, expected);
     }
 
     #[test]

@@ -87,6 +87,11 @@ enum DoaJumpAction {
     Delay,
 }
 
+const DOA_STALE_RESET_MULTIPLIER: usize = 3;
+const DOA_WEAK_CONF_MULTIPLIER: f32 = 3.0;
+const DOA_WEAK_CONF_MIN_BEAM_SCORE: f32 = 0.18;
+const DOA_WEAK_CONF_MIN_ERR_CONTRAST: f32 = 0.12;
+
 struct DoaSmoother {
     alpha: f32,
     state_xy: Option<(f32, f32)>,
@@ -207,6 +212,10 @@ impl DoaTracker {
             }
             Some(est) if est.valid_pairs < min_valid_pairs => {
                 decision.reason = DoaDecisionReason::LowPairs;
+                false
+            }
+            Some(est) if weak_confidence_without_support(est, min_confidence) => {
+                decision.reason = DoaDecisionReason::LowConfidence;
                 false
             }
             Some(est) if !est.raw_deg.is_finite() => {
@@ -331,6 +340,17 @@ impl DoaTracker {
             } else {
                 DoaDecisionStatus::Stale
             };
+            let max_stale_frames = self
+                .hold_frames
+                .saturating_mul(DOA_STALE_RESET_MULTIPLIER)
+                .max(self.hold_frames.saturating_add(1));
+            if self.rejected_frames > max_stale_frames {
+                self.last_output_deg = None;
+                self.rejected_frames = 0;
+                decision.output_deg = None;
+                decision.stale_frames = 0;
+                decision.status = DoaDecisionStatus::Suppressed;
+            }
             return decision;
         }
 
@@ -392,6 +412,25 @@ fn compute_rms_ratio(prev_rms: Option<f32>, rms: f32) -> Option<f32> {
     } else {
         Some(rms / prev)
     }
+}
+
+fn weak_confidence_without_support(est: DoaEstimate, min_confidence: f32) -> bool {
+    let weak_confidence_floor =
+        (min_confidence * DOA_WEAK_CONF_MULTIPLIER).max(min_confidence + 1e-6);
+    if est.confidence >= weak_confidence_floor {
+        return false;
+    }
+    if est.beam_score >= DOA_WEAK_CONF_MIN_BEAM_SCORE {
+        return false;
+    }
+
+    let err_contrast = if est.best_err.is_finite() && est.second_err.is_finite() {
+        let denom = est.second_err.abs().max(1e-6);
+        ((est.second_err - est.best_err) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    err_contrast < DOA_WEAK_CONF_MIN_ERR_CONTRAST
 }
 
 #[cfg(test)]
@@ -552,5 +591,87 @@ mod tests {
         assert_eq!(onset_jump.output_deg, Some(150.0));
         assert_eq!(onset_jump.status, DoaDecisionStatus::Accepted);
         assert_eq!(onset_jump.reason, DoaDecisionReason::AcceptedOnsetJump);
+    }
+
+    #[test]
+    fn doa_tracker_drops_stale_heading_after_extended_rejections() {
+        let mut tracker = DoaTracker::new(0.0, 2);
+        let accepted = tracker.update(
+            Some(DoaEstimate {
+                raw_deg: 18.0,
+                geometry_deg: 18.0,
+                secondary_deg: None,
+                confidence: 0.8,
+                beam_score: 0.0,
+                best_err: 0.1,
+                second_err: 0.4,
+                valid_pairs: 8,
+            }),
+            0.1,
+            0.01,
+            0.15,
+            4,
+            0.0,
+        );
+        assert_eq!(accepted.output_deg, Some(18.0));
+
+        let mut last = accepted;
+        for _ in 0..8 {
+            last = tracker.update(None, 0.1, 0.01, 0.15, 4, 0.0);
+        }
+
+        assert_eq!(last.status, DoaDecisionStatus::Suppressed);
+        assert_eq!(last.output_deg, None);
+        assert_eq!(last.reason, DoaDecisionReason::NoEstimate);
+    }
+
+    #[test]
+    fn doa_tracker_rejects_weak_confidence_without_support() {
+        let mut tracker = DoaTracker::new(0.0, 2);
+        let decision = tracker.update(
+            Some(DoaEstimate {
+                raw_deg: 24.0,
+                geometry_deg: 24.0,
+                secondary_deg: None,
+                confidence: 0.00003,
+                beam_score: 0.05,
+                best_err: 0.35,
+                second_err: f32::INFINITY,
+                valid_pairs: 8,
+            }),
+            0.1,
+            0.01,
+            0.00002,
+            4,
+            0.0,
+        );
+        assert_eq!(decision.status, DoaDecisionStatus::Suppressed);
+        assert_eq!(decision.reason, DoaDecisionReason::LowConfidence);
+        assert_eq!(decision.output_deg, None);
+    }
+
+    #[test]
+    fn doa_tracker_accepts_weak_confidence_when_beam_support_is_strong() {
+        let mut tracker = DoaTracker::new(0.0, 2);
+        let decision = tracker.update(
+            Some(DoaEstimate {
+                raw_deg: 24.0,
+                geometry_deg: 24.0,
+                secondary_deg: Some(66.0),
+                confidence: 0.00003,
+                beam_score: 0.26,
+                best_err: 0.18,
+                second_err: 0.44,
+                valid_pairs: 8,
+            }),
+            0.1,
+            0.01,
+            0.00002,
+            4,
+            0.0,
+        );
+        assert_eq!(decision.status, DoaDecisionStatus::Accepted);
+        assert_eq!(decision.reason, DoaDecisionReason::Accepted);
+        assert_eq!(decision.output_deg, Some(24.0));
     }
 }

@@ -51,11 +51,11 @@ pub struct YamnetModel {
     embedding_buffer: Vec<f32>,
 }
 
-const INPUT_FRAMES: usize = 96;
-const INPUT_BANDS: usize = 64;
-const INPUT_LEN: usize = INPUT_FRAMES * INPUT_BANDS;
-const SCORES_LEN: usize = 521;
-const EMBEDDING_LEN: usize = 1024;
+pub const INPUT_FRAMES: usize = 96;
+pub const INPUT_BANDS: usize = 64;
+pub const INPUT_LEN: usize = INPUT_FRAMES * INPUT_BANDS;
+pub const SCORES_LEN: usize = 521;
+pub const EMBEDDING_LEN: usize = 1024;
 const SCORES_LEN_I64: i64 = SCORES_LEN as i64;
 const EMBEDDING_LEN_I64: i64 = EMBEDDING_LEN as i64;
 

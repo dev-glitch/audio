@@ -9,7 +9,7 @@ use yamnet_rust::{
     feature_extraction::FeatureExtractor,
     pipeline::Pipeline,
     resampler::Resampler,
-    ring_buffer::InterleavedRingBuffer,
+    ring_buffer::{transpose_interleaved_to_planar, InterleavedRingBuffer},
     spatial::{DoaEstimate, SpatialFilterScaffold},
     spatial_calibration::{apply_channel_calibration, SpatialCalibrationArtifact},
 };
@@ -103,12 +103,12 @@ pub(crate) fn run_spatial_path(ctx: SpatialPathCtx<'_>) -> PathRunResult {
     spatial_ring.latest_into_frames(device_chunk, latest_interleaved);
 
     planar_channels.resize(device_chunk * spatial_channels, 0.0);
-    for t in 0..device_chunk {
-        let base = t * spatial_channels;
-        for ch in 0..spatial_channels {
-            planar_channels[ch * device_chunk + t] = latest_interleaved[base + ch];
-        }
-    }
+    transpose_interleaved_to_planar(
+        latest_interleaved.as_slice(),
+        spatial_channels,
+        device_chunk,
+        planar_channels.as_mut_slice(),
+    );
 
     let planar_source: &[f32] = if let Some(calibration) = spatial_calibration {
         calibrated_planar_channels.resize(planar_channels.len(), 0.0);

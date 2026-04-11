@@ -1,6 +1,8 @@
 use std::fs;
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,8 +66,14 @@ pub struct Max7219Scaffold {
     health_path: Option<PathBuf>,
     bridge_physical_order: Option<[ModuleLabel; 4]>,
     last_bucket: Option<i32>,
-    writes_ok: u64,
-    writes_failed: u64,
+    writer_tx: Option<Sender<Max7219WriteRequest>>,
+    writer_handle: Option<thread::JoinHandle<()>>,
+}
+
+struct Max7219WriteRequest {
+    bucket: i32,
+    frame_payload: Option<String>,
+    bridge_payload: Option<String>,
 }
 
 impl Max7219Scaffold {
@@ -87,21 +95,26 @@ impl Max7219Scaffold {
             None
         };
 
-        let scaffold = Self {
+        let mut scaffold = Self {
             frame_path,
             bridge_path,
             health_path,
             bridge_physical_order: bridge_remap,
             last_bucket: None,
-            writes_ok: 0,
-            writes_failed: 0,
+            writer_tx: None,
+            writer_handle: None,
         };
 
         if let Some(path) = scaffold.bridge_path.as_ref() {
             validate_bridge_path(path)?;
         }
 
-        scaffold.write_health("init", None)?;
+        scaffold.write_health_snapshot("init", None, 0, 0, None)?;
+
+        if scaffold.frame_path.is_some() || scaffold.bridge_path.is_some() {
+            scaffold.start_writer_thread()?;
+        }
+
         Ok(scaffold)
     }
 
@@ -129,63 +142,156 @@ impl Max7219Scaffold {
         let modules = split_2x2_modules(&canvas);
         let frame_payload = render_frame_payload(bucket, &modules);
 
-        let mut errors = Vec::new();
-
-        if let Some(path) = self.frame_path.as_ref() {
-            if let Err(err) = fs::write(path, frame_payload.as_bytes()) {
-                errors.push(format!("frame write failed ({}): {err}", path.display()));
-            }
-        }
-
-        if let Some(path) = self.bridge_path.as_ref() {
-            let bridge_payload = if let Some(order) = self.bridge_physical_order.as_ref() {
-                let remapped = remap_modules(&modules, order);
-                render_frame_payload_with_order(bucket, &remapped, order)
-            } else {
-                frame_payload.clone()
-            };
-            if let Err(err) = fs::write(path, bridge_payload.as_bytes()) {
-                errors.push(format!("bridge write failed ({}): {err}", path.display()));
-            }
-        }
-
-        if errors.is_empty() {
-            self.writes_ok = self.writes_ok.saturating_add(1);
-            self.write_health("healthy", None)?;
-            return Ok(());
-        }
-
-        self.writes_failed = self.writes_failed.saturating_add(1);
-        let error_text = errors.join("; ");
-        self.write_health("degraded", Some(&error_text))?;
-        Err(Error::other(error_text))
-    }
-
-    fn write_health(&self, status: &str, last_error: Option<&str>) -> Result<()> {
-        let Some(path) = self.health_path.as_ref() else {
-            return Ok(());
+        let bridge_payload = if let Some(order) = self.bridge_physical_order.as_ref() {
+            let remapped = remap_modules(&modules, order);
+            render_frame_payload_with_order(bucket, &remapped, order)
+        } else {
+            frame_payload.clone()
         };
 
-        let epoch_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-
-        let mut out = String::new();
-        out.push_str(&format!("timestamp_ms={epoch_ms}\n"));
-        out.push_str(&format!("status={status}\n"));
-        out.push_str(&format!("writes_ok={}\n", self.writes_ok));
-        out.push_str(&format!("writes_failed={}\n", self.writes_failed));
-        out.push_str(&format!("last_bucket={}\n", self.last_bucket.unwrap_or(-1)));
-        if let Some(bridge) = self.bridge_path.as_ref() {
-            out.push_str(&format!("bridge_path={}\n", bridge.display()));
-        }
-        if let Some(err) = last_error {
-            out.push_str(&format!("last_error={err}\n"));
+        if let Some(tx) = self.writer_tx.as_ref() {
+            tx.send(Max7219WriteRequest {
+                bucket,
+                frame_payload: self.frame_path.as_ref().map(|_| frame_payload),
+                bridge_payload: self.bridge_path.as_ref().map(|_| bridge_payload),
+            })
+            .map_err(|err| {
+                Error::new(
+                    ErrorKind::BrokenPipe,
+                    format!("MAX7219 writer closed: {err}"),
+                )
+            })?;
+            return Ok(());
         }
 
-        fs::write(path, out)
+        self.write_health_snapshot("healthy", None, 1, 0, Some(bucket))
     }
+
+    fn start_writer_thread(&mut self) -> Result<()> {
+        let (tx, rx) = mpsc::channel::<Max7219WriteRequest>();
+        let frame_path = self.frame_path.clone();
+        let bridge_path = self.bridge_path.clone();
+        let health_path = self.health_path.clone();
+        let handle = thread::Builder::new()
+            .name("max7219-writer".into())
+            .spawn(move || {
+                let mut writes_ok = 0u64;
+                let mut writes_failed = 0u64;
+
+                while let Ok(msg) = rx.recv() {
+                    let mut errors = Vec::new();
+
+                    if let (Some(path), Some(payload)) = (frame_path.as_ref(), msg.frame_payload) {
+                        if let Err(err) = fs::write(path, payload.as_bytes()) {
+                            errors.push(format!("frame write failed ({}): {err}", path.display()));
+                        }
+                    }
+
+                    if let (Some(path), Some(payload)) = (bridge_path.as_ref(), msg.bridge_payload)
+                    {
+                        if let Err(err) = fs::write(path, payload.as_bytes()) {
+                            errors.push(format!("bridge write failed ({}): {err}", path.display()));
+                        }
+                    }
+
+                    if errors.is_empty() {
+                        writes_ok = writes_ok.saturating_add(1);
+                        if let Err(err) = write_health_snapshot(
+                            health_path.as_ref(),
+                            "healthy",
+                            None,
+                            writes_ok,
+                            writes_failed,
+                            Some(msg.bucket),
+                            bridge_path.as_ref(),
+                        ) {
+                            eprintln!("MAX7219 health write error: {}", err);
+                        }
+                    } else {
+                        writes_failed = writes_failed.saturating_add(1);
+                        let error_text = errors.join("; ");
+                        if let Err(err) = write_health_snapshot(
+                            health_path.as_ref(),
+                            "degraded",
+                            Some(&error_text),
+                            writes_ok,
+                            writes_failed,
+                            Some(msg.bucket),
+                            bridge_path.as_ref(),
+                        ) {
+                            eprintln!("MAX7219 health write error: {}", err);
+                        }
+                    }
+                }
+            })
+            .map_err(|err| Error::other(format!("failed to spawn MAX7219 writer thread: {err}")))?;
+
+        self.writer_tx = Some(tx);
+        self.writer_handle = Some(handle);
+        Ok(())
+    }
+
+    fn write_health_snapshot(
+        &self,
+        status: &str,
+        last_error: Option<&str>,
+        writes_ok: u64,
+        writes_failed: u64,
+        last_bucket: Option<i32>,
+    ) -> Result<()> {
+        write_health_snapshot(
+            self.health_path.as_ref(),
+            status,
+            last_error,
+            writes_ok,
+            writes_failed,
+            last_bucket,
+            self.bridge_path.as_ref(),
+        )
+    }
+}
+
+impl Drop for Max7219Scaffold {
+    fn drop(&mut self) {
+        self.writer_tx.take();
+        if let Some(handle) = self.writer_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn write_health_snapshot(
+    health_path: Option<&PathBuf>,
+    status: &str,
+    last_error: Option<&str>,
+    writes_ok: u64,
+    writes_failed: u64,
+    last_bucket: Option<i32>,
+    bridge_path: Option<&PathBuf>,
+) -> Result<()> {
+    let Some(path) = health_path else {
+        return Ok(());
+    };
+
+    let epoch_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+
+    let mut out = String::new();
+    out.push_str(&format!("timestamp_ms={epoch_ms}\n"));
+    out.push_str(&format!("status={status}\n"));
+    out.push_str(&format!("writes_ok={writes_ok}\n"));
+    out.push_str(&format!("writes_failed={writes_failed}\n"));
+    out.push_str(&format!("last_bucket={}\n", last_bucket.unwrap_or(-1)));
+    if let Some(bridge) = bridge_path {
+        out.push_str(&format!("bridge_path={}\n", bridge.display()));
+    }
+    if let Some(err) = last_error {
+        out.push_str(&format!("last_error={err}\n"));
+    }
+
+    fs::write(path, out)
 }
 
 fn validate_bridge_path(path: &Path) -> Result<()> {
@@ -402,6 +508,22 @@ mod tests {
         draw_arrow, parse_module_order_csv, remap_modules, render_frame_payload, split_2x2_modules,
         Max7219Config, Max7219Scaffold,
     };
+    use std::time::{Duration, Instant};
+
+    fn wait_for_file_contains(path: &std::path::Path, needle: &str) -> String {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            if let Ok(contents) = std::fs::read_to_string(path) {
+                if contents.contains(needle) {
+                    return contents;
+                }
+            }
+            if Instant::now() >= deadline {
+                return std::fs::read_to_string(path).expect("expected file to exist");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[test]
     fn arrow_generates_non_empty_frame() {
@@ -470,7 +592,7 @@ mod tests {
             .update_direction(Some(90.0))
             .expect("update should succeed");
 
-        let health = std::fs::read_to_string(&health_path).expect("health file should exist");
+        let health = wait_for_file_contains(&health_path, "status=healthy");
         assert!(health.contains("status=healthy"));
 
         let _ = std::fs::remove_file(frame_path);
@@ -526,8 +648,7 @@ mod tests {
         disabled
             .update_direction(Some(0.0))
             .expect("disabled update should succeed");
-        let disabled_payload = std::fs::read_to_string(&bridge_disabled)
-            .expect("disabled bridge payload should exist");
+        let disabled_payload = wait_for_file_contains(&bridge_disabled, "module_order=TL,TR,BL,BR");
         assert!(disabled_payload.contains("module_order=TL,TR,BL,BR"));
 
         let mut enabled = Max7219Scaffold::new(Max7219Config {
@@ -541,8 +662,7 @@ mod tests {
         enabled
             .update_direction(Some(0.0))
             .expect("enabled update should succeed");
-        let enabled_payload =
-            std::fs::read_to_string(&bridge_enabled).expect("enabled bridge payload should exist");
+        let enabled_payload = wait_for_file_contains(&bridge_enabled, "module_order=BR,BL,TR,TL");
         assert!(enabled_payload.contains("module_order=BR,BL,TR,TL"));
 
         let _ = std::fs::remove_file(bridge_disabled);

@@ -99,9 +99,7 @@ impl Pipeline {
                     let mut spectrogram = spectrogram_pool_fft
                         .pop()
                         .unwrap_or_else(|| Vec::with_capacity(SPECTROGRAM_LEN));
-                    spectrogram.clear();
-                    let spec = extractor.compute_log_mel_spectrogram(&req.waveform);
-                    spectrogram.extend_from_slice(spec);
+                    extractor.compute_log_mel_spectrogram_into(&req.waveform, &mut spectrogram);
                     recycle_vec(waveform_pool_fft.as_ref(), req.waveform);
                     let msg = InferenceRequest {
                         spectrogram,

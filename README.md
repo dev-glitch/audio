@@ -413,8 +413,9 @@ Use those values to tune for Orange Pi:
 Offline speed-pass (no microphone required):
 ```bash
 cd yamnet-rust
-cargo run --release --bin speed_pass -- --model ../yamnet_with_embeddings.onnx --hop-sec 0.48 --seconds 30 --batch-size 3
+cargo run --release --bin speed_pass -- --model ../yamnet_with_embeddings.onnx --hop-sec 0.48 --seconds 30 --batch-size 3 --summary-json /tmp/speed_pass_summary.json
 ```
+The `--summary-json` artifact is machine-readable and keeps the run metadata, timing percentiles, and deadline-miss counters in one reusable file.
 
 Simulated weaker hardware sweep:
 ```bash
@@ -440,13 +441,17 @@ perf report
 Helper scripts:
 - `yamnet-rust/tools/profile_orangepi.sh`: wraps ONNX run with `--profile` and optional `perf stat`/`perf record`.
 - `yamnet-rust/tools/compare_backends.sh`: runs ONNX vs RKNN and prints stage timing summaries (requires RKNN build/runtime on-device).
-- `yamnet-rust/tools/benchmark_modes.sh`: runs baseline/batched/pipeline mode matrix and prints compact summaries.
+- `yamnet-rust/tools/benchmark_modes.sh`: runs baseline/batched/pipeline mode matrix, can emit `speed_pass` JSON artifacts, and can gate against a baseline dir when `PERF_BASELINE_DIR` is set.
+- `yamnet-rust/tools/compare_speed_pass_json.py`: compares `speed_pass --summary-json` artifacts and emits JSON/text reports suitable for regression gating.
 - `yamnet-rust/tools/doa_fixed_source_check.sh`: runs `uma16` vs `uma16-mirrored` fixed-source captures and recommends a preset/offset from the DoA CSV logs.
 - `yamnet-rust/tools/replay_score_sweep.sh`: sweeps a compact DoA tuning matrix over a replay capture and writes per-run score JSON plus summaries.
 - `yamnet-rust/tools/score_capture_dir.sh`: batch-scores a directory of replay manifests, using each manifest's `known_angle_deg` and `spatial_channels` when present.
 - `yamnet-rust/tools/replay_score_report.sh`: aggregates a scored directory into ranked best/worst runs plus reject-reason summaries from the DoA CSV logs.
-- `yamnet-rust/tools/simulated_speed_pass.sh`: offline speed-pass matrix with synthetic delay scenarios.
+- `yamnet-rust/tools/simulated_speed_pass.sh`: offline speed-pass matrix with synthetic delay scenarios and per-run JSON summaries under `LOG_DIR`.
+- `yamnet-rust/src/bin/onnx_inference_bench.rs`: offline single-vs-batched ONNX benchmark harness with optional summary JSON.
+- `yamnet-rust/src/bin/spatial_path_bench.rs`: offline spatial-path harness for copy/transpose/calibration/beam work, optionally including ONNX inference.
 - `yamnet-rust/tools/run_anywhere.sh`: run the release binary from any working directory with sane defaults.
+- `tools/orangepi/check_orangepi_defaults.py`: validates that Orange Pi launcher/env/bootstrap defaults stay aligned with the checked CLI/runtime contract.
 - `tools/orangepi/run_known_angle_capture_roundtrip.sh`: runs a full Mac-to-Pi UMA-16 known-angle loop: channel-helper preflight, guided capture session, artifact pullback, local replay scoring, and aggregate reporting.
 - `yamnet-rust/docs/orangepi_validation.md`: reproducible validation checklist and test matrix.
 
