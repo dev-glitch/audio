@@ -1401,7 +1401,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 }
             }
 
-            if rms < min_rms && frame_counter.is_multiple_of(20) {
+            if rms < min_rms && frame_counter % 20 == 0 {
                 // Throttle: print roughly once every ~20 loops when skipping inference.
                 eprintln!(
                     "Audio RMS {:.5} below --min-rms {:.5}; skipping inference",

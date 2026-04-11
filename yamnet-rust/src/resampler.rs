@@ -110,6 +110,7 @@ pub fn decimate_fir(input: &[f32], ratio: usize, taps: &[f32], output: &mut Vec<
         // Middle taps: no bounds check needed
         let base = center - half + tap_lo;
         for (k, &coef) in taps[tap_lo..tap_hi].iter().enumerate() {
+            debug_assert!(base + k < input.len(), "FIR inner loop OOB: base={base} k={k} len={}", input.len());
             acc = unsafe { *input.get_unchecked(base + k) }.mul_add(coef, acc);
         }
         // Trailing clamped taps (src would be > in_last, so use input[in_last])

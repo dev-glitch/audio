@@ -533,12 +533,18 @@ fn push_history(history: &mut VecDeque<f32>, chunk: &[f32], max_len: usize) {
     if max_len == 0 || chunk.is_empty() {
         return;
     }
-    for &sample in chunk {
-        if history.len() >= max_len {
-            history.pop_front();
-        }
-        history.push_back(sample);
+    // Fast path: if the chunk alone fills the history, just replace entirely.
+    if chunk.len() >= max_len {
+        history.clear();
+        history.extend(&chunk[chunk.len() - max_len..]);
+        return;
     }
+    // Bulk drain excess upfront instead of per-sample pop_front.
+    let overflow = (history.len() + chunk.len()).saturating_sub(max_len);
+    if overflow > 0 {
+        history.drain(..overflow);
+    }
+    history.extend(chunk.iter().copied());
 }
 
 fn sanitize_label_fragment(label: &str) -> String {

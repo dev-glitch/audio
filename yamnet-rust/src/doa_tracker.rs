@@ -125,6 +125,14 @@ impl DoaSmoother {
         self.state_xy = Some((sx, sy));
         sy.atan2(sx).to_degrees()
     }
+
+    /// Hard-reset the smoother to a new angle. Used when a jump is accepted
+    /// so the new direction takes effect immediately instead of requiring
+    /// ~log(0.5)/log(alpha) frames to converge through EWA blending.
+    fn reset_to_deg(&mut self, doa_deg: f32) {
+        let rad = doa_deg.to_radians();
+        self.state_xy = Some((rad.cos(), rad.sin()));
+    }
 }
 
 pub(crate) struct DoaTracker {
@@ -248,7 +256,20 @@ impl DoaTracker {
             }
 
             self.clear_pending_jump();
-            let smoothed = self.smoother.update_deg(raw);
+            // On accepted jumps, hard-reset the smoother so the new angle
+            // takes effect immediately. Without this, alpha=0.92 means the
+            // new angle only gets 8% weight and it takes ~12 frames (~6s)
+            // to converge — the primary cause of the -66° sticking bug.
+            let is_jump = matches!(
+                decision.reason,
+                DoaDecisionReason::AcceptedStrongJump | DoaDecisionReason::AcceptedOnsetJump
+            );
+            let smoothed = if is_jump {
+                self.smoother.reset_to_deg(raw);
+                raw
+            } else {
+                self.smoother.update_deg(raw)
+            };
             let output = normalize_angle_deg(smoothed + offset_deg);
             self.last_output_deg = Some(output);
             self.rejected_frames = 0;
@@ -324,8 +345,12 @@ impl DoaTracker {
         let Some(prev_rms) = self.prev_rms else {
             return false;
         };
-        if prev_rms <= 1e-6 {
-            return rms >= 1e-4;
+        // Only trigger onset when transitioning from genuine quiet to sound.
+        // The previous frame must be below the quiet floor — this prevents
+        // normal speech-level fluctuations (which routinely exceed 8% RMS
+        // change) from bypassing the jump guard on every frame.
+        if prev_rms > self.config.onset_quiet_floor {
+            return false;
         }
         rms >= prev_rms * self.config.onset_rms_ratio
     }
@@ -367,6 +392,11 @@ pub(crate) struct DoaTrackerConfig {
     pub(crate) jump_guard_deg: f32,
     pub(crate) jump_confirm_frames: usize,
     pub(crate) onset_rms_ratio: f32,
+    /// If previous-frame RMS is above this floor, onset detection is suppressed.
+    /// This prevents normal speech-level fluctuations from triggering onset
+    /// bypass. Only genuine silence → sound transitions (prev_rms below this
+    /// floor, current rms above onset_rms_ratio × prev_rms) qualify.
+    pub(crate) onset_quiet_floor: f32,
 }
 
 impl Default for DoaTrackerConfig {
@@ -374,7 +404,8 @@ impl Default for DoaTrackerConfig {
         Self {
             jump_guard_deg: 75.0,
             jump_confirm_frames: 2,
-            onset_rms_ratio: 1.08,
+            onset_rms_ratio: 2.5,
+            onset_quiet_floor: 0.005,
         }
     }
 }
@@ -391,7 +422,12 @@ impl DoaTrackerConfig {
             onset_rms_ratio: if self.onset_rms_ratio.is_finite() {
                 self.onset_rms_ratio
             } else {
-                1.08
+                2.5
+            },
+            onset_quiet_floor: if self.onset_quiet_floor.is_finite() {
+                self.onset_quiet_floor.max(0.0)
+            } else {
+                0.005
             },
         }
     }
@@ -543,13 +579,16 @@ mod tests {
 
     #[test]
     fn doa_tracker_allows_large_jump_on_fresh_onset() {
+        // Onset bypass requires prev_rms <= onset_quiet_floor (0.004 here)
+        // and current rms >= prev_rms * onset_rms_ratio.
         let mut tracker = DoaTracker::with_config(
             0.0,
             3,
             DoaTrackerConfig {
                 jump_guard_deg: 75.0,
                 jump_confirm_frames: 2,
-                onset_rms_ratio: 1.05,
+                onset_rms_ratio: 2.5,
+                onset_quiet_floor: 0.004,
             },
         );
         let accepted = tracker.update(
@@ -563,8 +602,8 @@ mod tests {
                 second_err: 0.4,
                 valid_pairs: 8,
             }),
-            0.10,
-            0.01,
+            0.003, // quiet frame: below onset_quiet_floor
+            0.001,
             0.15,
             4,
             0.0,
@@ -582,8 +621,8 @@ mod tests {
                 second_err: 0.5,
                 valid_pairs: 8,
             }),
-            0.115,
-            0.01,
+            0.012, // loud frame: 4× the prev_rms, well above onset_rms_ratio of 2.5×
+            0.001,
             0.15,
             4,
             0.0,
@@ -591,6 +630,130 @@ mod tests {
         assert_eq!(onset_jump.output_deg, Some(150.0));
         assert_eq!(onset_jump.status, DoaDecisionStatus::Accepted);
         assert_eq!(onset_jump.reason, DoaDecisionReason::AcceptedOnsetJump);
+    }
+
+    #[test]
+    fn doa_tracker_onset_does_not_fire_during_normal_speech() {
+        // Normal speech fluctuations (e.g. 0.10 -> 0.115, an 8% increase)
+        // should NOT trigger onset bypass when prev_rms is above onset_quiet_floor.
+        let mut tracker = DoaTracker::with_config(
+            0.0,
+            3,
+            DoaTrackerConfig {
+                jump_guard_deg: 75.0,
+                jump_confirm_frames: 3,
+                onset_rms_ratio: 2.5,
+                onset_quiet_floor: 0.005,
+            },
+        );
+        let accepted = tracker.update(
+            Some(DoaEstimate {
+                raw_deg: 12.0,
+                geometry_deg: 12.0,
+                secondary_deg: None,
+                confidence: 0.8,
+                beam_score: 0.0,
+                best_err: 0.1,
+                second_err: 0.4,
+                valid_pairs: 8,
+            }),
+            0.10, // speech-level RMS, well above onset_quiet_floor
+            0.01,
+            0.15,
+            4,
+            0.0,
+        );
+        assert_eq!(accepted.output_deg, Some(12.0));
+
+        // Jump attempt during speech — onset should NOT fire, jump should be delayed
+        let jump_attempt = tracker.update(
+            Some(DoaEstimate {
+                raw_deg: 150.0,
+                geometry_deg: 150.0,
+                secondary_deg: Some(-42.0),
+                confidence: 0.28,
+                beam_score: 0.0,
+                best_err: 0.1,
+                second_err: 0.5,
+                valid_pairs: 8,
+            }),
+            0.115, // 15% increase, but prev is above quiet floor
+            0.01,
+            0.15,
+            4,
+            0.0,
+        );
+        assert_eq!(jump_attempt.status, DoaDecisionStatus::Held);
+        assert_eq!(jump_attempt.reason, DoaDecisionReason::JumpGuardPending);
+    }
+
+    #[test]
+    fn doa_smoother_resets_on_accepted_jump() {
+        // With alpha=0.92, a normal update from -60 to 45 would give ~-51.6
+        // on the first frame. With reset, it should snap to 45 immediately.
+        let mut tracker = DoaTracker::with_config(
+            0.92,
+            3,
+            DoaTrackerConfig {
+                jump_guard_deg: 75.0,
+                jump_confirm_frames: 2,
+                onset_rms_ratio: 2.5,
+                onset_quiet_floor: 0.005,
+            },
+        );
+        // Establish at -60 deg
+        let est_a = tracker.update(
+            Some(DoaEstimate {
+                raw_deg: -60.0,
+                geometry_deg: -60.0,
+                secondary_deg: None,
+                confidence: 0.8,
+                beam_score: 0.0,
+                best_err: 0.1,
+                second_err: 0.4,
+                valid_pairs: 8,
+            }),
+            0.003, // quiet: below onset_quiet_floor
+            0.001,
+            0.001,
+            4,
+            0.0,
+        );
+        assert_eq!(est_a.status, DoaDecisionStatus::Accepted);
+        let output_a = est_a.output_deg.unwrap();
+        assert!(
+            (output_a - (-60.0)).abs() < 2.0,
+            "initial angle should be ~-60, got {}",
+            output_a
+        );
+
+        // Jump to 45 deg via onset (prev was quiet)
+        let est_b = tracker.update(
+            Some(DoaEstimate {
+                raw_deg: 45.0,
+                geometry_deg: 45.0,
+                secondary_deg: None,
+                confidence: 0.3,
+                beam_score: 0.0,
+                best_err: 0.1,
+                second_err: 0.4,
+                valid_pairs: 8,
+            }),
+            0.12, // loud onset from quiet
+            0.001,
+            0.001,
+            4,
+            0.0,
+        );
+        assert_eq!(est_b.status, DoaDecisionStatus::Accepted);
+        assert_eq!(est_b.reason, DoaDecisionReason::AcceptedOnsetJump);
+        let output_b = est_b.output_deg.unwrap();
+        // With smoother reset, output should snap to 45, not be pulled to ~-51.6
+        assert!(
+            (output_b - 45.0).abs() < 2.0,
+            "jump output should snap to ~45 with smoother reset, got {}",
+            output_b
+        );
     }
 
     #[test]

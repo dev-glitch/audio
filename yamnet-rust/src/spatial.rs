@@ -1238,7 +1238,12 @@ struct LagEstimate {
 fn pair_quality_raw(best_corr: f32, peak_margin: f32) -> f32 {
     let corr = best_corr.max(0.0);
     let margin = peak_margin.max(0.0);
-    corr * corr * margin
+    // Use corr × sqrt(margin) instead of corr² × margin so that typical
+    // speech GCC-PHAT correlations (0.08-0.25 corr, 0.01-0.15 margin)
+    // produce quality values in the 0.02-0.10 range instead of the
+    // microscopic 0.0001-0.009 range that made all confidence gating
+    // thresholds ineffective.
+    corr * margin.sqrt()
 }
 
 fn estimate_doa_confidence(
@@ -1448,9 +1453,9 @@ fn split_gcc_bands(min_hz: f32, max_hz: f32, band_count: usize) -> SmallVec<[(f3
 }
 
 fn hann_window(size: usize) -> Vec<f32> {
-    let size_f = size.max(1) as f32;
+    let n_minus_1 = (size.max(1) - 1).max(1) as f32;
     (0..size)
-        .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / size_f).cos()))
+        .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / n_minus_1).cos()))
         .collect()
 }
 

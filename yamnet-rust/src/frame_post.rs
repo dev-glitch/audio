@@ -5,6 +5,7 @@ use crate::logging::{
     write_recognition_log_if_enabled, RecognitionFrameReason, RecognitionFrameStatus,
     RecognitionLogWriter,
 };
+use smallvec::SmallVec;
 use std::time::Duration;
 use yamnet_rust::{
     classifier::Classifier,
@@ -104,7 +105,7 @@ pub(crate) fn handle_active_frame_post(ctx: ActiveFramePostCtx<'_>) -> ActiveFra
         }
 
         let dampen_custom_heads = should_dampen_custom_heads(smoothed, rms);
-        let mut custom_views: Vec<CustomHeadView<'_>> = Vec::with_capacity(custom_heads.len());
+        let mut custom_views: SmallVec<[CustomHeadView<'_>; 4]> = SmallVec::new();
         for (idx, runtime) in custom_heads.iter_mut().enumerate() {
             if !runtime.enabled {
                 continue;

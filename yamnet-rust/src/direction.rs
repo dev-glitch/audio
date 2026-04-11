@@ -373,7 +373,10 @@ fn blend_direction_angles(center_deg: f32, mean_deg: Option<f32>, center_weight:
     let Some(mean_deg) = mean_deg else {
         return center_deg;
     };
-    let center_weight = center_weight.clamp(0.05, 2.0);
+    // Geometry always gets at least 60% weight to avoid beam evidence
+    // (which is derived FROM the geometry estimate) from randomly
+    // perturbing the angle without adding independent information.
+    let center_weight = center_weight.clamp(0.60, 2.0);
     let mut x = center_weight * center_deg.to_radians().cos();
     let mut y = center_weight * center_deg.to_radians().sin();
     x += mean_deg.to_radians().cos();
@@ -396,9 +399,11 @@ pub(crate) fn refine_doa_with_beam_evidence(
 
     if let Some(secondary_deg) = estimate.secondary_deg {
         let (secondary_support, secondary_mean) = candidate_beam_support(secondary_deg, evidence);
-        let strong_secondary = secondary_support > (primary_support * 1.15).max(0.12);
+        // Only let beam evidence flip to the secondary candidate when the
+        // support is substantially stronger (1.5× primary), not marginal.
+        let strong_secondary = secondary_support > (primary_support * 1.50).max(0.15);
         let recovering_secondary =
-            primary_support < 0.08 && secondary_support > primary_support + 0.04;
+            primary_support < 0.08 && secondary_support > primary_support + 0.06;
         if strong_secondary || recovering_secondary {
             chosen_center = secondary_deg;
             chosen_support = secondary_support;
@@ -406,7 +411,10 @@ pub(crate) fn refine_doa_with_beam_evidence(
         }
     }
 
-    if chosen_support > 0.02 {
+    // Only blend beam evidence when it provides genuinely strong support.
+    // With only 3 beams steered around the geometry estimate, weak evidence
+    // adds noise without independent directional information.
+    if chosen_support > 0.15 {
         let center_weight = estimate.confidence.max(0.08) * (0.9 - 0.5 * chosen_support);
         estimate.raw_deg = blend_direction_angles(chosen_center, chosen_mean, center_weight);
         estimate.confidence =

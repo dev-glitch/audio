@@ -147,20 +147,10 @@ join_by_comma() {
 }
 
 ssh_base=(ssh -i "${ssh_key_path}" -p "${target_port}" -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new "${target_user}@${target_host}")
-ssh_tty_base=(ssh -tt -i "${ssh_key_path}" -p "${target_port}" -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new "${target_user}@${target_host}")
 
 configure_ssh() {
   ssh_base=(
     ssh
-    -i "${ssh_key_path}"
-    -p "${target_port}"
-    -o ConnectTimeout=10
-    -o StrictHostKeyChecking=accept-new
-    "${target_user}@${target_host}"
-  )
-  ssh_tty_base=(
-    ssh
-    -tt
     -i "${ssh_key_path}"
     -p "${target_port}"
     -o ConnectTimeout=10
@@ -182,10 +172,6 @@ build_remote_stdin_cmd() {
 
 ssh_run() {
   "${ssh_base[@]}" "$@"
-}
-
-ssh_run_tty() {
-  "${ssh_tty_base[@]}" "$@"
 }
 
 pull_path() {
@@ -223,7 +209,7 @@ remote_helper_preflight() {
     "${max_lag}" \
     "${input_device}")"
 
-  ssh_run_tty "${remote_cmd}" <<'REMOTE'
+  ssh_run "${remote_cmd}" <<'REMOTE'
 set -euo pipefail
 remote_runtime_dir="$1"
 helper_output_json="$2"
@@ -300,7 +286,7 @@ remote_known_angle_capture_session() {
     "${inter_round_sec}" \
     "${capture_name_prefix}")"
 
-  ssh_run_tty "${remote_cmd}" <<'REMOTE'
+  ssh_run "${remote_cmd}" <<'REMOTE'
 set -euo pipefail
 remote_runtime_dir="$1"
 remote_capture_dir="$2"

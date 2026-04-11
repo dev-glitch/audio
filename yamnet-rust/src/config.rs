@@ -121,7 +121,8 @@ fn room_profile_defaults(profile: DoaRoomProfileArg) -> (SpatialDoaConfig, DoaTr
             DoaTrackerConfig {
                 jump_guard_deg: 55.0,
                 jump_confirm_frames: 3,
-                onset_rms_ratio: 1.04,
+                onset_rms_ratio: 2.5,
+                onset_quiet_floor: 0.005,
             },
         ),
         DoaRoomProfileArg::Default => (SpatialDoaConfig::default(), DoaTrackerConfig::default()),
@@ -139,6 +140,7 @@ fn room_profile_defaults(profile: DoaRoomProfileArg) -> (SpatialDoaConfig, DoaTr
                 jump_guard_deg: 100.0,
                 jump_confirm_frames: 1,
                 onset_rms_ratio: 0.0,
+                onset_quiet_floor: 0.005,
             },
         ),
     }

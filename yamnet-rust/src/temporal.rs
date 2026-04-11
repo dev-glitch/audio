@@ -3,6 +3,7 @@ pub struct MovingAverage {
     class_count: usize,
     index: usize,
     filled: usize,
+    updates_since_refresh: usize,
     history: Vec<f32>,
     accum: Vec<f32>,
     output: Vec<f32>,
@@ -15,6 +16,7 @@ impl MovingAverage {
             class_count: 0,
             index: 0,
             filled: 0,
+            updates_since_refresh: 0,
             history: Vec::new(),
             accum: Vec::new(),
             output: Vec::new(),
@@ -27,6 +29,7 @@ impl MovingAverage {
             self.class_count = values.len();
             self.index = 0;
             self.filled = 0;
+            self.updates_since_refresh = 0;
             self.history = vec![0.0; self.window * self.class_count];
             self.accum = vec![0.0; self.class_count];
             self.output = vec![0.0; self.class_count];
@@ -49,7 +52,29 @@ impl MovingAverage {
         }
 
         self.index = (self.index + 1) % self.window;
+        self.updates_since_refresh += 1;
+
+        // Periodically recompute accumulators from scratch to prevent
+        // floating-point drift from the incremental add/subtract pattern.
+        if self.updates_since_refresh >= self.window {
+            self.refresh_accum();
+            self.updates_since_refresh = 0;
+        }
+
         &self.output
+    }
+
+    /// Recompute accumulators by summing the history ring, eliminating
+    /// any accumulated floating-point rounding error.
+    fn refresh_accum(&mut self) {
+        for i in 0..self.class_count {
+            let base = i * self.window;
+            let mut sum = 0.0f32;
+            for slot in 0..self.filled {
+                sum += self.history[base + slot];
+            }
+            self.accum[i] = sum;
+        }
     }
 }
 
@@ -104,6 +129,27 @@ mod tests {
         assert_eq!(ma.update(&[1.0, 3.0]), [1.0, 3.0]);
         assert_eq!(ma.update(&[3.0, 5.0]), [2.0, 4.0]);
         assert_eq!(ma.update(&[5.0, 7.0]), [4.0, 6.0]);
+    }
+
+    #[test]
+    fn moving_average_does_not_drift_over_many_updates() {
+        let window = 4;
+        let mut ma = MovingAverage::new(window);
+        // Feed a constant value for many iterations. Due to the periodic
+        // refresh, the accumulator should stay exact.
+        let constant = [0.1f32, 0.3];
+        for _ in 0..10_000 {
+            ma.update(&constant);
+        }
+        let result = ma.update(&constant);
+        // With perfect accumulation, the result should be exactly the constant.
+        for (i, &v) in result.iter().enumerate() {
+            assert!(
+                (v - constant[i]).abs() < 1e-7,
+                "drift detected at class {i}: expected {}, got {v}",
+                constant[i]
+            );
+        }
     }
 
     #[test]

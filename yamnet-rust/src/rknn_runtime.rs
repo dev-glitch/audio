@@ -128,6 +128,11 @@ impl Drop for OutputReleaseGuard {
     }
 }
 
+// SAFETY: RKNNRuntime wraps an opaque FFI context handle (rknn_context = u64) and
+// raw pointer fields in rknn_output. The RKNN C API is NOT thread-safe — all calls
+// (rknn_inputs_set, rknn_run, rknn_outputs_get, rknn_destroy) must happen from the
+// same thread. This struct must NOT be shared across threads. Rust correctly prevents
+// auto-deriving Send/Sync due to the raw pointers in rknn_output.
 pub struct RKNNRuntime {
     context: rknn_context,
     input_buffer: Vec<f32>,
@@ -240,7 +245,7 @@ impl RKNNRuntime {
         if byte_len == 0 {
             anyhow::bail!("RKNN output buffer has zero bytes");
         }
-        if !byte_len.is_multiple_of(std::mem::size_of::<f32>()) {
+        if byte_len % std::mem::size_of::<f32>() != 0 {
             anyhow::bail!("RKNN output byte size {} is not aligned to f32", byte_len);
         }
         let score_len = byte_len / std::mem::size_of::<f32>();

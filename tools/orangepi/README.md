@@ -51,6 +51,11 @@ These scripts capture the machine-specific defaults discovered on this Mac while
   - launches the helper-guided known-angle capture session on the Orange Pi
   - pulls manifests and helper artifacts back to the Mac
   - runs local replay scoring and aggregate diagnostics by default
+- `live_recognition_doa_view.py`
+  - merges `/tmp/yamnet-orangepi-recognition.csv` and `/tmp/yamnet-orangepi-doa.csv` by timestamp
+  - prints one live stream with label + raw/smoothed DoA + confidence + decision reason
+- `live_recognition_doa_view.sh`
+  - SSH wrapper that runs `live_recognition_doa_view.py` on the Orange Pi from one local terminal
 - `yamnet-orangepi.service`
   - systemd unit for auto-starting the runtime at boot
 - `yamnet-orangepi.env`
@@ -96,6 +101,22 @@ By default this script:
 Use `--skip-local-score`, `--skip-local-report`, or `--no-pull` if you only want raw remote captures.
 
 For UMA-16 replay scoring, keep the resolved `--spatial-channel-map` from the helper artifact in the loop. The roundtrip script threads it into local scoring automatically after channel-map preflight.
+
+## Single-Terminal Live Speech View
+
+After deployment (so the viewer script exists on the Pi), run:
+
+```bash
+bash tools/orangepi/live_recognition_doa_view.sh --speech-only
+```
+
+Behavior:
+- By default, the viewer starts from the current file tails and only prints fresh merged rows appended after launch.
+- To replay existing merged rows first, add `--from-beginning`.
+- By default, the viewer shows a direction arrow (`↑ ↗ → ↘ ↓ ↙ ← ↖`) instead of numeric angles.
+- Add `--show-deg` to include numeric `angle_deg(final)` and `raw_deg` columns for debugging.
+- Add `--deg-360` with `--show-deg` if you prefer `0..360` display for the final angle.
+- To see all labels instead of Speech-only, omit `--speech-only`.
 
 ## UMA-16 Constraint
 

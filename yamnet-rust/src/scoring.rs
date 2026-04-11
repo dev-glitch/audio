@@ -72,7 +72,16 @@ impl DoaReplayScorer {
             pending_speech_onset_age: None,
         }
     }
+}
 
+/// Speech priority threshold for counting a frame as "speech-like" and
+/// for entering speech onset state (rising edge).
+const SPEECH_ONSET_ENTER: f32 = 0.55;
+/// Speech priority threshold for the previous frame to qualify a
+/// rising edge as a genuine onset (hysteresis exit level).
+const SPEECH_ONSET_EXIT: f32 = 0.35;
+
+impl DoaReplayScorer {
     pub(crate) fn update(&mut self, decision: DoaFrameDecision, speech_priority: f32) {
         self.total_frames = self.total_frames.saturating_add(1);
         match decision.status {
@@ -82,10 +91,10 @@ impl DoaReplayScorer {
             DoaDecisionStatus::Suppressed => self.suppressed_frames += 1,
         }
 
-        if speech_priority >= 0.55 {
+        if speech_priority >= SPEECH_ONSET_ENTER {
             self.speech_like_frames += 1;
         }
-        if speech_priority >= 0.55 && self.prev_speech_priority < 0.35 {
+        if speech_priority >= SPEECH_ONSET_ENTER && self.prev_speech_priority < SPEECH_ONSET_EXIT {
             self.speech_like_onsets += 1;
             self.pending_speech_onset_age = Some(0);
         }
