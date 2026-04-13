@@ -7,7 +7,6 @@ use smallvec::SmallVec;
 use std::time::{Duration, Instant};
 use yamnet_rust::{
     feature_extraction::FeatureExtractor,
-    inference::InferenceBackend,
     pipeline::Pipeline,
     resampler::Resampler,
     ring_buffer::{transpose_interleaved_to_planar, InterleavedRingBuffer},

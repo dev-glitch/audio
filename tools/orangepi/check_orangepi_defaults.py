@@ -29,6 +29,8 @@ class FieldSpec:
     key: str
     runtime_default: str
     cli_default: str | None = None
+    sources: tuple[str, ...] = ("run_uma16_runtime.sh", "yamnet-orangepi.env", "bootstrap_orangepi_headless.sh")
+    require_cli: bool = True
 
 
 FIELDS: tuple[FieldSpec, ...] = (
@@ -48,6 +50,24 @@ FIELDS: tuple[FieldSpec, ...] = (
     FieldSpec("doa_smooth_alpha", "0.92"),
     FieldSpec("doa_hold_frames", "8"),
     FieldSpec("doa_sector", "full", "full"),
+    FieldSpec(
+        "multi_source",
+        "on",
+        sources=("run_uma16_runtime.sh", "yamnet-orangepi.env"),
+        require_cli=False,
+    ),
+    FieldSpec(
+        "max_sources",
+        "3",
+        sources=("run_uma16_runtime.sh", "yamnet-orangepi.env"),
+        require_cli=False,
+    ),
+    FieldSpec(
+        "multi_source_log_file",
+        "/tmp/yamnet-orangepi-multi-source.jsonl",
+        sources=("run_uma16_runtime.sh", "yamnet-orangepi.env"),
+        require_cli=False,
+    ),
     FieldSpec("recognition_log_file", "/tmp/yamnet-orangepi-recognition.csv"),
     FieldSpec("doa_log_file", "/tmp/yamnet-orangepi-doa.csv"),
 )
@@ -171,15 +191,16 @@ def check_defaults() -> list[str]:
     }
 
     for field in FIELDS:
-        if field.key not in cli_fields:
+        if field.require_cli and field.key not in cli_fields:
             issues.append(f"cli.rs is missing field '{field.key}'")
             continue
-        if field.cli_default is not None and cli_fields[field.key] != field.cli_default:
+        if field.require_cli and field.cli_default is not None and cli_fields[field.key] != field.cli_default:
             issues.append(
                 f"cli.rs default for '{field.key}' changed: expected {field.cli_default!r}, "
                 f"got {cli_fields[field.key]!r}"
             )
-        for source_name, defaults in runtime_sources.items():
+        for source_name in field.sources:
+            defaults = runtime_sources[source_name]
             actual = defaults.get(field.key)
             if actual != field.runtime_default:
                 issues.append(

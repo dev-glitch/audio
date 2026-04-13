@@ -10,6 +10,7 @@ speech_only="off"
 from_beginning="off"
 deg_360="off"
 show_deg="off"
+multi_source_jsonl="/tmp/yamnet-orangepi-multi-source.jsonl"
 
 usage() {
   cat <<EOF
@@ -27,6 +28,8 @@ Options:
   --from-beginning    Replay existing merged rows before following new data
   --show-deg          Include numeric final/raw angle columns (debug mode)
   --deg-360           Display final/output angle in [0, 360)
+  --multi-source-jsonl PATH
+                      Path to multi-source JSONL log (default: ${multi_source_jsonl})
   -h, --help          Show this help
 EOF
 }
@@ -69,6 +72,10 @@ while [[ $# -gt 0 ]]; do
       show_deg="on"
       shift
       ;;
+    --multi-source-jsonl)
+      multi_source_jsonl="$2"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -98,6 +105,10 @@ show_deg_flag=""
 if [[ "${show_deg}" == "on" ]]; then
   show_deg_flag=" --show-deg"
 fi
+multi_source_jsonl_flag=""
+if [[ -n "${multi_source_jsonl}" ]]; then
+  multi_source_jsonl_flag=" --multi-source-jsonl '${multi_source_jsonl}'"
+fi
 
 exec ssh \
   -i "${SSH_KEY_PATH}" \
@@ -105,4 +116,4 @@ exec ssh \
   -o ConnectTimeout=10 \
   -o StrictHostKeyChecking=accept-new \
   "${TARGET_USER}@${TARGET_HOST}" \
-  "python3 '${remote_py}'${speech_flag}${from_beginning_flag}${show_deg_flag}${deg_360_flag}"
+  "python3 '${remote_py}'${speech_flag}${from_beginning_flag}${show_deg_flag}${deg_360_flag}${multi_source_jsonl_flag}"

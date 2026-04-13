@@ -6,6 +6,7 @@ use std::path::Path;
 
 pub struct Classifier {
     class_names: Vec<String>, // Indexed by class ID
+    human_vocalization_ids: Vec<usize>,
 }
 
 impl Classifier {
@@ -27,7 +28,16 @@ impl Classifier {
             class_names[id] = display_name;
         }
 
-        Ok(Classifier { class_names })
+        let human_vocalization_ids = class_names
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, name)| is_human_vocalization_name(name).then_some(idx))
+            .collect();
+
+        Ok(Classifier {
+            class_names,
+            human_vocalization_ids,
+        })
     }
 
     #[allow(dead_code)]
@@ -144,8 +154,108 @@ impl Classifier {
             _ => self.class_name(idx),
         }
     }
+
+    pub fn best_human_vocalization(&self, predictions: &[f32]) -> Option<(usize, f32)> {
+        let mut best: Option<(usize, f32)> = None;
+        for &idx in &self.human_vocalization_ids {
+            let Some(&score) = predictions.get(idx) else {
+                continue;
+            };
+            if !score.is_finite() {
+                continue;
+            }
+            if let Some((_, best_score)) = best {
+                if score <= best_score {
+                    continue;
+                }
+            }
+            best = Some((idx, score));
+        }
+        best
+    }
+}
+
+const HUMAN_VOCAL_INCLUDE_TOKENS: &[&str] = &[
+    "speech",
+    "speaking",
+    "conversation",
+    "babbl",
+    "shout",
+    "yell",
+    "scream",
+    "whisper",
+    "laugh",
+    "giggle",
+    "cry",
+    "sob",
+    "wail",
+    "moan",
+    "sing",
+    "chant",
+    "hum",
+    "groan",
+    "grunt",
+    "breath",
+    "wheeze",
+    "gasp",
+    "cough",
+    "sneeze",
+    "sniff",
+    "burp",
+    "hiccup",
+    "cheer",
+];
+
+const HUMAN_VOCAL_EXCLUDE_TOKENS: &[&str] = &[
+    "bird",
+    "whale",
+    "singing bowl",
+    "vocal music",
+    "car passing",
+    "reversing beeps",
+    "whistle",
+    "synthetic",
+    "synthesizer",
+    "mains hum",
+    "steam whistle",
+    "train whistle",
+];
+
+fn is_human_vocalization_name(name: &str) -> bool {
+    let normalized = name.to_ascii_lowercase();
+    if HUMAN_VOCAL_EXCLUDE_TOKENS
+        .iter()
+        .any(|token| normalized.contains(token))
+    {
+        return false;
+    }
+    HUMAN_VOCAL_INCLUDE_TOKENS
+        .iter()
+        .any(|token| normalized.contains(token))
 }
 
 // Keep the built-in "target" set conservative to avoid false positives in noisy rescue settings.
 // (Top-K output still shows whatever the model thinks is most likely.)
 const TARGET_CLASS_IDS: [usize; 2] = [418, 0];
+
+#[cfg(test)]
+mod tests {
+    use super::is_human_vocalization_name;
+
+    #[test]
+    fn human_vocalization_name_filter_accepts_expected_labels() {
+        assert!(is_human_vocalization_name("Speech"));
+        assert!(is_human_vocalization_name("Whispering"));
+        assert!(is_human_vocalization_name("Crying, sobbing"));
+        assert!(is_human_vocalization_name("Breathing"));
+    }
+
+    #[test]
+    fn human_vocalization_name_filter_rejects_non_human_collisions() {
+        assert!(!is_human_vocalization_name("Bird vocalization, bird call, bird song"));
+        assert!(!is_human_vocalization_name("Whale vocalization"));
+        assert!(!is_human_vocalization_name("Vocal music"));
+        assert!(!is_human_vocalization_name("Train whistle"));
+        assert!(!is_human_vocalization_name("Synthetic singing"));
+    }
+}

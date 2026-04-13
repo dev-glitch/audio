@@ -136,6 +136,9 @@ pub(crate) fn validate_cli_args(args: &Args) -> anyhow::Result<()> {
     if args.backend_fallback_threshold == 0 {
         anyhow::bail!("--backend-fallback-threshold must be >= 1");
     }
+    if args.max_sources == 0 {
+        anyhow::bail!("--max-sources must be >= 1");
+    }
     if args.latency_report_sec <= 0.0 {
         anyhow::bail!("--latency-report-sec must be > 0.0");
     }

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Live merged view of recognition + DoA CSV logs."""
+"""Live merged view of recognition + DoA + multi-source logs."""
 
 from __future__ import annotations
 
 import argparse
 import csv
+import json
 import time
 from pathlib import Path
-from typing import Dict, List
+from typing import Any, Dict, List
 
 
 def _read_recent_rows(path: Path, max_rows: int) -> List[List[str]]:
@@ -27,10 +28,41 @@ def _read_recent_rows(path: Path, max_rows: int) -> List[List[str]]:
     return data
 
 
+def _read_recent_jsonl(path: Path, max_rows: int) -> List[dict[str, Any]]:
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            lines = [line.rstrip("\n") for line in fh if line.strip()]
+    except FileNotFoundError:
+        return []
+
+    if len(lines) > max_rows:
+        lines = lines[-max_rows:]
+
+    rows: List[dict[str, Any]] = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and row.get("timestamp_ms") not in (None, ""):
+            rows.append(row)
+    return rows
+
+
 def _by_ts(rows: List[List[str]]) -> Dict[str, List[str]]:
     out: Dict[str, List[str]] = {}
     for row in rows:
         out[row[0]] = row
+    return out
+
+
+def _json_by_ts(rows: List[dict[str, Any]]) -> Dict[str, dict[str, Any]]:
+    out: Dict[str, dict[str, Any]] = {}
+    for row in rows:
+        ts = row.get("timestamp_ms")
+        if ts is None:
+            continue
+        out[str(ts)] = row
     return out
 
 
@@ -60,6 +92,65 @@ def _angle_to_arrow(angle_deg: float) -> str:
     return arrows[idx]
 
 
+def _candidate_sort_key(candidate: dict[str, Any], order: int) -> tuple[int, int]:
+    rank = candidate.get("rank")
+    try:
+        rank_key = int(rank)
+    except (TypeError, ValueError):
+        rank_key = 999
+    return rank_key, order
+
+
+def _format_candidate(candidate: dict[str, Any]) -> str | None:
+    label = candidate.get("label") or candidate.get("name") or candidate.get("source_type")
+    if not label:
+        return None
+
+    arrow = candidate.get("arrow")
+    if not arrow:
+        angle = candidate.get("angle_deg")
+        try:
+            arrow = _angle_to_arrow(float(angle))
+        except (TypeError, ValueError):
+            arrow = "?"
+    return f"{arrow} {label}"
+
+
+def _format_sources(entry: dict[str, Any] | None) -> str:
+    if not entry:
+        return "-"
+
+    candidates: List[dict[str, Any]] = []
+    primary = entry.get("primary")
+    if isinstance(primary, dict):
+        candidates.append(primary)
+
+    raw_candidates = entry.get("candidates")
+    if isinstance(raw_candidates, list):
+        for candidate in raw_candidates:
+            if isinstance(candidate, dict):
+                candidates.append(candidate)
+
+    raw_sources = entry.get("sources")
+    if isinstance(raw_sources, list) and not candidates:
+        for source in raw_sources:
+            if isinstance(source, dict):
+                candidates.append(source)
+
+    if not candidates:
+        return "-"
+
+    unique: List[str] = []
+    seen: set[str] = set()
+    for order, candidate in sorted(enumerate(candidates), key=lambda item: _candidate_sort_key(item[1], item[0])):
+        text = _format_candidate(candidate)
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        unique.append(text)
+    return " | ".join(unique) if unique else "-"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -71,6 +162,11 @@ def main() -> int:
         "--doa-csv",
         default="/tmp/yamnet-orangepi-doa.csv",
         help="Path to DoA CSV log.",
+    )
+    parser.add_argument(
+        "--multi-source-jsonl",
+        default="/tmp/yamnet-orangepi-multi-source.jsonl",
+        help="Path to multi-source JSONL log.",
     )
     parser.add_argument(
         "--speech-only",
@@ -111,18 +207,19 @@ def main() -> int:
 
     rec_path = Path(args.recognition_csv)
     doa_path = Path(args.doa_csv)
+    multi_path = Path(args.multi_source_jsonl)
     window_rows = max(50, args.window_rows)
     poll_sec = max(0.02, args.poll_sec)
 
     last_seen_ts = -1
     if args.show_deg:
         print(
-            "ts | label | score | dir | angle_deg(final) | raw_deg | conf | rec_status/reason | doa_status/reason",
+            "ts | label | score | dir | angle_deg(final) | raw_deg | sources | conf | rec_status/reason | doa_status/reason",
             flush=True,
         )
     else:
         print(
-            "ts | label | score | dir | conf | rec_status/reason | doa_status/reason",
+            "ts | label | score | dir | sources | conf | rec_status/reason | doa_status/reason",
             flush=True,
         )
 
@@ -152,6 +249,7 @@ def main() -> int:
 
         rec_by_ts = _by_ts(rec_rows)
         doa_by_ts = _by_ts(doa_rows)
+        multi_by_ts = _json_by_ts(_read_recent_jsonl(multi_path, window_rows))
         common = [ts for ts in rec_by_ts if ts in doa_by_ts]
         if not common:
             time.sleep(poll_sec)
@@ -170,6 +268,7 @@ def main() -> int:
 
             rec = rec_by_ts[ts]
             doa = doa_by_ts[ts]
+            multi = multi_by_ts.get(ts)
 
             label = rec[5] if len(rec) > 5 and rec[5] else "(none)"
             if args.speech_only and label != "Speech":
@@ -184,6 +283,7 @@ def main() -> int:
             conf = doa[6] if len(doa) > 6 and doa[6] else "-"
             doa_status = doa[13] if len(doa) > 13 else "-"
             doa_reason = doa[14] if len(doa) > 14 else "-"
+            sources = _format_sources(multi)
 
             final_angle = smooth if smooth else raw
             arrow = "?"
@@ -201,13 +301,13 @@ def main() -> int:
 
             if args.show_deg:
                 print(
-                    f"{ts} | {label} | {score} | {arrow} | {final_angle} | {raw} | {conf} | "
+                    f"{ts} | {label} | {score} | {arrow} | {final_angle} | {raw} | {sources} | {conf} | "
                     f"{rec_status}/{rec_reason} | {doa_status}/{doa_reason}",
                     flush=True,
                 )
             else:
                 print(
-                    f"{ts} | {label} | {score} | {arrow} | {conf} | "
+                    f"{ts} | {label} | {score} | {arrow} | {sources} | {conf} | "
                     f"{rec_status}/{rec_reason} | {doa_status}/{doa_reason}",
                     flush=True,
                 )

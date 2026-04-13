@@ -18,6 +18,11 @@ pub struct DoaView<'a> {
     pub beam_score: Option<f32>,
 }
 
+pub struct SourceView<'a> {
+    pub arrow: &'a str,
+    pub label: &'a str,
+}
+
 pub struct Display {
     term: Term,
     output_buf: String,
@@ -30,6 +35,13 @@ fn format_confidence(value: f32) -> String {
     } else {
         format!("{value:.2e}")
     }
+}
+
+pub fn angle_to_arrow(angle_deg: f32) -> &'static str {
+    let normalized = angle_deg.rem_euclid(360.0);
+    let arrows = ["↓", "↗", "→", "↘", "↑", "↙", "←", "↖"];
+    let idx = (((normalized + 22.5) % 360.0) / 45.0).floor() as usize;
+    arrows[idx.min(arrows.len() - 1)]
 }
 
 impl Default for Display {
@@ -69,6 +81,7 @@ impl Display {
         top_k: &[(usize, f32)],
         rms: f32,
         custom_heads: &[CustomHeadView<'_>],
+        sources: &[SourceView<'_>],
         doa: Option<DoaView<'_>>,
     ) -> Result<()> {
         let timestamp = Local::now().format("%H:%M:%S");
@@ -123,6 +136,17 @@ impl Display {
                     classifier.class_name(*class_id),
                     score * 100.0
                 );
+            }
+            self.output_buf.push('\n');
+        }
+
+        if !sources.is_empty() {
+            self.output_buf.push_str("    sources: ");
+            for (idx, source) in sources.iter().enumerate() {
+                if idx > 0 {
+                    self.output_buf.push_str(" | ");
+                }
+                let _ = write!(self.output_buf, "{} {}", source.arrow, source.label);
             }
             self.output_buf.push('\n');
         }

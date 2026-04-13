@@ -8,6 +8,13 @@ This repo includes:
 - Python tooling to export embeddings-capable ONNX and train/merge custom heads.
 - Legacy Python scripts (`listen2.py`, `yamnet.py`) kept intact.
 
+## Documentation Map
+
+- Start here for repo-level usage and supported workflows.
+- Use `tools/orangepi/README.md` for the stable Orange Pi bring-up and deploy path.
+- Use `tools/orangepi/HANDOFF.md` for the current board state, warnings, and field notes.
+- Deferred engineering follow-up lives in `docs/ai/60-debt.yaml`.
+
 ## What Is Implemented
 
 ### Runtime performance enhancements
@@ -107,8 +114,9 @@ Spatial support is intentionally simple and fast:
 
 This is not a full source separation system. In crowded/noisy environments, it will:
 - give you a useful dominant direction estimate (primary DoA),
+- optionally surface a small ranked set of simultaneous candidate directions,
 - optionally improve SNR by steering beams,
-- but it will not fully disentangle multiple simultaneous sources.
+- but it will not fully disentangle or track multiple simultaneous sources across time.
 
 ## Quick Start
 
@@ -198,7 +206,8 @@ cd yamnet-rust && cargo run --release -- \
   --spatial-channels 16 \
   --replay-capture /tmp/room_debug_manifest.json \
   --doa-log-file /tmp/replay_doa.csv \
-  --recognition-log-file /tmp/replay_recognition.csv
+  --recognition-log-file /tmp/replay_recognition.csv \
+  --multi-source-log-file /tmp/replay_multi_source.jsonl
 ```
 
 ### Score a replay against a known azimuth
@@ -341,6 +350,9 @@ In `known-angle-capture` mode, the helper writes one replay manifest per prompte
 - `--replay-known-angle-deg D`: attach a known source azimuth to a replay run so the scorer can rank DoA changes offline.
 - `--replay-score-file /tmp/replay_score.json`: write replay scoring summary JSON for later comparison/sweeps.
 - `--recognition-log-file /tmp/recognition.csv`: write per-frame recognition diagnostics including shown labels, suppressed labels, and custom-head raw vs smoothed scores.
+- `--multi-source on|off`: enable multi-source direction output when the runtime supports it.
+- `--max-sources N`: cap the number of retained simultaneous directions.
+- `--multi-source-log-file /tmp/multi-source.jsonl`: write structured per-frame multi-source candidates for debugging and merged live views.
 - `--spatial-channels N`: enable spatial processing using the first `N` input channels (set `1` to disable).
 - `--spatial-channel-map i0,i1,...`: optional channel reordering for spatial processing (maps `geometry_ch -> captured_ch`).
 - `--mic-preset auto|default|uma16|uma16-mirrored|square4`: microphone geometry preset for DoA/beamforming.
@@ -406,7 +418,7 @@ Use those values to tune for Orange Pi:
 - `--detection-profile accurate --audio-profile noisy` is a good starting point when you care more about recall/stability than CPU.
 - Use `--capture-prefix` during live experiments so you can replay the same failure case offline while tuning DoA, calibration, and thresholds.
 - Leave incident capture enabled during development runs so speech-like onsets, stale transitions, and geometry-vs-beam disagreements automatically leave a replayable artifact under `--incident-capture-dir`.
-- When debugging direction, pair `--capture-prefix` with `--doa-log-file` so each replay shows whether the runtime stayed `fresh`, `held`, or `stale`, what the alternate candidate was, and how much beam-level speech evidence supported the chosen angle.
+- When debugging direction, pair `--capture-prefix` with `--doa-log-file` and `--multi-source-log-file` so each replay shows whether the runtime stayed `fresh`, `held`, or `stale`, what the primary angle was, and which simultaneous source candidates were retained.
 - Prefer storing `--capture-known-angle-deg` in controlled test captures so later replays and sweep scripts can resolve the ground-truth angle automatically.
 - Use `--replay-known-angle-deg` plus `--replay-score-file` when you need to override or add a measured test angle manually.
 
@@ -563,7 +575,9 @@ Latest promoted seed sweep (`2026-02-22`, eval seed `1388`, head `rescue_combine
 
 ## Orange Pi 5 Pro Notes
 
-- Read [NEXT_AGENT_ORANGEPI.md](/Users/devbhatia/models/research/audioset/yamnet/NEXT_AGENT_ORANGEPI.md) first for the current board state and remaining work.
+- Canonical docs for this path:
+  - Stable procedure: `tools/orangepi/README.md`
+  - Current board state and warnings: `tools/orangepi/HANDOFF.md`
 
 - Current deployed-board login:
 ```bash

@@ -360,6 +360,18 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) doa_log_file: Option<String>,
 
+    /// Enable or disable multi-source direction output.
+    #[arg(long, value_enum, default_value_t = ToggleArg::On)]
+    pub(crate) multi_source: ToggleArg,
+
+    /// Maximum number of simultaneous direction candidates retained per frame.
+    #[arg(long, default_value_t = 3)]
+    pub(crate) max_sources: usize,
+
+    /// Optional JSONL file path for per-frame multi-source diagnostics.
+    #[arg(long)]
+    pub(crate) multi_source_log_file: Option<String>,
+
     /// Expected source angle in degrees for replay scoring.
     #[arg(long)]
     pub(crate) replay_known_angle_deg: Option<f32>,

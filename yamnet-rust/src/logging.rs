@@ -1,9 +1,14 @@
 use crate::cli::{DetectionProfileArg, DoaLagModeArg, DoaRoomProfileArg};
 use crate::doa_tracker::DoaFrameDecision;
+use crate::direction::MultiSourceCandidate;
+use serde::Serialize;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use yamnet_rust::spatial::{DoaSector, MicPreset};
+use yamnet_rust::{
+    display::angle_to_arrow,
+    spatial::{DoaSector, MicPreset},
+};
 
 pub(crate) struct DoaLogWriter {
     writer: BufWriter<File>,
@@ -78,6 +83,102 @@ impl DoaLogWriter {
             self.preset,
             self.sector
         )?;
+        self.rows_since_flush += 1;
+        if self.rows_since_flush >= FRAME_LOG_FLUSH_INTERVAL {
+            self.writer.flush()?;
+            self.rows_since_flush = 0;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct MultiSourceLogCandidate<'a> {
+    rank: usize,
+    angle_deg: f32,
+    arrow: &'a str,
+    label: &'a str,
+    source_type: &'a str,
+    confidence: f32,
+    beam_score: f32,
+    custom_label: Option<&'a str>,
+    custom_score: Option<f32>,
+    human_label: Option<&'a str>,
+    human_score: Option<f32>,
+}
+
+#[derive(Serialize)]
+struct MultiSourceLogFrame<'a> {
+    timestamp_ms: u128,
+    rms: f32,
+    primary: Option<MultiSourceLogCandidate<'a>>,
+    candidates: Vec<MultiSourceLogCandidate<'a>>,
+}
+
+pub(crate) struct MultiSourceLogWriter {
+    writer: BufWriter<File>,
+    rows_since_flush: usize,
+}
+
+impl MultiSourceLogWriter {
+    pub(crate) fn new(path: &str) -> anyhow::Result<Self> {
+        if let Some(parent) = Path::new(path).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let file = File::create(path)?;
+        Ok(Self {
+            writer: BufWriter::new(file),
+            rows_since_flush: 0,
+        })
+    }
+
+    pub(crate) fn write_frame(
+        &mut self,
+        timestamp_ms: u128,
+        rms: f32,
+        candidates: &[MultiSourceCandidate],
+    ) -> anyhow::Result<()> {
+        let candidates_payload: Vec<MultiSourceLogCandidate<'_>> = candidates
+            .iter()
+            .map(|candidate| MultiSourceLogCandidate {
+                rank: candidate.rank,
+                angle_deg: candidate.angle_deg,
+                arrow: angle_to_arrow(candidate.angle_deg),
+                label: candidate.label.as_str(),
+                source_type: candidate.source_type.as_str(),
+                confidence: candidate.confidence,
+                beam_score: candidate.beam_score,
+                custom_label: candidate.custom_label.as_deref(),
+                custom_score: candidate.custom_score,
+                human_label: candidate.human_label.as_deref(),
+                human_score: candidate.human_score,
+            })
+            .collect();
+        let primary = candidates_payload.first().map(|candidate| MultiSourceLogCandidate {
+            rank: candidate.rank,
+            angle_deg: candidate.angle_deg,
+            arrow: candidate.arrow,
+            label: candidate.label,
+            source_type: candidate.source_type,
+            confidence: candidate.confidence,
+            beam_score: candidate.beam_score,
+            custom_label: candidate.custom_label,
+            custom_score: candidate.custom_score,
+            human_label: candidate.human_label,
+            human_score: candidate.human_score,
+        });
+        serde_json::to_writer(
+            &mut self.writer,
+            &MultiSourceLogFrame {
+                timestamp_ms,
+                rms,
+                primary,
+                candidates: candidates_payload,
+            },
+        )?;
+        self.writer.write_all(b"\n")?;
         self.rows_since_flush += 1;
         if self.rows_since_flush >= FRAME_LOG_FLUSH_INTERVAL {
             self.writer.flush()?;
@@ -228,6 +329,19 @@ pub(crate) fn write_recognition_log_if_enabled(
     }
 }
 
+pub(crate) fn write_multi_source_log_if_enabled(
+    log: Option<&mut MultiSourceLogWriter>,
+    timestamp_ms: u128,
+    rms: f32,
+    candidates: &[MultiSourceCandidate],
+) {
+    if let Some(log) = log {
+        if let Err(err) = log.write_frame(timestamp_ms, rms, candidates) {
+            eprintln!("Multi-source log write error: {}", err);
+        }
+    }
+}
+
 fn csv_opt_f32(value: Option<f32>) -> String {
     match value {
         Some(v) if v.is_finite() => format!("{v:.6}"),
@@ -249,9 +363,11 @@ fn csv_text(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::DoaLogWriter;
+    use super::{DoaLogWriter, MultiSourceLogWriter};
     use crate::cli::{DoaLagModeArg, DoaRoomProfileArg};
     use crate::doa_tracker::{DoaDecisionReason, DoaDecisionStatus, DoaFrameDecision};
+    use crate::direction::{MultiSourceCandidate, MultiSourceLabelType};
+    use serde_json::Value;
     use std::fs;
     use yamnet_rust::spatial::{DoaSector, MicPreset};
 
@@ -309,6 +425,50 @@ mod tests {
             "timestamp_ms,rms,raw_doa_deg,geometry_doa_deg,secondary_doa_deg,smoothed_doa_deg,confidence,beam_score,geometry_pull_deg,secondary_gap_deg,best_err,second_err,valid_pairs,status,reason,jump_deg,rms_ratio,stale_frames,room_profile,lag_mode,preset,sector"
         );
         assert!(row.contains("123,0.250000,15.000000,14.000000,-32.000000,12.000000,0.500000,0.330000,1.000000,44.000000,0.100000,0.300000,7,accepted,accepted_onset_jump,38.000000,1.200000,0,small,gcc-phat,uma16,front"));
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn multi_source_log_writer_emits_jsonl_frame() {
+        let path = std::env::temp_dir().join(format!(
+            "yamnet_multi_source_log_test_{}_{}.jsonl",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock should be after epoch")
+                .as_nanos()
+        ));
+        let path_str = path.to_str().expect("temp path should be utf-8");
+        let mut writer = MultiSourceLogWriter::new(path_str).expect("logger");
+        writer
+            .write_frame(
+                456,
+                0.12,
+                &[MultiSourceCandidate {
+                    rank: 1,
+                    angle_deg: 90.0,
+                    label: "Speech".to_string(),
+                    source_type: MultiSourceLabelType::Human,
+                    confidence: 0.44,
+                    beam_score: 0.31,
+                    custom_label: Some("rescue_combined".to_string()),
+                    custom_score: Some(0.77),
+                    human_label: Some("Speech".to_string()),
+                    human_score: Some(0.61),
+                }],
+            )
+            .expect("log write");
+        drop(writer);
+
+        let contents = fs::read_to_string(&path).expect("log file should exist");
+        let row: Value = serde_json::from_str(contents.trim()).expect("valid jsonl row");
+        assert_eq!(row["timestamp_ms"], 456);
+        assert_eq!(row["primary"]["arrow"], "→");
+        assert_eq!(row["primary"]["label"], "Speech");
+        assert_eq!(row["primary"]["source_type"], "human_vocalization");
+        assert_eq!(row["candidates"][0]["custom_label"], "rescue_combined");
+        assert_eq!(row["candidates"][0]["human_score"], 0.61);
 
         let _ = fs::remove_file(path);
     }

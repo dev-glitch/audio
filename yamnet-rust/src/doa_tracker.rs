@@ -20,21 +20,6 @@ pub(crate) struct DoaFrameDecision {
     pub(crate) stale_frames: usize,
 }
 
-impl DoaFrameDecision {
-    pub(crate) fn diagnostic_summary(&self) -> String {
-        let status = self.status.display_name();
-        let reason = self.reason.csv_name();
-        let out_str = self.output_deg.map_or("None".to_string(), |d| format!("{:.1}°", d));
-        let conf = self.confidence;
-        let rms_r = self.rms_ratio.unwrap_or(0.0);
-        let jump = self.jump_deg.unwrap_or(0.0);
-        
-        format!(
-            "[{status} | {reason}] out={out_str} | conf={conf:.3} jump={jump:.1}° rms_ratio={rms_r:.2}"
-        )
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) enum DoaDecisionStatus {
     Accepted,
@@ -190,29 +175,33 @@ impl DoaTracker {
         offset_deg: f32,
     ) -> DoaFrameDecision {
         let rms_ratio = compute_rms_ratio(self.prev_rms, rms);
-        let jump_deg = estimate.and_then(|est| {
+        let jump_deg = estimate.as_ref().and_then(|est| {
             self.last_output_deg.map(|prev| {
                 let candidate_output = normalize_angle_deg(est.raw_deg + offset_deg);
                 angle_distance_deg(candidate_output, prev)
             })
         });
         let mut decision = DoaFrameDecision {
-            raw_deg: estimate.map(|est| est.raw_deg),
-            geometry_deg: estimate.map(|est| est.geometry_deg),
-            secondary_deg: estimate.and_then(|est| est.secondary_deg),
+            raw_deg: estimate.as_ref().map(|est| est.raw_deg),
+            geometry_deg: estimate.as_ref().map(|est| est.geometry_deg),
+            secondary_deg: estimate.as_ref().and_then(|est| est.secondary_deg),
             output_deg: None,
-            confidence: estimate.map(|est| est.confidence).unwrap_or(0.0),
-            beam_score: estimate.map(|est| est.beam_score).unwrap_or(0.0),
+            confidence: estimate.as_ref().map(|est| est.confidence).unwrap_or(0.0),
+            beam_score: estimate.as_ref().map(|est| est.beam_score).unwrap_or(0.0),
             geometry_pull_deg: estimate
+                .as_ref()
                 .map(|est| angle_distance_deg(est.raw_deg, est.geometry_deg)),
-            secondary_gap_deg: estimate.and_then(|est| {
+            secondary_gap_deg: estimate.as_ref().and_then(|est| {
                 est.secondary_deg
                     .map(|secondary| angle_distance_deg(est.geometry_deg, secondary))
             }),
-            best_err: estimate.and_then(|est| est.best_err.is_finite().then_some(est.best_err)),
+            best_err: estimate
+                .as_ref()
+                .and_then(|est| est.best_err.is_finite().then_some(est.best_err)),
             second_err: estimate
+                .as_ref()
                 .and_then(|est| est.second_err.is_finite().then_some(est.second_err)),
-            valid_pairs: estimate.map(|est| est.valid_pairs).unwrap_or(0),
+            valid_pairs: estimate.as_ref().map(|est| est.valid_pairs).unwrap_or(0),
             status: DoaDecisionStatus::Suppressed,
             reason: DoaDecisionReason::NoEstimate,
             jump_deg,
@@ -220,7 +209,7 @@ impl DoaTracker {
             stale_frames: self.rejected_frames,
         };
 
-        let accepted = match estimate {
+        let accepted = match estimate.as_ref() {
             None => {
                 decision.reason = DoaDecisionReason::NoEstimate;
                 false
@@ -249,7 +238,7 @@ impl DoaTracker {
         };
 
         if accepted {
-            let est = estimate.expect("accepted estimate must exist");
+            let est = estimate.as_ref().expect("accepted estimate must exist");
             let raw = est.raw_deg;
             let candidate_output = normalize_angle_deg(raw + offset_deg);
             match self.jump_action(candidate_output, est.confidence, min_confidence, rms) {
@@ -465,7 +454,7 @@ fn compute_rms_ratio(prev_rms: Option<f32>, rms: f32) -> Option<f32> {
     }
 }
 
-fn weak_confidence_without_support(est: DoaEstimate, min_confidence: f32) -> bool {
+fn weak_confidence_without_support(est: &DoaEstimate, min_confidence: f32) -> bool {
     let weak_confidence_floor =
         (min_confidence * DOA_WEAK_CONF_MULTIPLIER).max(min_confidence + 1e-6);
     if est.confidence >= weak_confidence_floor {
@@ -487,22 +476,58 @@ fn weak_confidence_without_support(est: DoaEstimate, min_confidence: f32) -> boo
 #[cfg(test)]
 mod tests {
     use super::{DoaDecisionReason, DoaDecisionStatus, DoaTracker, DoaTrackerConfig};
-    use yamnet_rust::spatial::DoaEstimate;
+    use smallvec::SmallVec;
+    use yamnet_rust::spatial::{DoaCandidate, DoaEstimate};
+
+    fn estimate(
+        raw_deg: f32,
+        geometry_deg: f32,
+        secondary_deg: Option<f32>,
+        confidence: f32,
+        beam_score: f32,
+        best_err: f32,
+        second_err: f32,
+        valid_pairs: usize,
+    ) -> DoaEstimate {
+        let mut candidates = SmallVec::new();
+        candidates.push(DoaCandidate {
+            angle_deg: raw_deg,
+            geometry_deg,
+            confidence,
+            beam_score,
+            best_err,
+            second_err,
+            valid_pairs,
+        });
+        if let Some(secondary_deg) = secondary_deg {
+            candidates.push(DoaCandidate {
+                angle_deg: secondary_deg,
+                geometry_deg: secondary_deg,
+                confidence: confidence * 0.8,
+                beam_score: 0.0,
+                best_err: second_err,
+                second_err: f32::INFINITY,
+                valid_pairs,
+            });
+        }
+        DoaEstimate {
+            raw_deg,
+            geometry_deg,
+            secondary_deg,
+            confidence,
+            beam_score,
+            best_err,
+            second_err,
+            valid_pairs,
+            candidates,
+        }
+    }
 
     #[test]
     fn doa_tracker_holds_last_good_angle_for_three_frames() {
         let mut tracker = DoaTracker::new(0.0, 3);
         let accepted = tracker.update(
-            Some(DoaEstimate {
-                raw_deg: 12.0,
-                geometry_deg: 12.0,
-                secondary_deg: Some(58.0),
-                confidence: 0.8,
-                beam_score: 0.0,
-                best_err: 0.1,
-                second_err: 0.4,
-                valid_pairs: 8,
-            }),
+            Some(estimate(12.0, 12.0, Some(58.0), 0.8, 0.0, 0.1, 0.4, 8)),
             0.1,
             0.01,
             0.15,
@@ -531,16 +556,7 @@ mod tests {
     fn doa_tracker_delays_weak_large_jumps_until_confirmed() {
         let mut tracker = DoaTracker::new(0.0, 3);
         let accepted = tracker.update(
-            Some(DoaEstimate {
-                raw_deg: 12.0,
-                geometry_deg: 12.0,
-                secondary_deg: None,
-                confidence: 0.8,
-                beam_score: 0.0,
-                best_err: 0.1,
-                second_err: 0.4,
-                valid_pairs: 8,
-            }),
+            Some(estimate(12.0, 12.0, None, 0.8, 0.0, 0.1, 0.4, 8)),
             0.1,
             0.01,
             0.15,
@@ -550,16 +566,7 @@ mod tests {
         assert_eq!(accepted.output_deg, Some(12.0));
 
         let first_jump = tracker.update(
-            Some(DoaEstimate {
-                raw_deg: 150.0,
-                geometry_deg: 150.0,
-                secondary_deg: Some(-40.0),
-                confidence: 0.28,
-                beam_score: 0.0,
-                best_err: 0.1,
-                second_err: 0.5,
-                valid_pairs: 8,
-            }),
+            Some(estimate(150.0, 150.0, Some(-40.0), 0.28, 0.0, 0.1, 0.5, 8)),
             0.1,
             0.01,
             0.15,
@@ -571,16 +578,7 @@ mod tests {
         assert_eq!(first_jump.reason, DoaDecisionReason::JumpGuardPending);
 
         let confirmed_jump = tracker.update(
-            Some(DoaEstimate {
-                raw_deg: 148.0,
-                geometry_deg: 148.0,
-                secondary_deg: Some(-44.0),
-                confidence: 0.28,
-                beam_score: 0.0,
-                best_err: 0.1,
-                second_err: 0.5,
-                valid_pairs: 8,
-            }),
+            Some(estimate(148.0, 148.0, Some(-44.0), 0.28, 0.0, 0.1, 0.5, 8)),
             0.1,
             0.01,
             0.15,
@@ -607,16 +605,7 @@ mod tests {
             },
         );
         let accepted = tracker.update(
-            Some(DoaEstimate {
-                raw_deg: 12.0,
-                geometry_deg: 12.0,
-                secondary_deg: None,
-                confidence: 0.8,
-                beam_score: 0.0,
-                best_err: 0.1,
-                second_err: 0.4,
-                valid_pairs: 8,
-            }),
+            Some(estimate(12.0, 12.0, None, 0.8, 0.0, 0.1, 0.4, 8)),
             0.003, // quiet frame: below onset_quiet_floor
             0.001,
             0.15,
@@ -626,16 +615,7 @@ mod tests {
         assert_eq!(accepted.output_deg, Some(12.0));
 
         let onset_jump = tracker.update(
-            Some(DoaEstimate {
-                raw_deg: 150.0,
-                geometry_deg: 150.0,
-                secondary_deg: Some(-42.0),
-                confidence: 0.28,
-                beam_score: 0.0,
-                best_err: 0.1,
-                second_err: 0.5,
-                valid_pairs: 8,
-            }),
+            Some(estimate(150.0, 150.0, Some(-42.0), 0.28, 0.0, 0.1, 0.5, 8)),
             0.012, // loud frame: 4× the prev_rms, well above onset_rms_ratio of 2.5×
             0.001,
             0.15,
@@ -662,16 +642,7 @@ mod tests {
             },
         );
         let accepted = tracker.update(
-            Some(DoaEstimate {
-                raw_deg: 12.0,
-                geometry_deg: 12.0,
-                secondary_deg: None,
-                confidence: 0.8,
-                beam_score: 0.0,
-                best_err: 0.1,
-                second_err: 0.4,
-                valid_pairs: 8,
-            }),
+            Some(estimate(12.0, 12.0, None, 0.8, 0.0, 0.1, 0.4, 8)),
             0.10, // speech-level RMS, well above onset_quiet_floor
             0.01,
             0.15,
@@ -682,16 +653,7 @@ mod tests {
 
         // Jump attempt during speech — onset should NOT fire, jump should be delayed
         let jump_attempt = tracker.update(
-            Some(DoaEstimate {
-                raw_deg: 150.0,
-                geometry_deg: 150.0,
-                secondary_deg: Some(-42.0),
-                confidence: 0.28,
-                beam_score: 0.0,
-                best_err: 0.1,
-                second_err: 0.5,
-                valid_pairs: 8,
-            }),
+            Some(estimate(150.0, 150.0, Some(-42.0), 0.28, 0.0, 0.1, 0.5, 8)),
             0.115, // 15% increase, but prev is above quiet floor
             0.01,
             0.15,
@@ -718,16 +680,7 @@ mod tests {
         );
         // Establish at -60 deg
         let est_a = tracker.update(
-            Some(DoaEstimate {
-                raw_deg: -60.0,
-                geometry_deg: -60.0,
-                secondary_deg: None,
-                confidence: 0.8,
-                beam_score: 0.0,
-                best_err: 0.1,
-                second_err: 0.4,
-                valid_pairs: 8,
-            }),
+            Some(estimate(-60.0, -60.0, None, 0.8, 0.0, 0.1, 0.4, 8)),
             0.003, // quiet: below onset_quiet_floor
             0.001,
             0.001,
@@ -744,16 +697,7 @@ mod tests {
 
         // Jump to 45 deg via onset (prev was quiet)
         let est_b = tracker.update(
-            Some(DoaEstimate {
-                raw_deg: 45.0,
-                geometry_deg: 45.0,
-                secondary_deg: None,
-                confidence: 0.3,
-                beam_score: 0.0,
-                best_err: 0.1,
-                second_err: 0.4,
-                valid_pairs: 8,
-            }),
+            Some(estimate(45.0, 45.0, None, 0.3, 0.0, 0.1, 0.4, 8)),
             0.12, // loud onset from quiet
             0.001,
             0.001,
@@ -775,16 +719,7 @@ mod tests {
     fn doa_tracker_drops_stale_heading_after_extended_rejections() {
         let mut tracker = DoaTracker::new(0.0, 2);
         let accepted = tracker.update(
-            Some(DoaEstimate {
-                raw_deg: 18.0,
-                geometry_deg: 18.0,
-                secondary_deg: None,
-                confidence: 0.8,
-                beam_score: 0.0,
-                best_err: 0.1,
-                second_err: 0.4,
-                valid_pairs: 8,
-            }),
+            Some(estimate(18.0, 18.0, None, 0.8, 0.0, 0.1, 0.4, 8)),
             0.1,
             0.01,
             0.15,
@@ -807,16 +742,16 @@ mod tests {
     fn doa_tracker_rejects_weak_confidence_without_support() {
         let mut tracker = DoaTracker::new(0.0, 2);
         let decision = tracker.update(
-            Some(DoaEstimate {
-                raw_deg: 24.0,
-                geometry_deg: 24.0,
-                secondary_deg: None,
-                confidence: 0.00003,
-                beam_score: 0.05,
-                best_err: 0.35,
-                second_err: f32::INFINITY,
-                valid_pairs: 8,
-            }),
+            Some(estimate(
+                24.0,
+                24.0,
+                None,
+                0.00003,
+                0.05,
+                0.35,
+                f32::INFINITY,
+                8,
+            )),
             0.1,
             0.01,
             0.00002,
@@ -832,16 +767,7 @@ mod tests {
     fn doa_tracker_accepts_weak_confidence_when_beam_support_is_strong() {
         let mut tracker = DoaTracker::new(0.0, 2);
         let decision = tracker.update(
-            Some(DoaEstimate {
-                raw_deg: 24.0,
-                geometry_deg: 24.0,
-                secondary_deg: Some(66.0),
-                confidence: 0.00003,
-                beam_score: 0.26,
-                best_err: 0.18,
-                second_err: 0.44,
-                valid_pairs: 8,
-            }),
+            Some(estimate(24.0, 24.0, Some(66.0), 0.00003, 0.26, 0.18, 0.44, 8)),
             0.1,
             0.01,
             0.00002,

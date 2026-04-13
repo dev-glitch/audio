@@ -1,9 +1,11 @@
 use crate::doa_tracker::{angle_distance_deg, DoaDecisionStatus, DoaFrameDecision};
+use smallvec::SmallVec;
 use yamnet_rust::{
+    classifier::Classifier,
     custom_head::CustomHead,
     display::CustomHeadView,
     fusion::{finalize_fused_scores, fuse_scores_one_beam, BeamFusionArg},
-    spatial::{normalize_angle_deg, DoaEstimate},
+    spatial::{normalize_angle_deg, DoaCandidate, DoaEstimate},
     temporal::{Hysteresis, MovingAverage},
 };
 
@@ -11,10 +13,45 @@ const SPEECH_CLASS_ID: usize = 0;
 const SCREAM_CLASS_ID: usize = 418;
 const SILENCE_CLASS_ID: usize = 494;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct BeamDirectionEvidence {
     pub(crate) steer_deg: f32,
     pub(crate) priority_score: f32,
+    pub(crate) best_custom_label: Option<String>,
+    pub(crate) best_custom_score: f32,
+    pub(crate) best_human_label: Option<String>,
+    pub(crate) best_human_score: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MultiSourceLabelType {
+    ActiveCustom,
+    MonitoringCustom,
+    Human,
+}
+
+impl MultiSourceLabelType {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            MultiSourceLabelType::ActiveCustom => "active_custom",
+            MultiSourceLabelType::MonitoringCustom => "monitoring_custom",
+            MultiSourceLabelType::Human => "human_vocalization",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MultiSourceCandidate {
+    pub(crate) rank: usize,
+    pub(crate) angle_deg: f32,
+    pub(crate) label: String,
+    pub(crate) source_type: MultiSourceLabelType,
+    pub(crate) confidence: f32,
+    pub(crate) beam_score: f32,
+    pub(crate) custom_label: Option<String>,
+    pub(crate) custom_score: Option<f32>,
+    pub(crate) human_label: Option<String>,
+    pub(crate) human_score: Option<f32>,
 }
 
 pub(crate) struct CustomHeadRuntime {
@@ -43,6 +80,7 @@ impl CustomHeadRuntime {
 }
 
 pub(crate) struct PredictionFusionContext<'a> {
+    pub(crate) classifier: &'a Classifier,
     pub(crate) beam_fusion: BeamFusionArg,
     pub(crate) custom_heads: &'a mut [CustomHeadRuntime],
     pub(crate) use_artifact_calibration: bool,
@@ -111,6 +149,8 @@ impl PredictionFusionState {
 
         let mut beam_speech_custom = 0.0f32;
         let mut beam_any_custom = 0.0f32;
+        let mut best_custom_label: Option<String> = None;
+        let mut best_custom_score = 0.0f32;
         if !context.custom_heads.is_empty() {
             match embeddings {
                 Some(embeddings) => {
@@ -145,6 +185,11 @@ impl PredictionFusionState {
                                 beam_speech_custom = beam_speech_custom.max(
                                     p * custom_head_direction_weight(runtime.head.positive_label()),
                                 );
+                                if p > best_custom_score {
+                                    best_custom_score = p;
+                                    best_custom_label =
+                                        Some(runtime.head.positive_label().to_string());
+                                }
                                 self.fused_custom_counts[idx] =
                                     self.fused_custom_counts[idx].saturating_add(1);
                                 match context.beam_fusion {
@@ -190,12 +235,18 @@ impl PredictionFusionState {
         }
 
         if let Some(steer_deg) = steer_deg {
+            let best_human = context.classifier.best_human_vocalization(scores);
             let priority_score =
                 beam_direction_priority(scores, beam_speech_custom, beam_any_custom);
             if priority_score > 0.0 && priority_score.is_finite() {
                 self.beam_direction_evidence.push(BeamDirectionEvidence {
                     steer_deg,
                     priority_score,
+                    best_custom_label,
+                    best_custom_score,
+                    best_human_label: best_human
+                        .map(|(class_id, _)| context.classifier.class_name(class_id).to_string()),
+                    best_human_score: best_human.map(|(_, score)| score).unwrap_or(0.0),
                 });
             }
         }
@@ -369,6 +420,83 @@ fn candidate_beam_support(
     (support, mean_deg)
 }
 
+fn combined_candidate_rank_score(candidate: &DoaCandidate) -> f32 {
+    candidate.confidence * (0.85 + 0.15 * candidate.beam_score) + 0.25 * candidate.beam_score
+}
+
+fn rank_estimate_candidates(candidates: &mut SmallVec<[DoaCandidate; 4]>) {
+    candidates.sort_by(|a, b| {
+        combined_candidate_rank_score(b)
+            .partial_cmp(&combined_candidate_rank_score(a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                a.best_err
+                    .partial_cmp(&b.best_err)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+}
+
+fn retain_distinct_estimate_candidates(
+    candidates: &SmallVec<[DoaCandidate; 4]>,
+    min_sep_deg: f32,
+) -> SmallVec<[DoaCandidate; 4]> {
+    let mut out = SmallVec::new();
+    for candidate in candidates {
+        if out
+            .iter()
+            .any(|kept: &DoaCandidate| angle_distance_deg(kept.angle_deg, candidate.angle_deg) < min_sep_deg)
+        {
+            continue;
+        }
+        out.push(*candidate);
+        if out.len() >= 4 {
+            break;
+        }
+    }
+    out
+}
+
+fn best_label_near_candidate(
+    angle_deg: f32,
+    evidence: &[BeamDirectionEvidence],
+) -> (Option<(String, f32)>, Option<(String, f32)>) {
+    const LABEL_SUPPORT_RADIUS_DEG: f32 = 24.0;
+
+    let mut best_custom: Option<(String, f32)> = None;
+    let mut best_human: Option<(String, f32)> = None;
+
+    for beam in evidence {
+        let proximity =
+            (1.0 - angle_distance_deg(beam.steer_deg, angle_deg) / LABEL_SUPPORT_RADIUS_DEG)
+                .clamp(0.0, 1.0);
+        if proximity <= 0.0 {
+            continue;
+        }
+        let weighted_custom = beam.best_custom_score * (0.35 + 0.65 * proximity);
+        if let Some(label) = beam.best_custom_label.as_ref() {
+            let should_replace = best_custom
+                .as_ref()
+                .is_none_or(|(_, score)| weighted_custom > *score);
+            if should_replace {
+                best_custom = Some((label.clone(), weighted_custom));
+            }
+        }
+
+        let weighted_human = beam.best_human_score * (0.35 + 0.65 * proximity);
+        if let Some(label) = beam.best_human_label.as_ref() {
+            let should_replace = best_human
+                .as_ref()
+                .is_none_or(|(_, score)| weighted_human > *score);
+            if should_replace {
+                best_human = Some((label.clone(), weighted_human));
+            }
+        }
+    }
+
+    (best_custom, best_human)
+}
+
 fn blend_direction_angles(center_deg: f32, mean_deg: Option<f32>, center_weight: f32) -> f32 {
     let Some(mean_deg) = mean_deg else {
         return center_deg;
@@ -388,40 +516,129 @@ pub(crate) fn refine_doa_with_beam_evidence(
     mut estimate: DoaEstimate,
     evidence: &[BeamDirectionEvidence],
 ) -> DoaEstimate {
-    if evidence.is_empty() || !estimate.raw_deg.is_finite() {
+    if evidence.is_empty() || !estimate.raw_deg.is_finite() || estimate.candidates.is_empty() {
         return estimate;
     }
 
-    let (primary_support, primary_mean) = candidate_beam_support(estimate.geometry_deg, evidence);
-    let mut chosen_center = estimate.geometry_deg;
-    let mut chosen_support = primary_support;
-    let mut chosen_mean = primary_mean;
-
-    if let Some(secondary_deg) = estimate.secondary_deg {
-        let (secondary_support, secondary_mean) = candidate_beam_support(secondary_deg, evidence);
-        // Only let beam evidence flip to the secondary candidate when the
-        // support is substantially stronger (1.5× primary), not marginal.
-        let strong_secondary = secondary_support > (primary_support * 1.50).max(0.15);
-        let recovering_secondary =
-            primary_support < 0.08 && secondary_support > primary_support + 0.06;
-        if strong_secondary || recovering_secondary {
-            chosen_center = secondary_deg;
-            chosen_support = secondary_support;
-            chosen_mean = secondary_mean;
+    for candidate in estimate.candidates.iter_mut() {
+        let (support, mean_deg) = candidate_beam_support(candidate.geometry_deg, evidence);
+        candidate.beam_score = support;
+        if support > 0.15 {
+            let center_weight = candidate.confidence.max(0.08) * (0.9 - 0.5 * support);
+            candidate.angle_deg = blend_direction_angles(candidate.geometry_deg, mean_deg, center_weight);
+            candidate.confidence =
+                (candidate.confidence * (0.88 + 0.22 * support)).clamp(0.0, 1.0);
         }
     }
 
-    // Only blend beam evidence when it provides genuinely strong support.
-    // With only 3 beams steered around the geometry estimate, weak evidence
-    // adds noise without independent directional information.
-    if chosen_support > 0.15 {
-        let center_weight = estimate.confidence.max(0.08) * (0.9 - 0.5 * chosen_support);
-        estimate.raw_deg = blend_direction_angles(chosen_center, chosen_mean, center_weight);
-        estimate.confidence =
-            (estimate.confidence * (0.88 + 0.22 * chosen_support)).clamp(0.0, 1.0);
+    rank_estimate_candidates(&mut estimate.candidates);
+    estimate.candidates = retain_distinct_estimate_candidates(&estimate.candidates, 24.0);
+    if let Some(primary) = estimate.candidates.first().copied() {
+        estimate.raw_deg = primary.angle_deg;
+        estimate.geometry_deg = primary.geometry_deg;
+        estimate.confidence = primary.confidence;
+        estimate.beam_score = primary.beam_score;
+        estimate.best_err = primary.best_err;
+        estimate.valid_pairs = primary.valid_pairs;
+        estimate.secondary_deg = estimate.candidates.get(1).map(|candidate| candidate.angle_deg);
+        estimate.second_err = estimate
+            .candidates
+            .get(1)
+            .map(|candidate| candidate.best_err)
+            .filter(|value| value.is_finite())
+            .unwrap_or(primary.second_err);
     }
-    estimate.beam_score = chosen_support;
     estimate
+}
+
+pub(crate) fn build_multi_source_candidates(
+    estimate: Option<&DoaEstimate>,
+    evidence: &[BeamDirectionEvidence],
+    custom_thresholds: &[(String, f32)],
+    custom_views: &[CustomHeadView<'_>],
+    max_sources: usize,
+) -> Vec<MultiSourceCandidate> {
+    const HUMAN_LABEL_MIN_SCORE: f32 = 0.08;
+
+    let Some(estimate) = estimate else {
+        return Vec::new();
+    };
+    if estimate.candidates.is_empty() || evidence.is_empty() || max_sources == 0 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for candidate in estimate.candidates.iter().take(max_sources) {
+        let (best_custom, best_human) = best_label_near_candidate(candidate.angle_deg, evidence);
+
+        let mut label: Option<String> = None;
+        let mut source_type = None;
+        let mut custom_label = None;
+        let mut custom_score = None;
+        if let Some((candidate_label, score)) = best_custom.as_ref() {
+            let monitor_threshold = custom_thresholds
+                .iter()
+                .find(|(label, _)| label == candidate_label)
+                .map(|(_, threshold)| *threshold)
+                .unwrap_or(0.60);
+            if *score >= monitor_threshold {
+                let active = custom_views
+                    .iter()
+                    .find(|view| view.label == candidate_label.as_str())
+                    .is_some_and(|view| view.active);
+                label = Some(candidate_label.clone());
+                source_type = Some(if active {
+                    MultiSourceLabelType::ActiveCustom
+                } else {
+                    MultiSourceLabelType::MonitoringCustom
+                });
+                custom_label = Some(candidate_label.clone());
+                custom_score = Some(*score);
+            }
+        }
+
+        let mut human_label = None;
+        let mut human_score = None;
+        if label.is_none() {
+            if let Some((candidate_label, score)) = best_human.as_ref() {
+                if *score >= HUMAN_LABEL_MIN_SCORE {
+                    label = Some(candidate_label.clone());
+                    source_type = Some(MultiSourceLabelType::Human);
+                    human_label = Some(candidate_label.clone());
+                    human_score = Some(*score);
+                }
+            }
+        } else if let Some((candidate_label, score)) = best_human.as_ref() {
+            human_label = Some(candidate_label.clone());
+            human_score = Some(*score);
+        }
+
+        let Some(label) = label else {
+            continue;
+        };
+        let Some(source_type) = source_type else {
+            continue;
+        };
+
+        if candidate.confidence < 0.05 && candidate.beam_score < 0.05 {
+            continue;
+        }
+
+        out.push(MultiSourceCandidate {
+            rank: out.len() + 1,
+            angle_deg: candidate.angle_deg,
+            label,
+            source_type,
+            confidence: candidate.confidence,
+            beam_score: candidate.beam_score,
+            custom_label,
+            custom_score,
+            human_label,
+            human_score,
+        });
+    }
+
+    out
 }
 
 pub(crate) fn speech_priority_from_frame(
@@ -465,34 +682,70 @@ pub(crate) fn should_trigger_incident(
 
 #[cfg(test)]
 mod tests {
-    use super::{beam_direction_priority, refine_doa_with_beam_evidence, BeamDirectionEvidence};
+    use super::{
+        beam_direction_priority, build_multi_source_candidates, refine_doa_with_beam_evidence,
+        BeamDirectionEvidence, MultiSourceLabelType,
+    };
     use crate::doa_tracker::angle_distance_deg;
-    use yamnet_rust::spatial::DoaEstimate;
+    use smallvec::SmallVec;
+    use yamnet_rust::{
+        display::CustomHeadView,
+        spatial::{DoaCandidate, DoaEstimate},
+    };
 
-    #[test]
-    fn beam_refinement_can_prefer_secondary_speech_candidate() {
-        let estimate = DoaEstimate {
-            raw_deg: 18.0,
-            geometry_deg: 18.0,
-            secondary_deg: Some(72.0),
+    fn estimate(raw_deg: f32, geometry_deg: f32, secondary_deg: Option<f32>) -> DoaEstimate {
+        let mut candidates = SmallVec::new();
+        candidates.push(DoaCandidate {
+            angle_deg: raw_deg,
+            geometry_deg,
             confidence: 0.42,
             beam_score: 0.0,
             best_err: 0.16,
             second_err: 0.19,
             valid_pairs: 10,
-        };
+        });
+        if let Some(secondary_deg) = secondary_deg {
+            candidates.push(DoaCandidate {
+                angle_deg: secondary_deg,
+                geometry_deg: secondary_deg,
+                confidence: 0.34,
+                beam_score: 0.0,
+                best_err: 0.19,
+                second_err: 0.35,
+                valid_pairs: 10,
+            });
+        }
+        DoaEstimate {
+            raw_deg,
+            geometry_deg,
+            secondary_deg,
+            confidence: 0.42,
+            beam_score: 0.0,
+            best_err: 0.16,
+            second_err: 0.19,
+            valid_pairs: 10,
+            candidates,
+        }
+    }
+
+    #[test]
+    fn beam_refinement_can_prefer_secondary_speech_candidate() {
+        let estimate = estimate(18.0, 18.0, Some(72.0));
         let evidence = [
             BeamDirectionEvidence {
                 steer_deg: 68.0,
                 priority_score: 0.82,
+                ..Default::default()
             },
             BeamDirectionEvidence {
                 steer_deg: 74.0,
                 priority_score: 0.88,
+                ..Default::default()
             },
             BeamDirectionEvidence {
                 steer_deg: 24.0,
                 priority_score: 0.18,
+                ..Default::default()
             },
         ];
         let refined = refine_doa_with_beam_evidence(estimate, &evidence);
@@ -521,5 +774,86 @@ mod tests {
         scores[418] = 0.08;
         scores[75] = 0.12;
         assert!(beam_direction_priority(&scores, 0.0, 0.0) > 0.4);
+    }
+
+    #[test]
+    fn multi_source_candidates_prefer_active_custom_labels() {
+        let estimate = estimate(10.0, 10.0, Some(84.0));
+        let evidence = [
+            BeamDirectionEvidence {
+                steer_deg: 12.0,
+                priority_score: 0.82,
+                best_custom_label: Some("rescue_combined".to_string()),
+                best_custom_score: 0.78,
+                best_human_label: Some("Speech".to_string()),
+                best_human_score: 0.61,
+            },
+            BeamDirectionEvidence {
+                steer_deg: 86.0,
+                priority_score: 0.65,
+                best_human_label: Some("Whispering".to_string()),
+                best_human_score: 0.42,
+                ..Default::default()
+            },
+        ];
+        let custom_thresholds = [("rescue_combined".to_string(), 0.60)];
+        let custom_views = [CustomHeadView {
+            label: "rescue_combined",
+            score: 0.78,
+            active: true,
+        }];
+
+        let candidates = build_multi_source_candidates(
+            Some(&estimate),
+            &evidence,
+            &custom_thresholds,
+            &custom_views,
+            3,
+        );
+
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].label, "rescue_combined");
+        assert_eq!(candidates[0].source_type, MultiSourceLabelType::ActiveCustom);
+        assert_eq!(candidates[0].custom_label.as_deref(), Some("rescue_combined"));
+        assert_eq!(candidates[1].label, "Whispering");
+        assert_eq!(candidates[1].source_type, MultiSourceLabelType::Human);
+    }
+
+    #[test]
+    fn multi_source_candidates_fall_back_to_human_labels() {
+        let estimate = estimate(-32.0, -32.0, None);
+        let evidence = [BeamDirectionEvidence {
+            steer_deg: -30.0,
+            priority_score: 0.74,
+            best_human_label: Some("Crying, sobbing".to_string()),
+            best_human_score: 0.26,
+            ..Default::default()
+        }];
+
+        let candidates =
+            build_multi_source_candidates(Some(&estimate), &evidence, &[], &[], 3);
+
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].label, "Crying, sobbing");
+        assert_eq!(candidates[0].source_type, MultiSourceLabelType::Human);
+        assert_eq!(candidates[0].human_label.as_deref(), Some("Crying, sobbing"));
+    }
+
+    #[test]
+    fn multi_source_candidates_suppress_unlabeled_or_too_weak_entries() {
+        let mut estimate = estimate(45.0, 45.0, None);
+        estimate.candidates[0].confidence = 0.03;
+        estimate.candidates[0].beam_score = 0.02;
+        let evidence = [BeamDirectionEvidence {
+            steer_deg: 45.0,
+            priority_score: 0.35,
+            best_human_label: Some("Speech".to_string()),
+            best_human_score: 0.07,
+            ..Default::default()
+        }];
+
+        let candidates =
+            build_multi_source_candidates(Some(&estimate), &evidence, &[], &[], 3);
+        assert!(candidates.is_empty());
     }
 }

@@ -33,8 +33,9 @@ use crate::doa_tracker::{DoaDecisionStatus, DoaFrameDecision, DoaTracker};
 use crate::frame_paths::{run_mono_path, run_spatial_path, MonoPathCtx, SpatialPathCtx};
 use crate::frame_post::{handle_active_frame_post, ActiveFramePostCtx};
 use crate::logging::{
-    write_recognition_log_if_enabled, DoaLogWriter, RecognitionFrameReason, RecognitionFrameStatus,
-    RecognitionLogWriter,
+    write_multi_source_log_if_enabled, write_recognition_log_if_enabled, DoaLogWriter,
+    MultiSourceLogWriter,
+    RecognitionFrameReason, RecognitionFrameStatus, RecognitionLogWriter,
 };
 use crate::runtime::{maybe_simulate_delay, InferenceRuntimeState, ModelRuntime};
 use crate::scoring::DoaReplayScorer;
@@ -556,6 +557,25 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         Some(path) => Some(RecognitionLogWriter::new(path)?),
         None => None,
     };
+    let mut multi_source_enabled = matches!(args.multi_source, ToggleArg::On) && spatial_enabled;
+    if matches!(args.multi_source, ToggleArg::On) && !spatial_enabled && args.multi_source_log_file.is_some() {
+        eprintln!("⚠ --multi-source-log-file ignored because spatial processing is disabled.");
+    }
+    if multi_source_enabled && !matches!(&model, ModelRuntime::Onnx(_)) {
+        eprintln!(
+            "⚠ Multi-source output currently requires ONNX beam inference; disabling multi-source output for this run."
+        );
+        multi_source_enabled = false;
+    }
+    let max_sources = args.max_sources.max(1);
+    let mut multi_source_log = if multi_source_enabled {
+        match args.multi_source_log_file.as_deref() {
+            Some(path) => Some(MultiSourceLogWriter::new(path)?),
+            None => None,
+        }
+    } else {
+        None
+    };
     let mut max7219 = Max7219Scaffold::new(Max7219Config {
         frame_path: args.max7219_frame_file.clone(),
         bridge_path: args.max7219_bridge_file.clone(),
@@ -750,6 +770,14 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     if spatial_enabled {
         if let Some(path) = args.doa_log_file.as_deref() {
             println!("DoA CSV logging: {}", path);
+        }
+        if multi_source_enabled {
+            println!("Multi-source output: enabled (max_sources={})", max_sources);
+            if let Some(path) = args.multi_source_log_file.as_deref() {
+                println!("Multi-source JSONL logging: {}", path);
+            }
+        } else if matches!(args.multi_source, ToggleArg::On) {
+            println!("Multi-source output: disabled for this run");
         }
         println!(
             "DoA temporal guard: jump_guard={:.1}deg confirm_frames={} onset_rms_ratio={:.2}",
@@ -1155,6 +1183,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
 
                 let (mut doa_estimate, used_pipeline_mono, fallback_requested) = {
                     let mut fusion_context = PredictionFusionContext {
+                        classifier: &classifier,
                         beam_fusion: args.beam_fusion,
                         custom_heads: &mut custom_heads,
                         use_artifact_calibration,
@@ -1264,7 +1293,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
 
                 let doa_decision = if spatial_enabled {
                     doa_tracker.update(
-                        doa_estimate,
+                        doa_estimate.clone(),
                         rms,
                         doa_min_rms,
                         args.doa_min_confidence,
@@ -1298,9 +1327,13 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     top_k: &mut top_k,
                     custom_heads: &mut custom_heads,
                     recognition_log: recognition_log.as_mut(),
+                    multi_source_log: multi_source_log.as_mut(),
                     display: &mut display,
                     max7219: &mut max7219,
+                    doa_estimate: doa_estimate.as_ref(),
                     doa_decision,
+                    multi_source_enabled,
+                    max_sources,
                     used_pipeline_mono,
                 });
                 let inference_activity = post_result.inference_activity;
@@ -1378,6 +1411,12 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     "",
                     "",
                     "",
+                );
+                write_multi_source_log_if_enabled(
+                    multi_source_log.as_mut(),
+                    frame_timestamp_ms,
+                    rms,
+                    &[],
                 );
                 if let Some(scorer) = replay_scorer.as_mut() {
                     scorer.update(doa_decision, 0.0);

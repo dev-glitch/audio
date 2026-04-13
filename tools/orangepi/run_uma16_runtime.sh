@@ -24,6 +24,9 @@ DOA_MIN_CONFIDENCE="${YAMNET_DOA_MIN_CONFIDENCE:-0.00002}"
 DOA_SMOOTH_ALPHA="${YAMNET_DOA_SMOOTH_ALPHA:-0.92}"
 DOA_HOLD_FRAMES="${YAMNET_DOA_HOLD_FRAMES:-8}"
 DOA_SECTOR="${YAMNET_DOA_SECTOR:-full}"
+MULTI_SOURCE="${YAMNET_MULTI_SOURCE:-on}"
+MAX_SOURCES="${YAMNET_MAX_SOURCES:-3}"
+MULTI_SOURCE_LOG_FILE="${YAMNET_MULTI_SOURCE_LOG_FILE:-/tmp/yamnet-orangepi-multi-source.jsonl}"
 UMA_CAPTURE_VOLUME="${YAMNET_UMA_CAPTURE_VOLUME:-127}"
 LATENCY_LOG_FILE="${YAMNET_LATENCY_LOG_FILE:-}"
 RECOGNITION_LOG_FILE="${YAMNET_RECOGNITION_LOG_FILE:-/tmp/yamnet-orangepi-recognition.csv}"
@@ -55,6 +58,9 @@ cmd=(
   --doa-smooth-alpha "${DOA_SMOOTH_ALPHA}"
   --doa-hold-frames "${DOA_HOLD_FRAMES}"
   --doa-sector "${DOA_SECTOR}"
+  --multi-source "${MULTI_SOURCE}"
+  --max-sources "${MAX_SOURCES}"
+  --multi-source-log-file "${MULTI_SOURCE_LOG_FILE}"
 )
 
 if [[ -n "${SPATIAL_CHANNEL_MAP}" ]]; then

@@ -14,6 +14,9 @@ These scripts capture the machine-specific defaults discovered on this Mac while
 - service logs:
   - `ssh -i ~/.ssh/id_ed25519_orangepi orangepi@192.168.77.2 'sudo journalctl -u yamnet-orangepi.service -f'`
 
+Use this file for the stable bring-up/deploy procedure. Use `HANDOFF.md` for the
+current board state, active warnings, and field-validation notes.
+
 ## Scripts
 
 - `flash_latest_orangepi5pro.sh`
@@ -46,20 +49,22 @@ These scripts capture the machine-specific defaults discovered on this Mac while
   - installs the `yamnet-orangepi.service` unit, env file, and UMA launcher on the board
 - `run_uma16_runtime.sh`
   - launches the runtime with the tuned UMA defaults discovered during bring-up
+  - enables Orange Pi multi-source mode by default and writes the structured JSONL side log
 - `run_known_angle_capture_roundtrip.sh`
   - runs `channel_corr_helper` mapping preflight over SSH when a spatial map is not already supplied
   - launches the helper-guided known-angle capture session on the Orange Pi
   - pulls manifests and helper artifacts back to the Mac
   - runs local replay scoring and aggregate diagnostics by default
 - `live_recognition_doa_view.py`
-  - merges `/tmp/yamnet-orangepi-recognition.csv` and `/tmp/yamnet-orangepi-doa.csv` by timestamp
-  - prints one live stream with label + raw/smoothed DoA + confidence + decision reason
+  - merges `/tmp/yamnet-orangepi-recognition.csv`, `/tmp/yamnet-orangepi-doa.csv`, and `/tmp/yamnet-orangepi-multi-source.jsonl` by timestamp
+  - prints one live stream with label + primary DoA + retained multi-source arrows/labels + confidence + decision reason
 - `live_recognition_doa_view.sh`
   - SSH wrapper that runs `live_recognition_doa_view.py` on the Orange Pi from one local terminal
+  - can point at an alternate multi-source JSONL path with `--multi-source-jsonl`
 - `yamnet-orangepi.service`
   - systemd unit for auto-starting the runtime at boot
 - `yamnet-orangepi.env`
-  - board-tuned service defaults, including the stable SSH login reminder and DoA CSV log path
+  - board-tuned service defaults, including the stable SSH login reminder, DoA CSV log path, and multi-source JSONL log path
 - `bootstrap_orangepi_headless.sh`
   - installs SSH keys, packages, Rust, and the repo on the board
   - builds the runtime
@@ -116,6 +121,8 @@ Behavior:
 - By default, the viewer shows a direction arrow (`↑ ↗ → ↘ ↓ ↙ ← ↖`) instead of numeric angles.
 - Add `--show-deg` to include numeric `angle_deg(final)` and `raw_deg` columns for debugging.
 - Add `--deg-360` with `--show-deg` if you prefer `0..360` display for the final angle.
+- The merged line now includes `sources`, a compact `arrow + label` list built from the multi-source JSONL log.
+- Pass `--multi-source-jsonl /tmp/alt.jsonl` if you want to inspect a different structured log path.
 - To see all labels instead of Speech-only, omit `--speech-only`.
 
 ## UMA-16 Constraint
@@ -129,14 +136,16 @@ The official Orange Pi Ubuntu `25.02` image boots and reaches the direct link, b
   - `--channel-mode first`
   - `--input-gain 16`
   - `--spatial-channel-map 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15`
+  - `--multi-source on`
+  - `--max-sources 3`
   - `--startup-silence-sec 0`
   - `--min-rms 0.0001`
   - `--doa-min-rms 0.0002`
   - `--doa-min-confidence 0.00002`
   - `--doa-smooth-alpha 0.92`
   - `--doa-hold-frames 8`
-- These settings are encoded in `run_uma16_runtime.sh`, `yamnet-orangepi.env`, and `bootstrap_orangepi_headless.sh`.
-- The service now writes recognition diagnostics to `/tmp/yamnet-orangepi-recognition.csv` and DoA diagnostics to `/tmp/yamnet-orangepi-doa.csv` on the board.
+- These base UMA settings are encoded in `run_uma16_runtime.sh` and `yamnet-orangepi.env`; the launcher now also carries the default-on multi-source flags and JSONL path.
+- The service now writes recognition diagnostics to `/tmp/yamnet-orangepi-recognition.csv`, DoA diagnostics to `/tmp/yamnet-orangepi-doa.csv`, and retained multi-source candidates to `/tmp/yamnet-orangepi-multi-source.jsonl` on the board.
 
 ## Current Constraint
 

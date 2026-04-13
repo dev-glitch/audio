@@ -1,17 +1,21 @@
 use crate::cli::DetectionProfileArg;
-use crate::direction::{speech_priority_from_frame, CustomHeadRuntime, PredictionFusionState};
+use crate::direction::{
+    build_multi_source_candidates, speech_priority_from_frame, CustomHeadRuntime,
+    PredictionFusionState,
+};
 use crate::doa_tracker::DoaFrameDecision;
 use crate::logging::{
-    write_recognition_log_if_enabled, RecognitionFrameReason, RecognitionFrameStatus,
-    RecognitionLogWriter,
+    write_multi_source_log_if_enabled, write_recognition_log_if_enabled, MultiSourceLogWriter,
+    RecognitionFrameReason, RecognitionFrameStatus, RecognitionLogWriter,
 };
 use smallvec::SmallVec;
 use std::time::Duration;
 use yamnet_rust::{
     classifier::Classifier,
-    display::{CustomHeadView, Display, DoaView},
+    display::{angle_to_arrow, CustomHeadView, Display, DoaView, SourceView},
     fusion::BeamFusionArg,
     max7219::Max7219Scaffold,
+    spatial::DoaEstimate,
     temporal::{Hysteresis, MovingAverage},
 };
 
@@ -44,9 +48,13 @@ pub(crate) struct ActiveFramePostCtx<'a> {
     pub(crate) top_k: &'a mut Vec<(usize, f32)>,
     pub(crate) custom_heads: &'a mut [CustomHeadRuntime],
     pub(crate) recognition_log: Option<&'a mut RecognitionLogWriter>,
+    pub(crate) multi_source_log: Option<&'a mut MultiSourceLogWriter>,
     pub(crate) display: &'a mut Display,
     pub(crate) max7219: &'a mut Max7219Scaffold,
+    pub(crate) doa_estimate: Option<&'a DoaEstimate>,
     pub(crate) doa_decision: DoaFrameDecision,
+    pub(crate) multi_source_enabled: bool,
+    pub(crate) max_sources: usize,
     pub(crate) used_pipeline_mono: bool,
 }
 
@@ -74,9 +82,13 @@ pub(crate) fn handle_active_frame_post(ctx: ActiveFramePostCtx<'_>) -> ActiveFra
         top_k,
         custom_heads,
         recognition_log,
+        multi_source_log,
         display,
         max7219,
+        doa_estimate,
         doa_decision,
+        multi_source_enabled,
+        max_sources,
         used_pipeline_mono,
     } = ctx;
 
@@ -105,6 +117,10 @@ pub(crate) fn handle_active_frame_post(ctx: ActiveFramePostCtx<'_>) -> ActiveFra
         }
 
         let dampen_custom_heads = should_dampen_custom_heads(smoothed, rms);
+        let custom_thresholds: Vec<(String, f32)> = custom_heads
+            .iter()
+            .map(|runtime| (runtime.head.positive_label().to_string(), runtime.monitor_threshold))
+            .collect();
         let mut custom_views: SmallVec<[CustomHeadView<'_>; 4]> = SmallVec::new();
         for (idx, runtime) in custom_heads.iter_mut().enumerate() {
             if !runtime.enabled {
@@ -166,6 +182,23 @@ pub(crate) fn handle_active_frame_post(ctx: ActiveFramePostCtx<'_>) -> ActiveFra
             &target_labels,
             &custom_head_labels,
         );
+        let multi_source_candidates = if multi_source_enabled {
+            build_multi_source_candidates(
+                doa_estimate,
+                prediction_fusion.direction_evidence(),
+                &custom_thresholds,
+                &custom_views,
+                max_sources,
+            )
+        } else {
+            Vec::new()
+        };
+        write_multi_source_log_if_enabled(
+            multi_source_log,
+            frame_timestamp_ms,
+            rms,
+            &multi_source_candidates,
+        );
         let inference_activity =
             states.iter().copied().any(|active| active) || !custom_views.is_empty();
         let doa_view = doa_decision.output_deg.map(|output_deg| DoaView {
@@ -175,8 +208,17 @@ pub(crate) fn handle_active_frame_post(ctx: ActiveFramePostCtx<'_>) -> ActiveFra
             secondary_deg: doa_decision.secondary_deg,
             beam_score: (doa_decision.beam_score > 0.0).then_some(doa_decision.beam_score),
         });
+        let source_views: Vec<SourceView<'_>> = multi_source_candidates
+            .iter()
+            .map(|candidate| SourceView {
+                arrow: angle_to_arrow(candidate.angle_deg),
+                label: candidate.label.as_str(),
+            })
+            .collect();
 
-        if let Err(err) = display.update(classifier, targets, top_k, rms, &custom_views, doa_view) {
+        if let Err(err) =
+            display.update(classifier, targets, top_k, rms, &custom_views, &source_views, doa_view)
+        {
             eprintln!("Display error: {}", err);
         }
         if let Err(err) = max7219.update_direction(doa_decision.output_deg) {
@@ -205,6 +247,7 @@ pub(crate) fn handle_active_frame_post(ctx: ActiveFramePostCtx<'_>) -> ActiveFra
             "",
             "",
         );
+        write_multi_source_log_if_enabled(multi_source_log, frame_timestamp_ms, rms, &[]);
         ActiveFramePostResult {
             inference_activity: false,
             frame_speech_priority: 0.0,

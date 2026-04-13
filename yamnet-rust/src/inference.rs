@@ -130,22 +130,8 @@ impl YamnetModel {
     pub fn has_embeddings(&self) -> bool {
         self.embedding_output_idx.is_some()
     }
-}
 
-impl InferenceBackend for YamnetModel {
-    fn backend_name(&self) -> &'static str {
-        "onnx"
-    }
-
-    fn has_embeddings(&self) -> bool {
-        self.embedding_output_idx.is_some()
-    }
-
-    fn describe_io(&self) -> String {
-        self.describe_io()
-    }
-
-    fn predict(&mut self, spectrogram: &[f32]) -> Result<&[f32]> {
+    pub fn predict(&mut self, spectrogram: &[f32]) -> Result<&[f32]> {
         self.predict_batch_scores(spectrogram, 1)
     }
 
@@ -249,6 +235,44 @@ impl InferenceBackend for YamnetModel {
             batch_size,
         )?;
         Ok(self.scores_buffer.as_slice())
+    }
+}
+
+impl InferenceBackend for YamnetModel {
+    fn backend_name(&self) -> &'static str {
+        "onnx"
+    }
+
+    fn has_embeddings(&self) -> bool {
+        YamnetModel::has_embeddings(self)
+    }
+
+    fn describe_io(&self) -> String {
+        YamnetModel::describe_io(self)
+    }
+
+    fn predict(&mut self, spectrogram: &[f32]) -> Result<&[f32]> {
+        YamnetModel::predict(self, spectrogram)
+    }
+
+    fn predict_with_embeddings(&mut self, spectrogram: &[f32]) -> Result<PredictionView<'_>> {
+        YamnetModel::predict_with_embeddings(self, spectrogram)
+    }
+
+    fn predict_batch_with_embeddings(
+        &mut self,
+        spectrogram_batch: &[f32],
+        batch_size: usize,
+    ) -> Result<BatchPredictionView<'_>> {
+        YamnetModel::predict_batch_with_embeddings(self, spectrogram_batch, batch_size)
+    }
+
+    fn predict_batch_scores(
+        &mut self,
+        spectrogram_batch: &[f32],
+        batch_size: usize,
+    ) -> Result<&[f32]> {
+        YamnetModel::predict_batch_scores(self, spectrogram_batch, batch_size)
     }
 }
 
