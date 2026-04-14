@@ -179,6 +179,18 @@ for path in \
 done
 echo
 
+echo "== Runtime Integrity =="
+if [[ -x "'"${REMOTE_ROOT}"'/tools/orangepi/verify_runtime_bundle_remote.sh" ]]; then
+  if "'"${REMOTE_ROOT}"'/tools/orangepi/verify_runtime_bundle_remote.sh"; then
+    echo "runtime_bundle_verifier=ok"
+  else
+    echo "runtime_bundle_verifier=failed"
+  fi
+else
+  echo "runtime_bundle_verifier=missing"
+fi
+echo
+
 if [[ -x "'"${REMOTE_RUNTIME_DIR}"'/target/release/yamnet-rust" ]]; then
   echo "== Input Devices =="
   cd "'"${REMOTE_RUNTIME_DIR}"'"

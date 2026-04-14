@@ -33,7 +33,6 @@ need() {
   }
 }
 
-scp_base=()
 ssh_base=()
 
 configure_ssh() {
@@ -44,16 +43,55 @@ configure_ssh() {
     -o StrictHostKeyChecking=accept-new
     "${TARGET_USER}@${TARGET_HOST}"
   )
-  scp_base=(
-    scp
-    -i "${SSH_KEY_PATH}"
-    -P "${TARGET_PORT}"
-    -o StrictHostKeyChecking=accept-new
-  )
 }
 
 remote() {
   "${ssh_base[@]}" "$@"
+}
+
+sha256_file() {
+  python3 - "$1" <<'PY'
+import hashlib
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+hasher = hashlib.sha256()
+with path.open("rb") as fh:
+    for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+        hasher.update(chunk)
+print(hasher.hexdigest())
+PY
+}
+
+remote_sha256() {
+  remote "python3 - '$1' <<'PY'
+import hashlib
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+hasher = hashlib.sha256()
+with path.open(\"rb\") as fh:
+    for chunk in iter(lambda: fh.read(1024 * 1024), b\"\"):
+        hasher.update(chunk)
+print(hasher.hexdigest())
+PY"
+}
+
+verify_remote_hash() {
+  local local_path="$1"
+  local remote_path="$2"
+  local label="$3"
+  local expected actual
+  expected="$(sha256_file "${local_path}")"
+  actual="$(remote_sha256 "${remote_path}")"
+  if [[ "${expected}" != "${actual}" ]]; then
+    echo "${label} hash mismatch after transfer: ${remote_path}" >&2
+    echo "  expected: ${expected}" >&2
+    echo "  actual:   ${actual}" >&2
+    exit 1
+  fi
 }
 
 while [[ $# -gt 0 ]]; do
@@ -83,16 +121,19 @@ while [[ $# -gt 0 ]]; do
 done
 
 need ssh
-need scp
+need tar
+need python3
 
 if [[ -z "${REMOTE_ROOT}" ]]; then
   REMOTE_ROOT="/home/${TARGET_USER}/yamnet"
 fi
 
 configure_ssh
+python3 "${REPO_ROOT}/tools/orangepi/check_orangepi_preflight.py" --mode service-install
 
 for path in \
   "${REPO_ROOT}/tools/orangepi/run_uma16_runtime.sh" \
+  "${REPO_ROOT}/tools/orangepi/verify_runtime_bundle_remote.sh" \
   "${REPO_ROOT}/tools/orangepi/yamnet-orangepi.service" \
   "${REPO_ROOT}/tools/orangepi/yamnet-orangepi.env"; do
   [[ -f "${path}" ]] || {
@@ -101,25 +142,46 @@ for path in \
   }
 done
 
-remote "mkdir -p ${REMOTE_ROOT}/tools/orangepi"
+stage_dir="$(mktemp -d)"
+trap 'rm -rf "${stage_dir}"' EXIT
+mkdir -p "${stage_dir}/tools/orangepi"
+cp "${REPO_ROOT}/tools/orangepi/run_uma16_runtime.sh" "${stage_dir}/tools/orangepi/run_uma16_runtime.sh"
+cp "${REPO_ROOT}/tools/orangepi/verify_runtime_bundle_remote.sh" "${stage_dir}/tools/orangepi/verify_runtime_bundle_remote.sh"
+cp "${REPO_ROOT}/tools/orangepi/yamnet-orangepi.service" "${stage_dir}/yamnet-orangepi.service"
+cp "${REPO_ROOT}/tools/orangepi/yamnet-orangepi.env" "${stage_dir}/yamnet-orangepi.env"
 
-"${scp_base[@]}" \
+remote "mkdir -p '${REMOTE_ROOT}/.install_stage' '${REMOTE_ROOT}/tools/orangepi'"
+tar -C "${stage_dir}" -cf - . | remote "tar -C '${REMOTE_ROOT}/.install_stage' -xf -"
+
+remote "cp '${REMOTE_ROOT}/.install_stage/tools/orangepi/run_uma16_runtime.sh' '${REMOTE_ROOT}/tools/orangepi/run_uma16_runtime.sh'"
+remote "cp '${REMOTE_ROOT}/.install_stage/tools/orangepi/verify_runtime_bundle_remote.sh' '${REMOTE_ROOT}/tools/orangepi/verify_runtime_bundle_remote.sh'"
+remote "cp '${REMOTE_ROOT}/.install_stage/yamnet-orangepi.service' '/tmp/${SERVICE_NAME}'"
+remote "cp '${REMOTE_ROOT}/.install_stage/yamnet-orangepi.env' '/tmp/yamnet-orangepi.env'"
+remote "chmod +x '${REMOTE_ROOT}/tools/orangepi/run_uma16_runtime.sh' '${REMOTE_ROOT}/tools/orangepi/verify_runtime_bundle_remote.sh'"
+
+verify_remote_hash \
   "${REPO_ROOT}/tools/orangepi/run_uma16_runtime.sh" \
-  "${TARGET_USER}@${TARGET_HOST}:${REMOTE_ROOT}/tools/orangepi/run_uma16_runtime.sh"
-
-"${scp_base[@]}" \
+  "${REMOTE_ROOT}/tools/orangepi/run_uma16_runtime.sh" \
+  "launcher"
+verify_remote_hash \
+  "${REPO_ROOT}/tools/orangepi/verify_runtime_bundle_remote.sh" \
+  "${REMOTE_ROOT}/tools/orangepi/verify_runtime_bundle_remote.sh" \
+  "remote verifier"
+verify_remote_hash \
   "${REPO_ROOT}/tools/orangepi/yamnet-orangepi.service" \
-  "${TARGET_USER}@${TARGET_HOST}:/tmp/${SERVICE_NAME}"
-
-"${scp_base[@]}" \
+  "/tmp/${SERVICE_NAME}" \
+  "service unit"
+verify_remote_hash \
   "${REPO_ROOT}/tools/orangepi/yamnet-orangepi.env" \
-  "${TARGET_USER}@${TARGET_HOST}:/tmp/yamnet-orangepi.env"
+  "/tmp/yamnet-orangepi.env" \
+  "env file"
 
-remote "chmod +x ${REMOTE_ROOT}/tools/orangepi/run_uma16_runtime.sh"
-
-remote "printf '%s\n' '${SUDO_PASSWORD}' | sudo -S -p '' install -m 0644 /tmp/${SERVICE_NAME} /etc/systemd/system/${SERVICE_NAME}"
-remote "printf '%s\n' '${SUDO_PASSWORD}' | sudo -S -p '' install -m 0644 /tmp/yamnet-orangepi.env /etc/default/yamnet-orangepi"
+remote "printf '%s\n' '${SUDO_PASSWORD}' | sudo -S -p '' systemd-analyze verify '/tmp/${SERVICE_NAME}'"
+remote "ENV_FILE='/tmp/yamnet-orangepi.env' SERVICE_FILE='/tmp/${SERVICE_NAME}' '${REMOTE_ROOT}/tools/orangepi/verify_runtime_bundle_remote.sh'"
+remote "printf '%s\n' '${SUDO_PASSWORD}' | sudo -S -p '' install -m 0644 '/tmp/${SERVICE_NAME}' '/etc/systemd/system/${SERVICE_NAME}'"
+remote "printf '%s\n' '${SUDO_PASSWORD}' | sudo -S -p '' install -m 0644 '/tmp/yamnet-orangepi.env' '/etc/default/yamnet-orangepi'"
 remote "printf '%s\n' '${SUDO_PASSWORD}' | sudo -S -p '' systemctl daemon-reload"
 remote "printf '%s\n' '${SUDO_PASSWORD}' | sudo -S -p '' systemctl enable ${SERVICE_NAME}"
 remote "printf '%s\n' '${SUDO_PASSWORD}' | sudo -S -p '' systemctl restart ${SERVICE_NAME}"
 remote "printf '%s\n' '${SUDO_PASSWORD}' | sudo -S -p '' systemctl --no-pager --full status ${SERVICE_NAME} | sed -n '1,40p'"
+remote "rm -rf '${REMOTE_ROOT}/.install_stage' '/tmp/${SERVICE_NAME}' '/tmp/yamnet-orangepi.env'"

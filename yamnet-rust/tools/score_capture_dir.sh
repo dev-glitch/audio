@@ -21,13 +21,14 @@ Optional:
   --spatial-channel-map CSV Channel map passed into replay runs
   --pattern GLOB            Filename glob to select manifests (default: *_manifest.json)
   --extra-args TOKEN        Extra runtime arg token appended to every run (repeat once per token)
+  --skip-build              Reuse the existing release binary instead of rebuilding
   --help                    Show this message
 
 Behavior:
   - If --known-angle is not provided, the script reads known_angle_deg from each
     manifest JSON when present.
-  - Each replay run writes its own score JSON, DoA CSV, recognition CSV, and
-    runtime log under the output directory.
+  - Each replay run writes its own score JSON, DoA CSV, recognition CSV,
+    multi-source JSONL, and runtime log under the output directory.
   - The script also writes summary.tsv and summary.json at the top level of the
     output directory.
 EOF
@@ -41,6 +42,7 @@ class_map="${CLASS_MAP:-${project_dir}/../yamnet_class_map.csv}"
 spatial_channel_map=""
 pattern="${PATTERN:-*_manifest.json}"
 extra_args=()
+build_enabled="on"
 
 while (($# > 0)); do
   case "$1" in
@@ -76,6 +78,10 @@ while (($# > 0)); do
       extra_args+=("${2:-}")
       shift 2
       ;;
+    --skip-build)
+      build_enabled="off"
+      shift
+      ;;
     --help|-h)
       usage
       exit 0
@@ -103,8 +109,11 @@ fi
 
 mkdir -p "${out_dir}"
 
-if [[ ! -x "${binary}" ]]; then
+if [[ "${build_enabled}" == "on" ]]; then
   cargo build --manifest-path "${project_dir}/Cargo.toml" --release
+elif [[ ! -x "${binary}" ]]; then
+  echo "Release binary not found and --skip-build was set: ${binary}" >&2
+  exit 2
 fi
 
 python_args=(
@@ -179,6 +188,7 @@ for manifest in manifests:
     score_file = run_dir / "score.json"
     doa_file = run_dir / "doa.csv"
     recognition_file = run_dir / "recognition.csv"
+    multi_source_file = run_dir / "multi_source.jsonl"
     runtime_log = run_dir / "runtime.log"
 
     known_angle = known_angle_override if known_angle_override != "" else None
@@ -264,6 +274,12 @@ for manifest in manifests:
         str(doa_file),
         "--recognition-log-file",
         str(recognition_file),
+        "--multi-source",
+        "on",
+        "--max-sources",
+        "3",
+        "--multi-source-log-file",
+        str(multi_source_file),
     ]
     if spatial_channel_map:
         cmd.extend(["--spatial-channel-map", spatial_channel_map])
@@ -294,6 +310,7 @@ for manifest in manifests:
             "score_file": str(score_file),
             "doa_file": str(doa_file),
             "recognition_file": str(recognition_file),
+            "multi_source_file": str(multi_source_file),
             "runtime_log": str(runtime_log),
             "known_angle_deg": float(known_angle),
             "spatial_channels": spatial_channels,
@@ -305,11 +322,11 @@ for manifest in manifests:
 summary_tsv = out_dir / "summary.tsv"
 with summary_tsv.open("w", encoding="utf-8") as handle:
     handle.write(
-        "run_id\tmanifest\tknown_angle_deg\tspatial_channels\texit_code\tstatus\tscore_file\tdoa_file\trecognition_file\truntime_log\n"
+        "run_id\tmanifest\tknown_angle_deg\tspatial_channels\texit_code\tstatus\tscore_file\tdoa_file\trecognition_file\tmulti_source_file\truntime_log\n"
     )
     for row in rows:
         handle.write(
-            "{run_id}\t{manifest}\t{known_angle_deg}\t{spatial_channels}\t{exit_code}\t{status}\t{score_file}\t{doa_file}\t{recognition_file}\t{runtime_log}\n".format(
+            "{run_id}\t{manifest}\t{known_angle_deg}\t{spatial_channels}\t{exit_code}\t{status}\t{score_file}\t{doa_file}\t{recognition_file}\t{multi_source_file}\t{runtime_log}\n".format(
                 run_id=row["run_id"],
                 manifest=row["manifest"],
                 known_angle_deg="" if row.get("known_angle_deg") is None else row["known_angle_deg"],
@@ -319,6 +336,7 @@ with summary_tsv.open("w", encoding="utf-8") as handle:
                 score_file=row["score_file"],
                 doa_file=row.get("doa_file", ""),
                 recognition_file=row.get("recognition_file", ""),
+                multi_source_file=row.get("multi_source_file", ""),
                 runtime_log=row.get("runtime_log", ""),
             )
         )

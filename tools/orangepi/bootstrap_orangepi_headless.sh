@@ -214,6 +214,8 @@ fi
 
 configure_ssh_arrays
 
+python3 "${REPO_ROOT}/tools/orangepi/check_orangepi_preflight.py" --mode bootstrap
+
 echo "target: ${TARGET_USER}@${TARGET_HOST}:${TARGET_PORT}"
 
 echo "installing ssh key"

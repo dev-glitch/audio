@@ -10,6 +10,7 @@ Group=audio
 SupplementaryGroups=users
 WorkingDirectory=/home/orangepi/yamnet/yamnet-rust
 EnvironmentFile=-/etc/default/yamnet-orangepi
+ExecStartPre=/home/orangepi/yamnet/tools/orangepi/verify_runtime_bundle_remote.sh
 ExecStart=/home/orangepi/yamnet/tools/orangepi/run_uma16_runtime.sh
 Restart=always
 RestartSec=2

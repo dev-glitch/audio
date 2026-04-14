@@ -249,6 +249,17 @@ bash yamnet-rust/tools/replay_score_report.sh \
 
 This report is the aggregate scorer: it ranks all scored runs by primary angle error first, then by tail error, jitter, stale rate, and accepted-rate tie-breakers, and it summarizes common reject reasons from the DoA CSV files.
 
+### Summarize runtime logs for retained-source quality
+```bash
+python3 tools/orangepi/summarize_runtime_logs.py \
+  --scores-dir /tmp/capture_scores \
+  --require-multi-source-log \
+  --report-json /tmp/capture_report/runtime_log_report.json \
+  --report-text /tmp/capture_report/runtime_log_report.txt
+```
+
+This report summarizes retained-source counts, churn, DoA status ratios, and silence-dominant custom-head activations from recognition CSV + DoA CSV + multi-source JSONL outputs.
+
 ### Estimate a spatial calibration artifact from a captured session
 ```bash
 cd yamnet-rust && cargo run --release --bin spatial_calibrate_capture -- \
@@ -457,14 +468,17 @@ Helper scripts:
 - `yamnet-rust/tools/compare_speed_pass_json.py`: compares `speed_pass --summary-json` artifacts and emits JSON/text reports suitable for regression gating.
 - `yamnet-rust/tools/doa_fixed_source_check.sh`: runs `uma16` vs `uma16-mirrored` fixed-source captures and recommends a preset/offset from the DoA CSV logs.
 - `yamnet-rust/tools/replay_score_sweep.sh`: sweeps a compact DoA tuning matrix over a replay capture and writes per-run score JSON plus summaries.
-- `yamnet-rust/tools/score_capture_dir.sh`: batch-scores a directory of replay manifests, using each manifest's `known_angle_deg` and `spatial_channels` when present.
+- `yamnet-rust/tools/score_capture_dir.sh`: batch-scores a directory of replay manifests, using each manifest's `known_angle_deg` and `spatial_channels` when present, rebuilding the current release binary by default, and writing per-run `multi_source.jsonl` alongside the legacy CSV outputs.
 - `yamnet-rust/tools/replay_score_report.sh`: aggregates a scored directory into ranked best/worst runs plus reject-reason summaries from the DoA CSV logs.
 - `yamnet-rust/tools/simulated_speed_pass.sh`: offline speed-pass matrix with synthetic delay scenarios and per-run JSON summaries under `LOG_DIR`.
 - `yamnet-rust/src/bin/onnx_inference_bench.rs`: offline single-vs-batched ONNX benchmark harness with optional summary JSON.
 - `yamnet-rust/src/bin/spatial_path_bench.rs`: offline spatial-path harness for copy/transpose/calibration/beam work, optionally including ONNX inference.
 - `yamnet-rust/tools/run_anywhere.sh`: run the release binary from any working directory with sane defaults.
 - `tools/orangepi/check_orangepi_defaults.py`: validates that Orange Pi launcher/env/bootstrap defaults stay aligned with the checked CLI/runtime contract.
-- `tools/orangepi/run_known_angle_capture_roundtrip.sh`: runs a full Mac-to-Pi UMA-16 known-angle loop: channel-helper preflight, guided capture session, artifact pullback, local replay scoring, and aggregate reporting.
+- `tools/orangepi/check_orangepi_preflight.py`: validates required local files plus launcher/env/live-view/service alignment before a bootstrap or deploy step touches the board.
+- `tools/orangepi/summarize_runtime_logs.py`: summarizes recognition CSV + DoA CSV + multi-source JSONL into JSON/text reports for offline review.
+- `tools/orangepi/validate_orangepi_offline.sh`: one-command non-hardware gate for fmt/test/clippy, Orange Pi preflight/default checks, replay scoring, and runtime-log reporting.
+- `tools/orangepi/run_known_angle_capture_roundtrip.sh`: runs a full Mac-to-Pi UMA-16 known-angle loop: channel-helper preflight, guided capture session, artifact pullback, local replay scoring, aggregate reporting, and runtime-log summaries.
 - `yamnet-rust/docs/orangepi_validation.md`: reproducible validation checklist and test matrix.
 
 ## Current Heads in `yamnet-rust/models/`
@@ -586,6 +600,7 @@ ssh -i ~/.ssh/id_ed25519_orangepi orangepi@192.168.77.2
 
 - Runtime service on the deployed board:
 ```bash
+python3 tools/orangepi/check_orangepi_preflight.py --mode service-install
 ./tools/orangepi/install_runtime_service.sh
 ssh -i ~/.ssh/id_ed25519_orangepi orangepi@192.168.77.2 'sudo journalctl -u yamnet-orangepi.service -f'
 ```
@@ -599,7 +614,13 @@ bash tools/orangepi/run_known_angle_capture_roundtrip.sh \
   --angles 0,15,30,45,60,75,90 \
   --labels voice_000,voice_015,voice_030,voice_045,voice_060,voice_075,voice_090
 ```
-  - This script can run the channel-map helper preflight on the Pi, launch the helper-guided known-angle capture session over SSH, pull artifacts back locally, then run `score_capture_dir.sh` and `replay_score_report.sh` automatically unless you pass `--skip-local-score` or `--skip-local-report`.
+  - This script can run the channel-map helper preflight on the Pi, launch the helper-guided known-angle capture session over SSH, pull artifacts back locally, then run `score_capture_dir.sh`, `replay_score_report.sh`, and `tools/orangepi/summarize_runtime_logs.py` automatically unless you pass `--skip-local-score` or `--skip-local-report`.
+
+- Pre-hardware Orange Pi validation from the Mac:
+```bash
+bash tools/orangepi/validate_orangepi_offline.sh
+```
+  - This runs the non-hardware gate end-to-end, including replay scoring against the committed known-angle captures and a retained-source quality report.
 
 - Build on-device when possible:
 ```bash

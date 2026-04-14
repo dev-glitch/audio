@@ -708,6 +708,11 @@ if [[ "${local_report_enabled}" == "on" ]]; then
   bash "${repo_root}/yamnet-rust/tools/replay_score_report.sh" \
     --scores "${local_scores_dir}" \
     --out-dir "${local_report_dir}"
+  python3 "${repo_root}/tools/orangepi/summarize_runtime_logs.py" \
+    --scores-dir "${local_scores_dir}" \
+    --require-multi-source-log \
+    --report-json "${local_report_dir}/runtime_log_report.json" \
+    --report-text "${local_report_dir}/runtime_log_report.txt"
 fi
 
 echo
@@ -720,6 +725,8 @@ if [[ "${pull_enabled}" == "on" ]]; then
   echo "  bash yamnet-rust/tools/score_capture_dir.sh --captures ${local_captures_dir} --out-dir ${local_scores_dir} --model ${local_model} --class-map ${local_class_map} --spatial-channel-map ${spatial_map_csv}"
   echo "Manual aggregate diagnostics:"
   echo "  bash yamnet-rust/tools/replay_score_report.sh --scores ${local_scores_dir} --out-dir ${local_report_dir}"
+  echo "Manual runtime-log report:"
+  echo "  python3 tools/orangepi/summarize_runtime_logs.py --scores-dir ${local_scores_dir} --require-multi-source-log --report-json ${local_report_dir}/runtime_log_report.json --report-text ${local_report_dir}/runtime_log_report.txt"
   echo
 fi
 echo "If you want the final channel map artifact only:"

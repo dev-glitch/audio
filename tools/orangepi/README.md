@@ -41,28 +41,46 @@ current board state, active warnings, and field-validation notes.
   - reuses the selected board image as the Linux runtime/sysroot reference
   - avoids any package downloads on the Orange Pi itself
 - `deploy_direct_link_bundle.sh`
-  - copies the host-built binaries and required model assets over SSH
+  - stages the host-built binaries and required model assets over tar-over-SSH
+  - verifies remote SHA-256 hashes before accepting the copy
   - targets the isolated direct link at `orangepi@192.168.77.2`
 - `verify_orangepi_runtime.sh`
   - verifies the board image, USB-audio support, UMA presence, ALSA state, and runtime bundle over SSH
+  - now also reports the result of the remote runtime-bundle verifier
 - `install_runtime_service.sh`
-  - installs the `yamnet-orangepi.service` unit, env file, and UMA launcher on the board
+  - stages the launcher, service, env, and remote verifier over tar-over-SSH
+  - verifies staged hashes, runs `systemd-analyze verify`, and installs only after the verifier passes
 - `run_uma16_runtime.sh`
   - launches the runtime with the tuned UMA defaults discovered during bring-up
   - enables Orange Pi multi-source mode by default and writes the structured JSONL side log
+- `verify_runtime_bundle_remote.sh`
+  - board-local integrity check for launcher shebangs, ELF headers, env/service headers, and key runtime assets
+  - used both during service install and via `ExecStartPre=` on later restarts
+- `check_orangepi_preflight.py`
+  - verifies required local files exist for runtime/bootstrap/deploy/install workflows
+  - checks launcher/env/live-view/service path alignment before the board is touched
 - `run_known_angle_capture_roundtrip.sh`
   - runs `channel_corr_helper` mapping preflight over SSH when a spatial map is not already supplied
   - launches the helper-guided known-angle capture session on the Orange Pi
   - pulls manifests and helper artifacts back to the Mac
-  - runs local replay scoring and aggregate diagnostics by default
+  - runs local replay scoring, aggregate diagnostics, and runtime-log summaries by default
 - `live_recognition_doa_view.py`
   - merges `/tmp/yamnet-orangepi-recognition.csv`, `/tmp/yamnet-orangepi-doa.csv`, and `/tmp/yamnet-orangepi-multi-source.jsonl` by timestamp
   - prints one live stream with label + primary DoA + retained multi-source arrows/labels + confidence + decision reason
 - `live_recognition_doa_view.sh`
   - SSH wrapper that runs `live_recognition_doa_view.py` on the Orange Pi from one local terminal
   - can point at an alternate multi-source JSONL path with `--multi-source-jsonl`
+- `runtime_log_utils.py`
+  - shared parser/formatting helpers used by the live viewer and the offline runtime-log reporter
+- `summarize_runtime_logs.py`
+  - summarizes recognition CSV + DoA CSV + multi-source JSONL into JSON/text reports
+  - reports source-count distribution, churn, DoA status ratios, and silence-dominant custom-head activations
+- `validate_orangepi_offline.sh`
+  - runs the non-hardware validation wall from one command
+  - executes fmt/test/clippy, defaults/preflight checks, Python tests, shell syntax checks, replay scoring, and runtime-log reporting
 - `yamnet-orangepi.service`
   - systemd unit for auto-starting the runtime at boot
+  - now runs `verify_runtime_bundle_remote.sh` in `ExecStartPre=`
 - `yamnet-orangepi.env`
   - board-tuned service defaults, including the stable SSH login reminder, DoA CSV log path, and multi-source JSONL log path
 - `bootstrap_orangepi_headless.sh`
@@ -80,10 +98,12 @@ current board state, active warnings, and field-validation notes.
 3. `./tools/orangepi/setup_mac_direct_eth.sh`
 4. Insert the card into the Orange Pi, connect Ethernet, power the board, and wait 1-2 minutes.
 5. `IMAGE_PATH=/tmp/armbian-opi5pro/orangepi5pro_armbian_vendor_minimal.img ./tools/orangepi/build_cross_linux_arm64.sh`
-6. `./tools/orangepi/deploy_direct_link_bundle.sh`
-7. `./tools/orangepi/install_runtime_service.sh`
-8. `./tools/orangepi/verify_orangepi_runtime.sh`
-9. Run the live UMA-16 command over SSH after the board is reachable at `192.168.77.2`.
+6. `python3 tools/orangepi/check_orangepi_preflight.py --mode runtime`
+7. `bash tools/orangepi/validate_orangepi_offline.sh --skip-replay`
+8. `./tools/orangepi/deploy_direct_link_bundle.sh`
+9. `./tools/orangepi/install_runtime_service.sh`
+10. `./tools/orangepi/verify_orangepi_runtime.sh`
+11. Run the live UMA-16 command over SSH after the board is reachable at `192.168.77.2`.
 
 This workflow keeps the Mac on its normal Wi-Fi path and uses the USB Ethernet adapter only for the local `192.168.77.0/24` link.
 
@@ -102,8 +122,24 @@ By default this script:
 - pulls the artifacts into `artifacts/orangepi_known_angle_roundtrip/<run_id>/`
 - runs `yamnet-rust/tools/score_capture_dir.sh`
 - runs `yamnet-rust/tools/replay_score_report.sh`
+- runs `tools/orangepi/summarize_runtime_logs.py`
 
 Use `--skip-local-score`, `--skip-local-report`, or `--no-pull` if you only want raw remote captures.
+
+## Pre-Hardware Offline Gate
+
+Before the next board session, run:
+
+```bash
+bash tools/orangepi/validate_orangepi_offline.sh
+```
+
+This command:
+- runs `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets --all-features -D warnings`
+- runs the Orange Pi defaults and preflight checks
+- runs the host-side Python/unit-test and shell-syntax surfaces
+- replays the committed known-angle captures with the current release binary
+- writes a runtime-log report summarizing retained source counts and silence-dominant custom-head activations
 
 For UMA-16 replay scoring, keep the resolved `--spatial-channel-map` from the helper artifact in the loop. The roundtrip script threads it into local scoring automatically after channel-map preflight.
 

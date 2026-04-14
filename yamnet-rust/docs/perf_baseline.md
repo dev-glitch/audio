@@ -17,6 +17,24 @@ Offline synthetic speed pass (single scenario):
 - `tools/benchmark_modes.sh` can turn those JSON summaries into a gate when `PERF_BASELINE_DIR` is set.
 - `tools/compare_speed_pass_json.py` emits both a JSON report and a human-readable summary.
 
+## 2026-04-13 Host Baseline (MacBook Air M4)
+
+Commands run from the repo root:
+- `cargo run --manifest-path yamnet-rust/Cargo.toml --release --bin speed_pass -- --model yamnet_with_embeddings.onnx --hop-sec 0.48 --seconds 5 --warmup-frames 2 --batch-size 3 --summary-json /tmp/yamnet_speed_pass_summary.json`
+- `cargo run --manifest-path yamnet-rust/Cargo.toml --release --bin onnx_inference_bench -- --model yamnet_with_embeddings.onnx --iterations 12 --warmup-iterations 2 --batch-size 3 --summary-json /tmp/yamnet_onnx_inference_bench.json`
+- `cargo run --manifest-path yamnet-rust/Cargo.toml --release --bin spatial_path_bench -- --mode spatial-batch --model yamnet_with_embeddings.onnx --iterations 12 --warmup 2 --summary-json /tmp/yamnet_spatial_path_bench.json`
+
+Observed results:
+- `speed_pass`: stage mean `6.40 ms`, p95 `29.25 ms`, deadline misses `0/11`, utilization `~1.3%` of the `480 ms` hop budget
+- `onnx_inference_bench`: batched ONNX `2201 us/frame` vs single-call `2963 us/frame` (`~1.35x` speedup, `454 fps` vs `338 fps`)
+- `spatial_path_bench`: total mean `8.51 ms`, beam mean `4.03 ms`, inference mean `4.01 ms`, transpose mean `0.36 ms`
+
+Current recommendation:
+- Keep ONNX as the primary backend.
+- Prefer batched ONNX for the multi-beam path; host data shows a clear win with no sign of deadline pressure.
+- Treat the current `0.48 s` hop budget as comfortable on host hardware; there is no offline evidence that spatial hot-path optimization is urgent before the next Orange Pi session.
+- When invoking `spatial_path_bench` from the repo root with `--manifest-path`, pass `--model yamnet_with_embeddings.onnx` explicitly so the model path resolves correctly.
+
 ## Baseline Capture Template
 
 Date:
