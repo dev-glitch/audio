@@ -131,8 +131,7 @@ struct SpeedPassTimings {
     stage: TimingStats,
 }
 
-fn build_report(
-    args: &Args,
+struct BuildReportInputs {
     hop_sec: f32,
     measured_frames: usize,
     total_frames: usize,
@@ -142,7 +141,20 @@ fn build_report(
     fft_stats: TimingStats,
     inf_stats: TimingStats,
     stage_stats: TimingStats,
-) -> SpeedPassReport {
+}
+
+fn build_report(args: &Args, inputs: BuildReportInputs) -> SpeedPassReport {
+    let BuildReportInputs {
+        hop_sec,
+        measured_frames,
+        total_frames,
+        elapsed,
+        deadline_misses,
+        max_lateness,
+        fft_stats,
+        inf_stats,
+        stage_stats,
+    } = inputs;
     let budget_ms = hop_sec * 1000.0;
     let deadline_miss_pct = if measured_frames == 0 {
         0.0
@@ -316,15 +328,17 @@ fn main() -> anyhow::Result<()> {
     });
     let report = build_report(
         &args,
-        hop_sec,
-        measured_frames,
-        total_frames,
-        elapsed,
-        deadline_misses,
-        max_lateness,
-        fft_stats,
-        inf_stats,
-        stage_stats,
+        BuildReportInputs {
+            hop_sec,
+            measured_frames,
+            total_frames,
+            elapsed,
+            deadline_misses,
+            max_lateness,
+            fft_stats,
+            inf_stats,
+            stage_stats,
+        },
     );
 
     println!(
@@ -379,7 +393,7 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_report, summarize_ms, TimingStats};
+    use super::{build_report, summarize_ms, BuildReportInputs, TimingStats};
     use std::fs;
     use std::time::Duration;
 
@@ -415,32 +429,34 @@ mod tests {
         };
         let report = build_report(
             &args,
-            0.48,
-            8,
-            12,
-            Duration::from_secs_f32(13.0),
-            2,
-            Duration::from_millis(7),
-            TimingStats {
-                mean_ms: 1.0,
-                p50_ms: 1.0,
-                p95_ms: 1.0,
-                p99_ms: 1.0,
-                max_ms: 1.0,
-            },
-            TimingStats {
-                mean_ms: 2.0,
-                p50_ms: 2.0,
-                p95_ms: 2.0,
-                p99_ms: 2.0,
-                max_ms: 2.0,
-            },
-            TimingStats {
-                mean_ms: 3.0,
-                p50_ms: 3.0,
-                p95_ms: 3.0,
-                p99_ms: 3.0,
-                max_ms: 3.0,
+            BuildReportInputs {
+                hop_sec: 0.48,
+                measured_frames: 8,
+                total_frames: 12,
+                elapsed: Duration::from_secs_f32(13.0),
+                deadline_misses: 2,
+                max_lateness: Duration::from_millis(7),
+                fft_stats: TimingStats {
+                    mean_ms: 1.0,
+                    p50_ms: 1.0,
+                    p95_ms: 1.0,
+                    p99_ms: 1.0,
+                    max_ms: 1.0,
+                },
+                inf_stats: TimingStats {
+                    mean_ms: 2.0,
+                    p50_ms: 2.0,
+                    p95_ms: 2.0,
+                    p99_ms: 2.0,
+                    max_ms: 2.0,
+                },
+                stage_stats: TimingStats {
+                    mean_ms: 3.0,
+                    p50_ms: 3.0,
+                    p95_ms: 3.0,
+                    p99_ms: 3.0,
+                    max_ms: 3.0,
+                },
             },
         );
 

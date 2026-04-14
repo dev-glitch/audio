@@ -521,11 +521,7 @@ impl SpatialFilterScaffold {
             }
 
             for (candidate, beam_count) in selected_candidates.iter().zip(per_cluster.iter()) {
-                let span = if *beam_count > 1 {
-                    cluster_span
-                } else {
-                    0.0
-                };
+                let span = if *beam_count > 1 { cluster_span } else { 0.0 };
                 push_beam_cluster_angles(
                     &mut self.steer_angles_deg,
                     candidate.angle_deg,
@@ -1041,8 +1037,9 @@ fn estimate_doa_with_band_voting(
     let mut voted = full_band.clone();
     voted.raw_deg = voted_angle;
     voted.geometry_deg = voted_angle;
-    voted.confidence =
-        (full_band.confidence * (0.65 + 0.20 * agreement_term + 0.15 * support_term)).clamp(0.0, 1.0);
+    voted.confidence = (full_band.confidence
+        * (0.65 + 0.20 * agreement_term + 0.15 * support_term))
+        .clamp(0.0, 1.0);
     if let Some(primary) = voted.candidates.first_mut() {
         primary.angle_deg = voted_angle;
         primary.geometry_deg = voted_angle;
@@ -1126,7 +1123,9 @@ fn estimate_doa_from_lags(
     DoaSearchResult {
         angle_deg: best_angle,
         best_err,
-        second_err: second.map(|candidate| candidate.err).unwrap_or(f32::INFINITY),
+        second_err: second
+            .map(|candidate| candidate.err)
+            .unwrap_or(f32::INFINITY),
         distinct_candidates,
     }
 }
@@ -1152,7 +1151,11 @@ fn insert_distinct_search_candidate(
         out.push(SearchCandidate { angle_deg, err });
     }
 
-    out.sort_by(|a, b| a.err.partial_cmp(&b.err).unwrap_or(std::cmp::Ordering::Equal));
+    out.sort_by(|a, b| {
+        a.err
+            .partial_cmp(&b.err)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     if out.len() > 4 {
         out.truncate(4);
     }
@@ -1272,10 +1275,9 @@ fn retain_distinct_refined_candidates(
         if !candidate.angle_deg.is_finite() || !candidate.best_err.is_finite() {
             continue;
         }
-        if out
-            .iter()
-            .any(|kept: &RefinedDoaCandidate| angle_distance_deg(kept.angle_deg, candidate.angle_deg) < min_sep_deg)
-        {
+        if out.iter().any(|kept: &RefinedDoaCandidate| {
+            angle_distance_deg(kept.angle_deg, candidate.angle_deg) < min_sep_deg
+        }) {
             continue;
         }
         out.push(*candidate);
@@ -1849,8 +1851,8 @@ mod tests {
         build_angle_grid_deg, build_angle_grid_deg_for_sector, build_ranked_doa_candidates,
         default_geometry, estimate_doa_from_lags, estimate_doa_two_stage, linear2_geometry,
         normalize_angle_deg, sample_linear, uma16_geometry, uma16_geometry_mirrored, DoaSector,
-        GccPhatWorkspace, PairLag, RefinedDoaCandidate, SpatialDoaConfig,
-        SpatialFilterScaffold, TdoaLagMode,
+        GccPhatWorkspace, PairLag, RefinedDoaCandidate, SpatialDoaConfig, SpatialFilterScaffold,
+        TdoaLagMode,
     };
     use smallvec::smallvec;
 
@@ -2146,9 +2148,9 @@ mod tests {
 
         for (idx, pos) in mic_positions.iter().enumerate() {
             let delay_sec = -(pos.x_m * dir_x + pos.y_m * dir_y) / sound_speed;
-            for n in 0..len {
+            for (n, sample) in channels[idx].iter_mut().enumerate().take(len) {
                 let t = n as f32 / fs - delay_sec;
-                channels[idx][n] = (2.0 * std::f32::consts::PI * freq_hz * t).sin();
+                *sample = (2.0 * std::f32::consts::PI * freq_hz * t).sin();
             }
         }
 

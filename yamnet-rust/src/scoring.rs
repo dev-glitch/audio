@@ -94,7 +94,10 @@ impl DoaReplayScorer {
             DoaDecisionStatus::Stale => self.stale_frames += 1,
             DoaDecisionStatus::Suppressed => self.suppressed_frames += 1,
         }
-        *self.reason_counts.entry(decision.reason.csv_name().to_string()).or_default() += 1;
+        *self
+            .reason_counts
+            .entry(decision.reason.csv_name().to_string())
+            .or_default() += 1;
 
         if speech_priority >= SPEECH_ONSET_ENTER {
             self.speech_like_frames += 1;

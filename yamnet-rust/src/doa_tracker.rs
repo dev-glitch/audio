@@ -479,6 +479,7 @@ mod tests {
     use smallvec::SmallVec;
     use yamnet_rust::spatial::{DoaCandidate, DoaEstimate};
 
+    #[allow(clippy::too_many_arguments)]
     fn estimate(
         raw_deg: f32,
         geometry_deg: f32,
@@ -767,7 +768,16 @@ mod tests {
     fn doa_tracker_accepts_weak_confidence_when_beam_support_is_strong() {
         let mut tracker = DoaTracker::new(0.0, 2);
         let decision = tracker.update(
-            Some(estimate(24.0, 24.0, Some(66.0), 0.00003, 0.26, 0.18, 0.44, 8)),
+            Some(estimate(
+                24.0,
+                24.0,
+                Some(66.0),
+                0.00003,
+                0.26,
+                0.18,
+                0.44,
+                8,
+            )),
             0.1,
             0.01,
             0.00002,

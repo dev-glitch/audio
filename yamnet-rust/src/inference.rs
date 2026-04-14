@@ -20,6 +20,23 @@ pub struct BatchPredictionView<'a> {
 
 impl<'a> BatchPredictionView<'a> {
     #[inline]
+    pub fn new(
+        batch_size: usize,
+        score_stride: usize,
+        embedding_stride: usize,
+        scores: &'a [f32],
+        embeddings: Option<&'a [f32]>,
+    ) -> Self {
+        Self {
+            batch_size,
+            score_stride,
+            embedding_stride,
+            scores,
+            embeddings,
+        }
+    }
+
+    #[inline]
     pub fn len(&self) -> usize {
         self.batch_size
     }
@@ -194,13 +211,13 @@ impl YamnetModel {
             None
         };
 
-        Ok(BatchPredictionView {
+        Ok(BatchPredictionView::new(
             batch_size,
-            score_stride: SCORES_LEN,
-            embedding_stride: EMBEDDING_LEN,
-            scores: self.scores_buffer.as_slice(),
+            SCORES_LEN,
+            EMBEDDING_LEN,
+            self.scores_buffer.as_slice(),
             embeddings,
-        })
+        ))
     }
 
     pub fn predict_batch_scores(
@@ -371,13 +388,7 @@ mod tests {
     fn batch_prediction_view_indexes_rows() {
         let scores = vec![0.1f32, 0.2, 0.3, 0.4];
         let embeddings = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
-        let view = BatchPredictionView {
-            batch_size: 2,
-            score_stride: 2,
-            embedding_stride: 3,
-            scores: &scores,
-            embeddings: Some(&embeddings),
-        };
+        let view = BatchPredictionView::new(2, 2, 3, &scores, Some(&embeddings));
 
         assert_eq!(view.len(), 2);
         assert!(!view.is_empty());

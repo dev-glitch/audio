@@ -252,7 +252,9 @@ mod tests {
 
     #[test]
     fn human_vocalization_name_filter_rejects_non_human_collisions() {
-        assert!(!is_human_vocalization_name("Bird vocalization, bird call, bird song"));
+        assert!(!is_human_vocalization_name(
+            "Bird vocalization, bird call, bird song"
+        ));
         assert!(!is_human_vocalization_name("Whale vocalization"));
         assert!(!is_human_vocalization_name("Vocal music"));
         assert!(!is_human_vocalization_name("Train whistle"));

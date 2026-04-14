@@ -443,10 +443,9 @@ fn retain_distinct_estimate_candidates(
 ) -> SmallVec<[DoaCandidate; 4]> {
     let mut out = SmallVec::new();
     for candidate in candidates {
-        if out
-            .iter()
-            .any(|kept: &DoaCandidate| angle_distance_deg(kept.angle_deg, candidate.angle_deg) < min_sep_deg)
-        {
+        if out.iter().any(|kept: &DoaCandidate| {
+            angle_distance_deg(kept.angle_deg, candidate.angle_deg) < min_sep_deg
+        }) {
             continue;
         }
         out.push(*candidate);
@@ -457,19 +456,21 @@ fn retain_distinct_estimate_candidates(
     out
 }
 
+type BeamLabelScore = (String, f32);
+
 fn best_label_near_candidate(
     angle_deg: f32,
     evidence: &[BeamDirectionEvidence],
-) -> (Option<(String, f32)>, Option<(String, f32)>) {
+) -> (Option<BeamLabelScore>, Option<BeamLabelScore>) {
     const LABEL_SUPPORT_RADIUS_DEG: f32 = 24.0;
 
-    let mut best_custom: Option<(String, f32)> = None;
-    let mut best_human: Option<(String, f32)> = None;
+    let mut best_custom: Option<BeamLabelScore> = None;
+    let mut best_human: Option<BeamLabelScore> = None;
 
     for beam in evidence {
-        let proximity =
-            (1.0 - angle_distance_deg(beam.steer_deg, angle_deg) / LABEL_SUPPORT_RADIUS_DEG)
-                .clamp(0.0, 1.0);
+        let proximity = (1.0
+            - angle_distance_deg(beam.steer_deg, angle_deg) / LABEL_SUPPORT_RADIUS_DEG)
+            .clamp(0.0, 1.0);
         if proximity <= 0.0 {
             continue;
         }
@@ -525,9 +526,9 @@ pub(crate) fn refine_doa_with_beam_evidence(
         candidate.beam_score = support;
         if support > 0.15 {
             let center_weight = candidate.confidence.max(0.08) * (0.9 - 0.5 * support);
-            candidate.angle_deg = blend_direction_angles(candidate.geometry_deg, mean_deg, center_weight);
-            candidate.confidence =
-                (candidate.confidence * (0.88 + 0.22 * support)).clamp(0.0, 1.0);
+            candidate.angle_deg =
+                blend_direction_angles(candidate.geometry_deg, mean_deg, center_weight);
+            candidate.confidence = (candidate.confidence * (0.88 + 0.22 * support)).clamp(0.0, 1.0);
         }
     }
 
@@ -540,7 +541,10 @@ pub(crate) fn refine_doa_with_beam_evidence(
         estimate.beam_score = primary.beam_score;
         estimate.best_err = primary.best_err;
         estimate.valid_pairs = primary.valid_pairs;
-        estimate.secondary_deg = estimate.candidates.get(1).map(|candidate| candidate.angle_deg);
+        estimate.secondary_deg = estimate
+            .candidates
+            .get(1)
+            .map(|candidate| candidate.angle_deg);
         estimate.second_err = estimate
             .candidates
             .get(1)
@@ -813,8 +817,14 @@ mod tests {
 
         assert_eq!(candidates.len(), 2);
         assert_eq!(candidates[0].label, "rescue_combined");
-        assert_eq!(candidates[0].source_type, MultiSourceLabelType::ActiveCustom);
-        assert_eq!(candidates[0].custom_label.as_deref(), Some("rescue_combined"));
+        assert_eq!(
+            candidates[0].source_type,
+            MultiSourceLabelType::ActiveCustom
+        );
+        assert_eq!(
+            candidates[0].custom_label.as_deref(),
+            Some("rescue_combined")
+        );
         assert_eq!(candidates[1].label, "Whispering");
         assert_eq!(candidates[1].source_type, MultiSourceLabelType::Human);
     }
@@ -830,13 +840,15 @@ mod tests {
             ..Default::default()
         }];
 
-        let candidates =
-            build_multi_source_candidates(Some(&estimate), &evidence, &[], &[], 3);
+        let candidates = build_multi_source_candidates(Some(&estimate), &evidence, &[], &[], 3);
 
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].label, "Crying, sobbing");
         assert_eq!(candidates[0].source_type, MultiSourceLabelType::Human);
-        assert_eq!(candidates[0].human_label.as_deref(), Some("Crying, sobbing"));
+        assert_eq!(
+            candidates[0].human_label.as_deref(),
+            Some("Crying, sobbing")
+        );
     }
 
     #[test]
@@ -852,8 +864,7 @@ mod tests {
             ..Default::default()
         }];
 
-        let candidates =
-            build_multi_source_candidates(Some(&estimate), &evidence, &[], &[], 3);
+        let candidates = build_multi_source_candidates(Some(&estimate), &evidence, &[], &[], 3);
         assert!(candidates.is_empty());
     }
 }

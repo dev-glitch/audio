@@ -34,8 +34,7 @@ use crate::frame_paths::{run_mono_path, run_spatial_path, MonoPathCtx, SpatialPa
 use crate::frame_post::{handle_active_frame_post, ActiveFramePostCtx};
 use crate::logging::{
     write_multi_source_log_if_enabled, write_recognition_log_if_enabled, DoaLogWriter,
-    MultiSourceLogWriter,
-    RecognitionFrameReason, RecognitionFrameStatus, RecognitionLogWriter,
+    MultiSourceLogWriter, RecognitionFrameReason, RecognitionFrameStatus, RecognitionLogWriter,
 };
 use crate::runtime::{maybe_simulate_delay, InferenceRuntimeState, ModelRuntime};
 use crate::scoring::DoaReplayScorer;
@@ -48,6 +47,8 @@ use std::sync::{
     Arc,
 };
 use std::time::{Duration, Instant};
+#[cfg(feature = "rknn")]
+use yamnet_rust::rknn_runtime::RKNNRuntime;
 use yamnet_rust::{
     audio_capture::{AudioCapture, ChannelMode},
     capture_dump::{CaptureRecorder, IncidentCaptureManager, ReplayCapture},
@@ -55,7 +56,7 @@ use yamnet_rust::{
     custom_head::CustomHead,
     display::Display,
     feature_extraction::FeatureExtractor,
-    inference::{YamnetModel, InferenceBackend},
+    inference::{InferenceBackend, YamnetModel},
     latency::{LatencyDebug, LatencyRecordInput},
     max7219::{Max7219Config, Max7219Scaffold},
     pipeline::Pipeline,
@@ -558,7 +559,10 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         None => None,
     };
     let mut multi_source_enabled = matches!(args.multi_source, ToggleArg::On) && spatial_enabled;
-    if matches!(args.multi_source, ToggleArg::On) && !spatial_enabled && args.multi_source_log_file.is_some() {
+    if matches!(args.multi_source, ToggleArg::On)
+        && !spatial_enabled
+        && args.multi_source_log_file.is_some()
+    {
         eprintln!("⚠ --multi-source-log-file ignored because spatial processing is disabled.");
     }
     if multi_source_enabled && !matches!(&model, ModelRuntime::Onnx(_)) {
@@ -1440,7 +1444,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 }
             }
 
-            if rms < min_rms && frame_counter % 20 == 0 {
+            if rms < min_rms && frame_counter.is_multiple_of(20) {
                 // Throttle: print roughly once every ~20 loops when skipping inference.
                 eprintln!(
                     "Audio RMS {:.5} below --min-rms {:.5}; skipping inference",

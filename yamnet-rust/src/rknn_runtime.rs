@@ -1,10 +1,10 @@
 //! RKNN NPU Runtime for Orange Pi 5 Pro
 //! FFI bindings to RKNN Toolkit2 C API for hardware-accelerated inference.
 
+use crate::inference::{BatchPredictionView, InferenceBackend, PredictionView};
 use anyhow::{Context, Result};
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::path::Path;
-use crate::inference::{InferenceBackend, PredictionView, BatchPredictionView};
 
 #[link(name = "rknnrt")]
 extern "C" {
@@ -246,7 +246,7 @@ impl RKNNRuntime {
         if byte_len == 0 {
             anyhow::bail!("RKNN output buffer has zero bytes");
         }
-        if byte_len % std::mem::size_of::<f32>() != 0 {
+        if !byte_len.is_multiple_of(std::mem::size_of::<f32>()) {
             anyhow::bail!("RKNN output byte size {} is not aligned to f32", byte_len);
         }
         let score_len = byte_len / std::mem::size_of::<f32>();
@@ -274,11 +274,11 @@ impl InferenceBackend for RKNNRuntime {
     }
 
     fn predict(&mut self, spectrogram: &[f32]) -> Result<&[f32]> {
-        self.predict(spectrogram)
+        RKNNRuntime::predict(self, spectrogram)
     }
 
     fn predict_with_embeddings(&mut self, spectrogram: &[f32]) -> Result<PredictionView<'_>> {
-        let scores = self.predict(spectrogram)?;
+        let scores = RKNNRuntime::predict(self, spectrogram)?;
         Ok(PredictionView {
             scores,
             embeddings: None,
@@ -291,9 +291,12 @@ impl InferenceBackend for RKNNRuntime {
         batch_size: usize,
     ) -> Result<&[f32]> {
         if batch_size != 1 {
-            anyhow::bail!("RKNN backend only supports batch size 1, requested {}", batch_size);
+            anyhow::bail!(
+                "RKNN backend only supports batch size 1, requested {}",
+                batch_size
+            );
         }
-        self.predict(spectrogram_batch)
+        RKNNRuntime::predict(self, spectrogram_batch)
     }
 
     fn predict_batch_with_embeddings(
@@ -302,16 +305,13 @@ impl InferenceBackend for RKNNRuntime {
         batch_size: usize,
     ) -> Result<BatchPredictionView<'_>> {
         if batch_size != 1 {
-            anyhow::bail!("RKNN backend only supports batch size 1, requested {}", batch_size);
+            anyhow::bail!(
+                "RKNN backend only supports batch size 1, requested {}",
+                batch_size
+            );
         }
-        let scores = self.predict(spectrogram_batch)?;
-        Ok(BatchPredictionView {
-            batch_size: 1,
-            score_stride: scores.len(),
-            embedding_stride: 0,
-            scores,
-            embeddings: None,
-        })
+        let scores = RKNNRuntime::predict(self, spectrogram_batch)?;
+        Ok(BatchPredictionView::new(1, scores.len(), 0, scores, None))
     }
 }
 

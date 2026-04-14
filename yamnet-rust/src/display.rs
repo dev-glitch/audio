@@ -23,6 +23,16 @@ pub struct SourceView<'a> {
     pub label: &'a str,
 }
 
+pub struct DisplayFrame<'a> {
+    pub classifier: &'a Classifier,
+    pub targets: &'a [(usize, f32)],
+    pub top_k: &'a [(usize, f32)],
+    pub rms: f32,
+    pub custom_heads: &'a [CustomHeadView<'a>],
+    pub sources: &'a [SourceView<'a>],
+    pub doa: Option<DoaView<'a>>,
+}
+
 pub struct Display {
     term: Term,
     output_buf: String,
@@ -74,16 +84,16 @@ impl Display {
         Ok(())
     }
 
-    pub fn update(
-        &mut self,
-        classifier: &Classifier,
-        targets: &[(usize, f32)],
-        top_k: &[(usize, f32)],
-        rms: f32,
-        custom_heads: &[CustomHeadView<'_>],
-        sources: &[SourceView<'_>],
-        doa: Option<DoaView<'_>>,
-    ) -> Result<()> {
+    pub fn update(&mut self, frame: DisplayFrame<'_>) -> Result<()> {
+        let DisplayFrame {
+            classifier,
+            targets,
+            top_k,
+            rms,
+            custom_heads,
+            sources,
+            doa,
+        } = frame;
         let timestamp = Local::now().format("%H:%M:%S");
         self.output_buf.clear();
 

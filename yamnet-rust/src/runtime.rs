@@ -1,9 +1,12 @@
+use anyhow::Result;
 use std::fmt::Display;
 use std::time::{Duration, Instant};
 #[cfg(feature = "rknn")]
 use yamnet_rust::rknn_runtime::RKNNRuntime;
-use yamnet_rust::{feature_extraction::FeatureExtractor, inference::YamnetModel, inference::InferenceBackend, inference::PredictionView, inference::BatchPredictionView};
-use anyhow::Result;
+use yamnet_rust::{
+    feature_extraction::FeatureExtractor, inference::BatchPredictionView,
+    inference::InferenceBackend, inference::PredictionView, inference::YamnetModel,
+};
 
 const INFERENCE_ERROR_LOG_THROTTLE: Duration = Duration::from_secs(5);
 const INFERENCE_ERROR_LOG_PRIME: Duration = Duration::from_secs(60);
@@ -168,12 +171,12 @@ impl InferenceRuntimeState {
         &mut self,
         err: impl Display,
         backend_auto: bool,
-        fallback_threshold: usize,
+        fallback_threshold: u32,
     ) -> bool {
         self.rknn_inference_failures = self.rknn_inference_failures.saturating_add(1);
         self.consecutive_rknn_failures = self.consecutive_rknn_failures.saturating_add(1);
         self.log_throttled(|| format!("RKNN inference error: {err}"));
-        backend_auto && self.consecutive_rknn_failures >= fallback_threshold as u32
+        backend_auto && self.consecutive_rknn_failures >= fallback_threshold
     }
 
     pub(crate) fn note_batched_onnx_output_mismatch(&mut self, expected: usize, actual: usize) {

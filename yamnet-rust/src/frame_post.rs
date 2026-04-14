@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 use std::time::Duration;
 use yamnet_rust::{
     classifier::Classifier,
-    display::{angle_to_arrow, CustomHeadView, Display, DoaView, SourceView},
+    display::{angle_to_arrow, CustomHeadView, Display, DisplayFrame, DoaView, SourceView},
     fusion::BeamFusionArg,
     max7219::Max7219Scaffold,
     spatial::DoaEstimate,
@@ -119,7 +119,12 @@ pub(crate) fn handle_active_frame_post(ctx: ActiveFramePostCtx<'_>) -> ActiveFra
         let dampen_custom_heads = should_dampen_custom_heads(smoothed, rms);
         let custom_thresholds: Vec<(String, f32)> = custom_heads
             .iter()
-            .map(|runtime| (runtime.head.positive_label().to_string(), runtime.monitor_threshold))
+            .map(|runtime| {
+                (
+                    runtime.head.positive_label().to_string(),
+                    runtime.monitor_threshold,
+                )
+            })
             .collect();
         let mut custom_views: SmallVec<[CustomHeadView<'_>; 4]> = SmallVec::new();
         for (idx, runtime) in custom_heads.iter_mut().enumerate() {
@@ -216,9 +221,15 @@ pub(crate) fn handle_active_frame_post(ctx: ActiveFramePostCtx<'_>) -> ActiveFra
             })
             .collect();
 
-        if let Err(err) =
-            display.update(classifier, targets, top_k, rms, &custom_views, &source_views, doa_view)
-        {
+        if let Err(err) = display.update(DisplayFrame {
+            classifier,
+            targets,
+            top_k,
+            rms,
+            custom_heads: &custom_views,
+            sources: &source_views,
+            doa: doa_view,
+        }) {
             eprintln!("Display error: {}", err);
         }
         if let Err(err) = max7219.update_direction(doa_decision.output_deg) {

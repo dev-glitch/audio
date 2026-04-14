@@ -1,6 +1,6 @@
 use crate::cli::{DetectionProfileArg, DoaLagModeArg, DoaRoomProfileArg};
-use crate::doa_tracker::DoaFrameDecision;
 use crate::direction::MultiSourceCandidate;
+use crate::doa_tracker::DoaFrameDecision;
 use serde::Serialize;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -156,19 +156,21 @@ impl MultiSourceLogWriter {
                 human_score: candidate.human_score,
             })
             .collect();
-        let primary = candidates_payload.first().map(|candidate| MultiSourceLogCandidate {
-            rank: candidate.rank,
-            angle_deg: candidate.angle_deg,
-            arrow: candidate.arrow,
-            label: candidate.label,
-            source_type: candidate.source_type,
-            confidence: candidate.confidence,
-            beam_score: candidate.beam_score,
-            custom_label: candidate.custom_label,
-            custom_score: candidate.custom_score,
-            human_label: candidate.human_label,
-            human_score: candidate.human_score,
-        });
+        let primary = candidates_payload
+            .first()
+            .map(|candidate| MultiSourceLogCandidate {
+                rank: candidate.rank,
+                angle_deg: candidate.angle_deg,
+                arrow: candidate.arrow,
+                label: candidate.label,
+                source_type: candidate.source_type,
+                confidence: candidate.confidence,
+                beam_score: candidate.beam_score,
+                custom_label: candidate.custom_label,
+                custom_score: candidate.custom_score,
+                human_label: candidate.human_label,
+                human_score: candidate.human_score,
+            });
         serde_json::to_writer(
             &mut self.writer,
             &MultiSourceLogFrame {
@@ -365,8 +367,8 @@ fn csv_text(value: &str) -> String {
 mod tests {
     use super::{DoaLogWriter, MultiSourceLogWriter};
     use crate::cli::{DoaLagModeArg, DoaRoomProfileArg};
-    use crate::doa_tracker::{DoaDecisionReason, DoaDecisionStatus, DoaFrameDecision};
     use crate::direction::{MultiSourceCandidate, MultiSourceLabelType};
+    use crate::doa_tracker::{DoaDecisionReason, DoaDecisionStatus, DoaFrameDecision};
     use serde_json::Value;
     use std::fs;
     use yamnet_rust::spatial::{DoaSector, MicPreset};
