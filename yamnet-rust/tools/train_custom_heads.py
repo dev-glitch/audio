@@ -222,16 +222,17 @@ def to_log_mel(x: np.ndarray) -> np.ndarray:
     x = x.astype(np.float32)
     x = x - float(np.mean(x))
 
-    spec = np.zeros((PATCH_FRAMES, N_FFT // 2 + 1), dtype=np.float32)
-    for i in range(PATCH_FRAMES):
-        start = i * HOP_LENGTH
-        frame = x[start : start + WIN_LENGTH]
-        if len(frame) < WIN_LENGTH:
-            frame = np.pad(frame, (0, WIN_LENGTH - len(frame)))
-        frame = frame * WINDOW
-        fft_in = np.zeros(N_FFT, dtype=np.float32)
-        fft_in[:WIN_LENGTH] = frame
-        spec[i] = np.abs(np.fft.rfft(fft_in))
+    req_len = (PATCH_FRAMES - 1) * HOP_LENGTH + WIN_LENGTH
+    if len(x) < req_len:
+        x = np.pad(x, (0, req_len - len(x)))
+
+    strides = (x.strides[0] * HOP_LENGTH, x.strides[0])
+    frames = np.lib.stride_tricks.as_strided(x, shape=(PATCH_FRAMES, WIN_LENGTH), strides=strides)
+    frames = frames * WINDOW
+
+    fft_in = np.zeros((PATCH_FRAMES, N_FFT), dtype=np.float32)
+    fft_in[:, :WIN_LENGTH] = frames
+    spec = np.abs(np.fft.rfft(fft_in, axis=1))
 
     mel = np.dot(spec, MEL_FILTERBANK.T).astype(np.float32)
     return np.log(mel + LOG_OFFSET).astype(np.float32)
