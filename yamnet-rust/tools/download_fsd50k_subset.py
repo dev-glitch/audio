@@ -113,7 +113,7 @@ def ok_license(license_url: Optional[str]) -> bool:
 def stable_val_split(key: str, val_ratio: float) -> str:
     import hashlib
 
-    h = hashlib.md5(key.encode("utf-8")).hexdigest()
+    h = hashlib.sha256(key.encode("utf-8")).hexdigest()
     value = int(h[:8], 16) / 0xFFFFFFFF
     return "val" if value < val_ratio else "train"
 
