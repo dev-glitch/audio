@@ -236,7 +236,7 @@ def main():
                 if current_time - last_process_time >= CHUNK_DURATION:
                     if len(audio_buffer) >= CHUNK_SAMPLES:
                         # Get audio chunk
-                        audio_chunk = np.array(list(audio_buffer))[-CHUNK_SAMPLES:]
+                        audio_chunk = np.array(audio_buffer, dtype=np.float32)[-CHUNK_SAMPLES:]
                         
                         # Skip if too quiet (silence detection)
                         rms = np.sqrt(np.mean(audio_chunk ** 2))
