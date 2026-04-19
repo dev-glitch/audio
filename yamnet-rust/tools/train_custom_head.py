@@ -39,8 +39,12 @@ LOG_OFFSET = 0.001
 def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--esc50-root", type=Path, required=True)
-    p.add_argument("--model-onnx", type=Path, default=Path("../yamnet_with_embeddings.onnx"))
-    p.add_argument("--output-json", type=Path, default=Path("../human_rescue_head.json"))
+    p.add_argument(
+        "--model-onnx", type=Path, default=Path("../yamnet_with_embeddings.onnx")
+    )
+    p.add_argument(
+        "--output-json", type=Path, default=Path("../human_rescue_head.json")
+    )
     p.add_argument(
         "--positive-labels",
         type=str,
@@ -118,7 +122,7 @@ def augment_waveform(x: np.ndarray, rng: random.Random) -> np.ndarray:
         else:
             y = np.pad(y, (0, -shift))[-shift : -shift + len(x)]
 
-    rms = np.sqrt(np.mean(y ** 2) + 1e-10)
+    rms = np.sqrt(np.mean(y**2) + 1e-10)
     noise_std = rng.uniform(0.0, 0.06) * rms
     if noise_std > 0:
         y += np.random.normal(0.0, noise_std, size=y.shape).astype(np.float32)
@@ -182,13 +186,32 @@ def discover_model_outputs(sess: ort.InferenceSession) -> Tuple[str, str, int]:
     return in_name, score_name, score_dim
 
 
-def extract_feature(sess: ort.InferenceSession, in_name: str, out_name: str, mel: np.ndarray) -> np.ndarray:
+def extract_feature(
+    sess: ort.InferenceSession, in_name: str, out_name: str, mel: np.ndarray
+) -> np.ndarray:
     inp = mel[np.newaxis, :, :].astype(np.float32)
     out = sess.run([out_name], {in_name: inp})[0]
     return out[0].astype(np.float32)
 
 
-def load_esc50_samples(esc50_root: Path, positive_labels: set, max_files_per_label: int, rng: random.Random):
+def extract_features_batch(
+    sess: ort.InferenceSession, in_name: str, out_name: str, mels: np.ndarray
+) -> np.ndarray:
+    """
+    Run ONNX in batches to reduce Python overhead.
+
+    mels: (B, 96, 64) float32
+    returns: (B, D) float32
+    """
+    if mels.ndim != 3:
+        raise ValueError(f"Expected mels with shape (B, 96, 64), got {mels.shape}")
+    out = sess.run([out_name], {in_name: mels.astype(np.float32)})[0]
+    return out.astype(np.float32)
+
+
+def load_esc50_samples(
+    esc50_root: Path, positive_labels: set, max_files_per_label: int, rng: random.Random
+):
     meta_path = esc50_root / "meta" / "esc50.csv"
     audio_root = esc50_root / "audio"
     by_label = {}
@@ -230,6 +253,7 @@ def build_feature_dataset(
     negative_ratio: float,
     augment_copies: int,
     rng: random.Random,
+    batch_size: int = 32,
 ):
     train_x, train_y = [], []
     val_x, val_y = [], []
@@ -240,28 +264,51 @@ def build_feature_dataset(
     all_samples = positives + negatives
     rng.shuffle(all_samples)
 
+    batch_mels = []
+    batch_targets = []
+    batch_is_val = []
+
+    def flush_batch():
+        nonlocal batch_mels, batch_targets, batch_is_val
+        if not batch_mels:
+            return
+        mels = np.stack(batch_mels, axis=0).astype(np.float32)
+        feats = extract_features_batch(sess, in_name, out_name, mels)
+        for feat, y, is_val in zip(feats, batch_targets, batch_is_val):
+            if is_val:
+                val_x.append(feat)
+                val_y.append(y)
+            else:
+                train_x.append(feat)
+                train_y.append(y)
+        batch_mels = []
+        batch_targets = []
+        batch_is_val = []
+
+    def enqueue(mel: np.ndarray, y: int, is_val: bool):
+        batch_mels.append(mel)
+        batch_targets.append(int(y))
+        batch_is_val.append(is_val)
+        if len(batch_mels) >= batch_size:
+            flush_batch()
+
     for sample in all_samples:
         wav = load_audio(sample["path"])
         patches = patchify(wav)
+        is_val = sample["fold"] == 5
 
         for patch in patches:
             base_mel = to_log_mel(patch)
-            feat = extract_feature(sess, in_name, out_name, base_mel)
+            enqueue(base_mel, sample["target"], is_val)
 
-            if sample["fold"] == 5:
-                val_x.append(feat)
-                val_y.append(sample["target"])
-            else:
-                train_x.append(feat)
-                train_y.append(sample["target"])
-
+            if not is_val:
                 for _ in range(augment_copies):
                     aug_wav = augment_waveform(patch, rng)
                     aug_mel = to_log_mel(aug_wav)
                     aug_mel = augment_log_mel(aug_mel, rng)
-                    aug_feat = extract_feature(sess, in_name, out_name, aug_mel)
-                    train_x.append(aug_feat)
-                    train_y.append(sample["target"])
+                    enqueue(aug_mel, sample["target"], False)
+
+    flush_batch()
 
     return (
         np.asarray(train_x, dtype=np.float32),
@@ -279,7 +326,9 @@ def main():
     positive_labels = {x.strip() for x in args.positive_labels.split(",") if x.strip()}
     print(f"Positive labels: {sorted(positive_labels)}")
 
-    sess = ort.InferenceSession(str(args.model_onnx), providers=["CPUExecutionProvider"])
+    sess = ort.InferenceSession(
+        str(args.model_onnx), providers=["CPUExecutionProvider"]
+    )
     in_name, out_name, feat_dim = discover_model_outputs(sess)
     print(f"Feature output: {out_name} (dim={feat_dim})")
 
