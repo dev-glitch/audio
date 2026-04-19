@@ -8,6 +8,7 @@ import numpy as np
 import time
 from collections import deque
 import csv
+from numpy.lib.stride_tricks import sliding_window_view
 
 # ==========================================
 # CONFIGURATION
@@ -136,12 +137,8 @@ def audio_to_spectrogram(waveform):
     waveform_padded = np.pad(waveform, (pad_length, pad_length), mode='reflect')
     
     num_frames = PATCH_FRAMES
-    spectrogram = np.zeros((num_frames, N_FFT // 2 + 1), dtype=np.float32)
-    
-    for i in range(num_frames):
-        start = i * HOP_LENGTH
-        frame = waveform_padded[start:start + N_FFT] * WINDOW
-        spectrogram[i] = np.abs(np.fft.rfft(frame))
+    frames = sliding_window_view(waveform_padded, window_shape=N_FFT)[::HOP_LENGTH][:num_frames]
+    spectrogram = np.abs(np.fft.rfft(frames * WINDOW, axis=-1)).astype(np.float32)
     
     # Apply mel filterbank and log
     mel_spec = np.dot(spectrogram, MEL_FILTERBANK.T)
