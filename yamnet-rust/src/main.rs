@@ -7,6 +7,8 @@ use std::sync::{
     Arc,
 };
 use std::time::{Duration, Instant};
+#[cfg(feature = "rknn")]
+use yamnet_rust::rknn_runtime::RKNNRuntime;
 use yamnet_rust::{
     audio_capture::{AudioCapture, ChannelMode},
     classifier::Classifier,
@@ -19,8 +21,6 @@ use yamnet_rust::{
     temporal::{Hysteresis, MovingAverage},
     CHUNK_DURATION_SEC, CHUNK_SAMPLES, SAMPLE_RATE,
 };
-#[cfg(feature = "rknn")]
-use yamnet_rust::rknn_runtime::RKNNRuntime;
 
 #[derive(Parser)]
 #[command(author, version, about = "YAMNet real-time audio classifier")]
@@ -620,10 +620,17 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     let resample_ratio = device_rate as f32 / SAMPLE_RATE as f32;
     let device_chunk = ((CHUNK_SAMPLES as f32) * resample_ratio).ceil() as usize;
     let mut audio_ring = AudioRingBuffer::new(device_chunk * 8);
-    let mut spatial_ring =
-        if spatial_enabled { Some(InterleavedRingBuffer::new(device_chunk * 8, spatial_channels)) } else { None };
+    let mut spatial_ring = if spatial_enabled {
+        Some(InterleavedRingBuffer::new(
+            device_chunk * 8,
+            spatial_channels,
+        ))
+    } else {
+        None
+    };
     let mut latest_device_audio: Vec<f32> = Vec::with_capacity(device_chunk);
-    let mut latest_interleaved: Vec<f32> = Vec::with_capacity(device_chunk * spatial_channels.max(1));
+    let mut latest_interleaved: Vec<f32> =
+        Vec::with_capacity(device_chunk * spatial_channels.max(1));
     let mut planar_channels: Vec<f32> = Vec::with_capacity(device_chunk * spatial_channels.max(1));
     let mut resampled_buf: Vec<f32> = Vec::with_capacity(CHUNK_SAMPLES);
     let mut fused_scores: Vec<f32> = Vec::with_capacity(521); // Pre-allocate max YAMNet classes
@@ -693,23 +700,23 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         if available >= device_chunk && now >= next_process {
             audio_ring.latest_into(device_chunk, &mut latest_device_audio);
             let device_audio = latest_device_audio.as_slice();
-            let rms: f32 =
-                (device_audio.iter().map(|x| x * x).sum::<f32>() / device_audio.len() as f32)
-                    .sqrt();
-            
+            let rms: f32 = (device_audio.iter().map(|x| x * x).sum::<f32>()
+                / device_audio.len() as f32)
+                .sqrt();
+
             // Validate RMS is finite before processing
             if !rms.is_finite() {
                 eprintln!("Warning: Invalid RMS value detected, skipping frame");
                 continue;
             }
-            
+
             if rms >= min_rms {
                 fused_scores.clear();
                 fused_custom_probs.fill(None);
                 let mut ok_beams = 0usize;
                 let mut missing_embeddings_once = false;
                 let mut doa_deg: Option<f32> = None;
-                
+
                 let mut total_fft_time = Duration::default();
                 let mut total_inference_time = Duration::default();
 
@@ -737,7 +744,9 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                     fused_scores.resize(pred_view.scores.len(), 0.0);
                                 }
 
-                                for (dst, src) in fused_scores.iter_mut().zip(pred_view.scores.iter()) {
+                                for (dst, src) in
+                                    fused_scores.iter_mut().zip(pred_view.scores.iter())
+                                {
                                     if *src > *dst {
                                         *dst = *src;
                                     }
@@ -746,7 +755,9 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                 if !custom_heads.is_empty() {
                                     match pred_view.embeddings {
                                         Some(embeddings) => {
-                                            for (idx, runtime) in custom_heads.iter_mut().enumerate() {
+                                            for (idx, runtime) in
+                                                custom_heads.iter_mut().enumerate()
+                                            {
                                                 if !runtime.enabled {
                                                     continue;
                                                 }
@@ -755,21 +766,29 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                                         // Optionally OR-in specific base YAMNet class scores (e.g., stomach rumble)
                                                         // into the head probability. This lets a head be "embedding-trained" while
                                                         // still hard-linking to a few canonical YAMNet classes.
-                                                        if !runtime.head.extra_yamnet_class_ids().is_empty() {
+                                                        if !runtime
+                                                            .head
+                                                            .extra_yamnet_class_ids()
+                                                            .is_empty()
+                                                        {
                                                             let mut extra = 0.0f32;
-                                                            for &class_id in runtime.head.extra_yamnet_class_ids() {
-                                                                if let Some(&score) = pred_view.scores.get(class_id) {
+                                                            for &class_id in runtime
+                                                                .head
+                                                                .extra_yamnet_class_ids()
+                                                            {
+                                                                if let Some(&score) =
+                                                                    pred_view.scores.get(class_id)
+                                                                {
                                                                     extra = extra.max(score);
                                                                 }
                                                             }
                                                             prob = prob.max(extra);
                                                         }
-                                                        fused_custom_probs[idx] = Some(
-                                                            match fused_custom_probs[idx] {
+                                                        fused_custom_probs[idx] =
+                                                            Some(match fused_custom_probs[idx] {
                                                                 Some(prev) => prev.max(prob),
                                                                 None => prob,
-                                                            },
-                                                        );
+                                                            });
                                                     }
                                                     Err(err) => {
                                                         eprintln!(
@@ -843,13 +862,17 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
 
                     let mut channel_views: Vec<&[f32]> = Vec::with_capacity(spatial_channels);
                     for ch in 0..spatial_channels {
-                        channel_views.push(&planar_channels[ch * device_chunk..(ch + 1) * device_chunk]);
+                        channel_views
+                            .push(&planar_channels[ch * device_chunk..(ch + 1) * device_chunk]);
                     }
 
-                    doa_deg = spatial.process_multichannel(&channel_views, |_beam_id, _steer_deg, beam_device| {
-                        let beam_16k = resampler.process(beam_device, &mut resampled_buf);
-                        infer_on_16k(beam_16k);
-                    });
+                    doa_deg = spatial.process_multichannel(
+                        &channel_views,
+                        |_beam_id, _steer_deg, beam_device| {
+                            let beam_16k = resampler.process(beam_device, &mut resampled_buf);
+                            infer_on_16k(beam_16k);
+                        },
+                    );
                 } else {
                     // Fallback: single mono inference (no duplicate work across beams).
                     let audio_16k = resampler.process(device_audio, &mut resampled_buf);
@@ -864,7 +887,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                             total_inference_time.as_secs_f32() * 1000.0
                         );
                     }
-                    
+
                     let smoothed = smoother.update(&fused_scores);
                     let states = hysteresis.update(smoothed);
 

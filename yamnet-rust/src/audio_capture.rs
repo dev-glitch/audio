@@ -103,17 +103,9 @@ impl AudioCapture {
         device_query: Option<&str>,
         interleaved_channels_limit: Option<usize>,
     ) -> Result<Self> {
-        let host = cpal::default_host();
-        let device = match device_query {
-            Some(query) => pick_input_device(&host, query)?,
-            None => host
-                .default_input_device()
-                .context("No input device available")?,
-        };
+        let device = Self::find_device(device_query)?;
 
-        let device_name = device
-            .name()
-            .context("Failed to query input device name")?;
+        let device_name = device.name().context("Failed to query input device name")?;
         println!("Input device: {}", device_name);
 
         // Get default config - most reliable cross-platform approach
@@ -152,89 +144,17 @@ impl AudioCapture {
         let dropped_samples = Arc::new(AtomicU64::new(0));
         let ch_count = channels as usize;
 
-        let stream = match sample_format {
-            SampleFormat::F32 => build_input_stream::<f32>(
-                &device,
-                &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                interleaved_queue.clone(),
-                interleaved_channels as usize,
-                dropped_samples.clone(),
-            )?,
-            SampleFormat::I16 => build_input_stream::<i16>(
-                &device,
-                &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                interleaved_queue.clone(),
-                interleaved_channels as usize,
-                dropped_samples.clone(),
-            )?,
-            SampleFormat::U16 => build_input_stream::<u16>(
-                &device,
-                &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                interleaved_queue.clone(),
-                interleaved_channels as usize,
-                dropped_samples.clone(),
-            )?,
-            SampleFormat::I8 => build_input_stream::<i8>(
-                &device,
-                &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                interleaved_queue.clone(),
-                interleaved_channels as usize,
-                dropped_samples.clone(),
-            )?,
-            SampleFormat::U8 => build_input_stream::<u8>(
-                &device,
-                &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                interleaved_queue.clone(),
-                interleaved_channels as usize,
-                dropped_samples.clone(),
-            )?,
-            SampleFormat::I32 => build_input_stream::<i32>(
-                &device,
-                &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                interleaved_queue.clone(),
-                interleaved_channels as usize,
-                dropped_samples.clone(),
-            )?,
-            SampleFormat::U32 => build_input_stream::<u32>(
-                &device,
-                &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                interleaved_queue.clone(),
-                interleaved_channels as usize,
-                dropped_samples.clone(),
-            )?,
-            SampleFormat::F64 => build_input_stream::<f64>(
-                &device,
-                &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                interleaved_queue.clone(),
-                interleaved_channels as usize,
-                dropped_samples.clone(),
-            )?,
-            other => anyhow::bail!("Unsupported input sample format: {other}"),
-        };
+        let stream = Self::build_stream(
+            &device,
+            &config,
+            sample_format,
+            channel_mode,
+            ch_count,
+            queue.clone(),
+            interleaved_queue.clone(),
+            interleaved_channels as usize,
+            dropped_samples.clone(),
+        )?;
 
         stream.play()?;
 
@@ -251,6 +171,113 @@ impl AudioCapture {
 
     pub fn take_dropped_samples(&self) -> u64 {
         self.dropped_samples.swap(0, Ordering::Relaxed)
+    }
+
+    fn find_device(device_query: Option<&str>) -> Result<cpal::Device> {
+        let host = cpal::default_host();
+        match device_query {
+            Some(query) => pick_input_device(&host, query),
+            None => host
+                .default_input_device()
+                .context("No input device available"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_stream(
+        device: &cpal::Device,
+        config: &cpal::StreamConfig,
+        sample_format: SampleFormat,
+        channel_mode: ChannelMode,
+        ch_count: usize,
+        queue: Arc<ArrayQueue<Vec<f32>>>,
+        interleaved_queue: Option<Arc<ArrayQueue<Vec<f32>>>>,
+        interleaved_channels: usize,
+        dropped_samples: Arc<AtomicU64>,
+    ) -> Result<cpal::Stream> {
+        match sample_format {
+            SampleFormat::F32 => build_input_stream::<f32>(
+                device,
+                config,
+                channel_mode,
+                ch_count,
+                queue,
+                interleaved_queue,
+                interleaved_channels,
+                dropped_samples,
+            ),
+            SampleFormat::I16 => build_input_stream::<i16>(
+                device,
+                config,
+                channel_mode,
+                ch_count,
+                queue,
+                interleaved_queue,
+                interleaved_channels,
+                dropped_samples,
+            ),
+            SampleFormat::U16 => build_input_stream::<u16>(
+                device,
+                config,
+                channel_mode,
+                ch_count,
+                queue,
+                interleaved_queue,
+                interleaved_channels,
+                dropped_samples,
+            ),
+            SampleFormat::I8 => build_input_stream::<i8>(
+                device,
+                config,
+                channel_mode,
+                ch_count,
+                queue,
+                interleaved_queue,
+                interleaved_channels,
+                dropped_samples,
+            ),
+            SampleFormat::U8 => build_input_stream::<u8>(
+                device,
+                config,
+                channel_mode,
+                ch_count,
+                queue,
+                interleaved_queue,
+                interleaved_channels,
+                dropped_samples,
+            ),
+            SampleFormat::I32 => build_input_stream::<i32>(
+                device,
+                config,
+                channel_mode,
+                ch_count,
+                queue,
+                interleaved_queue,
+                interleaved_channels,
+                dropped_samples,
+            ),
+            SampleFormat::U32 => build_input_stream::<u32>(
+                device,
+                config,
+                channel_mode,
+                ch_count,
+                queue,
+                interleaved_queue,
+                interleaved_channels,
+                dropped_samples,
+            ),
+            SampleFormat::F64 => build_input_stream::<f64>(
+                device,
+                config,
+                channel_mode,
+                ch_count,
+                queue,
+                interleaved_queue,
+                interleaved_channels,
+                dropped_samples,
+            ),
+            other => anyhow::bail!("Unsupported input sample format: {other}"),
+        }
     }
 }
 
