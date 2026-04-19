@@ -175,7 +175,8 @@ def format_predictions(predictions):
         lines.append(">>> " + " | ".join(target_alerts))
     
     # Top-K predictions
-    top_indices = np.argsort(predictions)[-TOP_K:][::-1]
+    top_indices = np.argpartition(predictions, -TOP_K)[-TOP_K:]
+    top_indices = top_indices[np.argsort(predictions[top_indices])[::-1]]
     top_preds = []
     for idx in top_indices:
         conf = predictions[idx]
