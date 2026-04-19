@@ -15,26 +15,22 @@ extern "C" {
         flag: c_uint,
         extend: *mut rknn_init_extend,
     ) -> c_int;
-    
+
     fn rknn_destroy(ctx: rknn_context) -> c_int;
-    
+
     fn rknn_set_core_mask(ctx: rknn_context, core_mask: rknn_core_mask) -> c_int;
-    
-    fn rknn_inputs_set(
-        ctx: rknn_context,
-        n_inputs: c_uint,
-        inputs: *const rknn_input,
-    ) -> c_int;
-    
+
+    fn rknn_inputs_set(ctx: rknn_context, n_inputs: c_uint, inputs: *const rknn_input) -> c_int;
+
     fn rknn_run(ctx: rknn_context, extend: *mut rknn_run_extend) -> c_int;
-    
+
     fn rknn_outputs_get(
         ctx: rknn_context,
         n_outputs: c_uint,
         outputs: *mut rknn_output,
         extend: *mut rknn_output_extend,
     ) -> c_int;
-    
+
     fn rknn_outputs_release(
         ctx: rknn_context,
         n_outputs: c_uint,
@@ -51,8 +47,9 @@ enum rknn_core_mask {
     RKNN_NPU_CORE_1 = 2,
     RKNN_NPU_CORE_2 = 4,
     RKNN_NPU_CORE_0_1 = Self::RKNN_NPU_CORE_0 as isize | Self::RKNN_NPU_CORE_1 as isize,
-    RKNN_NPU_CORE_0_1_2 =
-        Self::RKNN_NPU_CORE_0 as isize | Self::RKNN_NPU_CORE_1 as isize | Self::RKNN_NPU_CORE_2 as isize,
+    RKNN_NPU_CORE_0_1_2 = Self::RKNN_NPU_CORE_0 as isize
+        | Self::RKNN_NPU_CORE_1 as isize
+        | Self::RKNN_NPU_CORE_2 as isize,
 }
 
 #[repr(C)]
@@ -104,9 +101,9 @@ pub struct RKNNRuntime {
 
 impl RKNNRuntime {
     pub fn new<P: AsRef<Path>>(model_path: P) -> Result<Self> {
-        let model_data = std::fs::read(model_path.as_ref())
-            .context("Failed to read RKNN model file")?;
-        
+        let model_data =
+            std::fs::read(model_path.as_ref()).context("Failed to read RKNN model file")?;
+
         let mut context: rknn_context = 0;
         let ret = unsafe {
             rknn_init(
@@ -117,17 +114,17 @@ impl RKNNRuntime {
                 std::ptr::null_mut(),
             )
         };
-        
+
         if ret != 0 {
             anyhow::bail!("Failed to initialize RKNN context: error code {}", ret);
         }
-        
+
         // Use all NPU cores for maximum performance
         let ret = unsafe { rknn_set_core_mask(context, rknn_core_mask::RKNN_NPU_CORE_0_1_2) };
         if ret != 0 {
             eprintln!("Warning: Failed to set NPU core mask (error: {})", ret);
         }
-        
+
         Ok(RKNNRuntime {
             context,
             input_buffer: vec![0.0; 96 * 64], // YAMNet input shape
@@ -135,7 +132,7 @@ impl RKNNRuntime {
             embedding_buffer: Vec::with_capacity(1024),
         })
     }
-    
+
     pub fn predict(&mut self, spectrogram: &[f32]) -> Result<&[f32]> {
         if spectrogram.len() != self.input_buffer.len() {
             anyhow::bail!(
@@ -144,9 +141,9 @@ impl RKNNRuntime {
                 spectrogram.len()
             );
         }
-        
+
         self.input_buffer.copy_from_slice(spectrogram);
-        
+
         // Set inputs
         let input = rknn_input {
             index: 0,
@@ -156,29 +153,27 @@ impl RKNNRuntime {
             type_: 1, // RKNN_TENSOR_FLOAT32
             fmt: 0,   // RKNN_TENSOR_NHWC
         };
-        
+
         let ret = unsafe { rknn_inputs_set(self.context, 1, &input) };
         if ret != 0 {
             anyhow::bail!("Failed to set inputs: error code {}", ret);
         }
-        
+
         // Run inference
         let ret = unsafe { rknn_run(self.context, std::ptr::null_mut()) };
         if ret != 0 {
             anyhow::bail!("Failed to run inference: error code {}", ret);
         }
-        
+
         // Get outputs
-        let mut outputs = vec![
-            rknn_output {
-                want_float: 1,
-                is_prealloc: 0,
-                index: 0,
-                buf: std::ptr::null_mut(),
-                size: 0,
-            }
-        ];
-        
+        let mut outputs = vec![rknn_output {
+            want_float: 1,
+            is_prealloc: 0,
+            index: 0,
+            buf: std::ptr::null_mut(),
+            size: 0,
+        }];
+
         let ret = unsafe {
             rknn_outputs_get(
                 self.context,
@@ -187,22 +182,23 @@ impl RKNNRuntime {
                 std::ptr::null_mut(),
             )
         };
-        
+
         if ret != 0 {
             anyhow::bail!("Failed to get outputs: error code {}", ret);
         }
-        
+
         // Copy scores to buffer
         self.scores_buffer.clear();
         let scores_ptr = outputs[0].buf as *const f32;
         let scores_len = outputs[0].size as usize / std::mem::size_of::<f32>();
-        self.scores_buffer.extend_from_slice(unsafe {
-            std::slice::from_raw_parts(scores_ptr, scores_len)
-        });
-        
+        self.scores_buffer
+            .extend_from_slice(unsafe { std::slice::from_raw_parts(scores_ptr, scores_len) });
+
         // Release outputs
-        unsafe { rknn_outputs_release(self.context, outputs.len() as c_uint, outputs.as_mut_ptr()) };
-        
+        unsafe {
+            rknn_outputs_release(self.context, outputs.len() as c_uint, outputs.as_mut_ptr())
+        };
+
         Ok(&self.scores_buffer)
     }
 }
@@ -218,7 +214,7 @@ impl Drop for RKNNRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    
+
     #[test]
     #[ignore] // Only runs on Orange Pi with RKNN runtime installed
     fn test_rknn_inference() {

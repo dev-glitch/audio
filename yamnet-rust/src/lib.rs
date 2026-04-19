@@ -5,6 +5,9 @@ pub mod display;
 pub mod feature_extraction;
 pub mod inference;
 pub mod max7219;
+pub mod model_runtime;
+pub mod resampler;
+pub mod ring_buffer;
 #[cfg(feature = "rknn")]
 pub mod rknn_runtime;
 pub mod spatial;

@@ -173,8 +173,8 @@ impl FeatureExtractor {
             for band in 0..MEL_BANDS {
                 let mean_val = self.mel_band_means[band] * inv_frames;
                 if mean_val.is_finite() {
-                    self.noise_floor[band] =
-                        self.noise_alpha * self.noise_floor[band] + (1.0 - self.noise_alpha) * mean_val;
+                    self.noise_floor[band] = self.noise_alpha * self.noise_floor[band]
+                        + (1.0 - self.noise_alpha) * mean_val;
                 }
             }
         }

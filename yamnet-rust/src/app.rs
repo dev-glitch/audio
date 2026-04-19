@@ -1,0 +1,545 @@
+use crate::cli::{Args, BackendArg, ChannelArg};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
+use yamnet_rust::{
+    audio_capture::{AudioCapture, ChannelMode},
+    classifier::Classifier,
+    custom_head::CustomHead,
+    display::{CustomHeadView, Display},
+    feature_extraction::FeatureExtractor,
+    inference::YamnetModel,
+    max7219::Max7219Scaffold,
+    model_runtime::ModelRuntime,
+    resampler::Resampler,
+    ring_buffer::{AudioRingBuffer, InterleavedRingBuffer},
+    spatial::SpatialFilterScaffold,
+    temporal::{Hysteresis, MovingAverage},
+    CHUNK_DURATION_SEC, CHUNK_SAMPLES, SAMPLE_RATE,
+};
+
+#[cfg(feature = "rknn")]
+use yamnet_rust::rknn_runtime::RKNNRuntime;
+
+pub struct CustomHeadRuntime {
+    pub head: CustomHead,
+    pub smoother: MovingAverage,
+    pub hysteresis: Hysteresis,
+    pub enabled: bool,
+}
+
+pub fn run(args: Args) -> anyhow::Result<()> {
+    if args.list_input_devices {
+        AudioCapture::list_input_devices()?;
+        return Ok(());
+    }
+
+    // Ctrl+C handler
+    let running = Arc::new(AtomicBool::new(true));
+    let r = running.clone();
+    ctrlc::set_handler(move || r.store(false, Ordering::SeqCst))?;
+
+    let ort_threads = args.ort_threads.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(4)
+    });
+
+    let mut model = match args.backend {
+        BackendArg::Onnx => ModelRuntime::Onnx(YamnetModel::new(&args.model, ort_threads)?),
+        BackendArg::Auto => {
+            #[cfg(feature = "rknn")]
+            {
+                if std::path::Path::new(&args.rknn_model).exists() {
+                    println!("Backend auto-select: using RKNN model {}", args.rknn_model);
+                    ModelRuntime::Rknn(RKNNRuntime::new(&args.rknn_model)?)
+                } else {
+                    ModelRuntime::Onnx(YamnetModel::new(&args.model, ort_threads)?)
+                }
+            }
+            #[cfg(not(feature = "rknn"))]
+            {
+                ModelRuntime::Onnx(YamnetModel::new(&args.model, ort_threads)?)
+            }
+        }
+        BackendArg::Rknn => {
+            #[cfg(feature = "rknn")]
+            {
+                ModelRuntime::Rknn(RKNNRuntime::new(&args.rknn_model)?)
+            }
+            #[cfg(not(feature = "rknn"))]
+            {
+                anyhow::bail!(
+                    "RKNN backend requested, but this binary was built without RKNN support. \
+Rebuild with: cargo build --release --features rknn"
+                );
+            }
+        }
+    };
+
+    if args.inspect_model {
+        println!("{}", model.describe_io());
+        return Ok(());
+    }
+
+    let display = Display::new();
+    display.print_welcome()?;
+    println!("Backend: {}", model.backend_name());
+    if matches!(&model, ModelRuntime::Onnx(_)) {
+        println!("ONNX Runtime threads: {}", ort_threads);
+    }
+
+    if model.has_embeddings() {
+        println!("Embeddings output detected: enabled for custom-head training/pipelines.");
+    } else {
+        println!("Embeddings output missing: using class-score output only.");
+    }
+
+    let mut custom_heads: Vec<CustomHeadRuntime> = Vec::new();
+    if !args.custom_heads.is_empty() {
+        if !model.has_embeddings() {
+            anyhow::bail!(
+                "Custom head requested via --custom-head, but model has no embeddings output. \
+Use a model with embeddings such as yamnet_with_embeddings.onnx."
+            );
+        }
+
+        for path in &args.custom_heads {
+            match CustomHead::from_json(path) {
+                Ok(head) => {
+                    println!(
+                        "✓ Custom head loaded: {} (feature dim: {}) from {}",
+                        head.positive_label(),
+                        head.feature_dim(),
+                        path
+                    );
+                    custom_heads.push(CustomHeadRuntime {
+                        head,
+                        smoother: MovingAverage::new(args.smooth_window),
+                        hysteresis: Hysteresis::new(args.custom_head_on, args.custom_head_off),
+                        enabled: true,
+                    });
+                }
+                Err(e) => {
+                    eprintln!("⚠ Warning: Failed to load custom head from {}: {}", path, e);
+                    eprintln!("   Continuing without this head...");
+                }
+            }
+        }
+    }
+
+    let channel_mode = if let Some(idx) = args.channel_index {
+        ChannelMode::Select(idx)
+    } else {
+        match args.channel_mode {
+            ChannelArg::First => ChannelMode::First,
+            ChannelArg::Average => ChannelMode::Average,
+            ChannelArg::Auto => ChannelMode::Auto,
+        }
+    };
+
+    let want_spatial = args.spatial_channels > 1;
+    // Initialize audio (auto-detects UMA-16 or other devices)
+    let capture = AudioCapture::with_device_and_channel_mode_and_interleaved(
+        64,
+        channel_mode,
+        args.input_device.as_deref(),
+        if want_spatial {
+            Some(args.spatial_channels)
+        } else {
+            None
+        },
+    )
+    .map_err(|err| {
+        // Provide a more actionable error on macOS where CoreAudio errors can be vague.
+        anyhow::anyhow!(
+            "{}\n\nAudio capture failed. If you're on macOS, ensure your terminal/IDE has Microphone permission:\n  System Settings -> Privacy & Security -> Microphone\nand verify an input device is available (try `--list-input-devices`).",
+            err
+        )
+    })?;
+    let device_rate = capture.actual_sample_rate;
+    let channels = capture.actual_channels;
+    let spatial_enabled = capture.interleaved_queue.is_some();
+    let spatial_channels = capture.interleaved_channels as usize;
+
+    println!("Capture: {}ch @ {}Hz", channels, device_rate);
+    if want_spatial && !spatial_enabled {
+        eprintln!(
+            "⚠ Spatial requested (--spatial-channels {}), but device provides {} channel(s). Spatial is disabled.",
+            args.spatial_channels, channels
+        );
+    }
+    if spatial_enabled {
+        println!(
+            "Spatial processing channels: {} (from input channels 0..{})",
+            spatial_channels,
+            spatial_channels.saturating_sub(1)
+        );
+    }
+    let resampler = Resampler::new(device_rate);
+
+    // Components
+    let mut feature_extractor = FeatureExtractor::with_preprocessing(
+        args.noise_alpha,
+        args.noise_reduction,
+        args.noise_update_rms,
+    );
+    let classifier = Classifier::new(&args.class_map)?;
+    let mut smoother = MovingAverage::new(args.smooth_window);
+    let mut hysteresis = Hysteresis::new(args.hysteresis_on, args.hysteresis_off);
+    let mut spatial = if spatial_enabled {
+        SpatialFilterScaffold::from_channels(args.num_beams, device_rate, spatial_channels)
+    } else {
+        SpatialFilterScaffold::new(args.num_beams)
+    };
+    let mut max7219 = Max7219Scaffold::new(args.max7219_frame_file.clone());
+
+    // Pre-sized buffers.
+    let resample_ratio = device_rate as f32 / SAMPLE_RATE as f32;
+    let device_chunk = ((CHUNK_SAMPLES as f32) * resample_ratio).ceil() as usize;
+    let mut audio_ring = AudioRingBuffer::new(device_chunk * 8);
+    let mut spatial_ring = if spatial_enabled {
+        Some(InterleavedRingBuffer::new(
+            device_chunk * 8,
+            spatial_channels,
+        ))
+    } else {
+        None
+    };
+    let mut latest_device_audio: Vec<f32> = Vec::with_capacity(device_chunk);
+    let mut latest_interleaved: Vec<f32> =
+        Vec::with_capacity(device_chunk * spatial_channels.max(1));
+    let mut planar_channels: Vec<f32> = Vec::with_capacity(device_chunk * spatial_channels.max(1));
+    let mut resampled_buf: Vec<f32> = Vec::with_capacity(CHUNK_SAMPLES);
+    let mut fused_scores: Vec<f32> = Vec::with_capacity(521); // Pre-allocate max YAMNet classes
+    let mut fused_custom_probs: Vec<Option<f32>> = vec![None; custom_heads.len()];
+
+    let hop_sec = args.hop_sec.clamp(0.05, CHUNK_DURATION_SEC);
+    println!(
+        "Inference hop: {:.2}s (patch {:.2}s), beams: {} (effective: {})",
+        hop_sec,
+        CHUNK_DURATION_SEC,
+        spatial.num_beams(),
+        spatial.effective_beams()
+    );
+    if max7219.enabled() {
+        println!("MAX7219 frame output: enabled");
+    }
+
+    let chunk_duration = Duration::from_secs_f32(hop_sec);
+    let mut next_process = Instant::now() + chunk_duration;
+    let mut frame_counter = 0u64;
+    let mut last_audio_rx = Instant::now();
+    let mut last_no_audio_warn = Instant::now();
+    let min_rms = args.min_rms.max(0.0);
+
+    while running.load(Ordering::Relaxed) {
+        // Drain audio queue.
+        let mut received_any = false;
+        while let Some(chunk) = capture.buffer_queue.pop() {
+            audio_ring.push_slice(&chunk);
+            received_any = true;
+        }
+        if let (Some(q), Some(ring)) = (capture.interleaved_queue.as_ref(), spatial_ring.as_mut()) {
+            while let Some(chunk) = q.pop() {
+                ring.push_interleaved(&chunk);
+                received_any = true;
+            }
+        }
+        if received_any {
+            last_audio_rx = Instant::now();
+        }
+        // Periodically check for dropped audio samples (queue overflow)
+        frame_counter += 1;
+        if frame_counter % 100 == 0 {
+            let dropped = capture.take_dropped_samples();
+            if dropped > 0 {
+                eprintln!(
+                    "⚠ Warning: Dropped {} audio samples in last 100 frames",
+                    dropped
+                );
+                eprintln!("   Consider: reducing --hop-sec or increasing buffer size");
+            }
+        }
+
+        let now = Instant::now();
+        let available = audio_ring.len();
+
+        if now.duration_since(last_audio_rx) > Duration::from_secs(2)
+            && now.duration_since(last_no_audio_warn) > Duration::from_secs(5)
+        {
+            eprintln!(
+                "⚠ No audio received for {:.1}s. If this persists, check microphone permissions/input device (try `--list-input-devices` and `--input-device ...`).",
+                now.duration_since(last_audio_rx).as_secs_f32()
+            );
+            last_no_audio_warn = now;
+        }
+
+        if available >= device_chunk && now >= next_process {
+            audio_ring.latest_into(device_chunk, &mut latest_device_audio);
+            let device_audio = latest_device_audio.as_slice();
+            let rms: f32 = (device_audio.iter().map(|x| x * x).sum::<f32>()
+                / device_audio.len() as f32)
+                .sqrt();
+
+            // Validate RMS is finite before processing
+            if !rms.is_finite() {
+                eprintln!("Warning: Invalid RMS value detected, skipping frame");
+                continue;
+            }
+
+            if rms >= min_rms {
+                fused_scores.clear();
+                fused_custom_probs.fill(None);
+                let mut ok_beams = 0usize;
+                let mut missing_embeddings_once = false;
+                let mut doa_deg: Option<f32> = None;
+
+                let mut total_fft_time = Duration::default();
+                let mut total_inference_time = Duration::default();
+
+                let mut infer_on_16k = |beam_samples_16k: &[f32]| {
+                    let spec = if args.profile {
+                        let t_fft_start = Instant::now();
+                        let spec = feature_extractor.compute_log_mel_spectrogram(beam_samples_16k);
+                        total_fft_time += t_fft_start.elapsed();
+                        spec
+                    } else {
+                        feature_extractor.compute_log_mel_spectrogram(beam_samples_16k)
+                    };
+
+                    let t_inf_start = if args.profile {
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
+
+                    match &mut model {
+                        ModelRuntime::Onnx(onnx_model) => {
+                            if let Ok(pred_view) = onnx_model.predict_with_embeddings(spec) {
+                                if fused_scores.len() != pred_view.scores.len() {
+                                    fused_scores.clear();
+                                    fused_scores.resize(pred_view.scores.len(), 0.0);
+                                }
+
+                                for (dst, src) in
+                                    fused_scores.iter_mut().zip(pred_view.scores.iter())
+                                {
+                                    if *src > *dst {
+                                        *dst = *src;
+                                    }
+                                }
+
+                                if !custom_heads.is_empty() {
+                                    match pred_view.embeddings {
+                                        Some(embeddings) => {
+                                            for (idx, runtime) in
+                                                custom_heads.iter_mut().enumerate()
+                                            {
+                                                if !runtime.enabled {
+                                                    continue;
+                                                }
+                                                match runtime.head.score_prob(embeddings) {
+                                                    Ok(mut prob) => {
+                                                        // Optionally OR-in specific base YAMNet class scores (e.g., stomach rumble)
+                                                        // into the head probability. This lets a head be "embedding-trained" while
+                                                        // still hard-linking to a few canonical YAMNet classes.
+                                                        if !runtime
+                                                            .head
+                                                            .extra_yamnet_class_ids()
+                                                            .is_empty()
+                                                        {
+                                                            let mut extra = 0.0f32;
+                                                            for &class_id in runtime
+                                                                .head
+                                                                .extra_yamnet_class_ids()
+                                                            {
+                                                                if let Some(&score) =
+                                                                    pred_view.scores.get(class_id)
+                                                                {
+                                                                    extra = extra.max(score);
+                                                                }
+                                                            }
+                                                            prob = prob.max(extra);
+                                                        }
+                                                        fused_custom_probs[idx] =
+                                                            Some(match fused_custom_probs[idx] {
+                                                                Some(prev) => prev.max(prob),
+                                                                None => prob,
+                                                            });
+                                                    }
+                                                    Err(err) => {
+                                                        eprintln!(
+                                                            "Disabling custom head '{}': {}",
+                                                            runtime.head.positive_label(),
+                                                            err
+                                                        );
+                                                        runtime.enabled = false;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            if !missing_embeddings_once {
+                                                eprintln!(
+                                                    "Disabling all custom heads: model output missing embeddings"
+                                                );
+                                                missing_embeddings_once = true;
+                                            }
+                                            for runtime in &mut custom_heads {
+                                                runtime.enabled = false;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                ok_beams += 1;
+                            }
+                        }
+                        #[cfg(feature = "rknn")]
+                        ModelRuntime::Rknn(rknn_model) => {
+                            if let Ok(scores) = rknn_model.predict(spec) {
+                                if fused_scores.len() != scores.len() {
+                                    fused_scores.clear();
+                                    fused_scores.resize(scores.len(), 0.0);
+                                }
+
+                                for (dst, src) in fused_scores.iter_mut().zip(scores.iter()) {
+                                    if *src > *dst {
+                                        *dst = *src;
+                                    }
+                                }
+                                ok_beams += 1;
+                            }
+                        }
+                    }
+
+                    if let Some(t0) = t_inf_start {
+                        total_inference_time += t0.elapsed();
+                    }
+                };
+
+                let spatial_ready = spatial_enabled
+                    && spatial_ring
+                        .as_ref()
+                        .map(|r| r.len_frames() >= device_chunk)
+                        .unwrap_or(false);
+
+                if spatial_ready {
+                    let ring = spatial_ring.as_ref().expect("spatial_ring must exist");
+                    ring.latest_into_frames(device_chunk, &mut latest_interleaved);
+
+                    // Convert to planar [ch][t] for the spatial scaffold.
+                    planar_channels.resize(device_chunk * spatial_channels, 0.0);
+                    for t in 0..device_chunk {
+                        let base = t * spatial_channels;
+                        for ch in 0..spatial_channels {
+                            planar_channels[ch * device_chunk + t] = latest_interleaved[base + ch];
+                        }
+                    }
+
+                    let mut channel_views: Vec<&[f32]> = Vec::with_capacity(spatial_channels);
+                    for ch in 0..spatial_channels {
+                        channel_views
+                            .push(&planar_channels[ch * device_chunk..(ch + 1) * device_chunk]);
+                    }
+
+                    doa_deg = spatial.process_multichannel(
+                        &channel_views,
+                        |_beam_id, _steer_deg, beam_device| {
+                            let beam_16k = resampler.process(beam_device, &mut resampled_buf);
+                            infer_on_16k(beam_16k);
+                        },
+                    );
+                } else {
+                    // Fallback: single mono inference (no duplicate work across beams).
+                    let audio_16k = resampler.process(device_audio, &mut resampled_buf);
+                    infer_on_16k(audio_16k);
+                }
+
+                if ok_beams > 0 {
+                    if args.profile {
+                        eprintln!(
+                            "FFT: {:.2}ms | Inference: {:.2}ms",
+                            total_fft_time.as_secs_f32() * 1000.0,
+                            total_inference_time.as_secs_f32() * 1000.0
+                        );
+                    }
+
+                    let smoothed = smoother.update(&fused_scores);
+                    let states = hysteresis.update(smoothed);
+
+                    let targets = classifier.check_targets_from_state(smoothed, states);
+                    let top_k_raw = classifier.get_top_k(smoothed, 5);
+                    let mut top_k: Vec<(usize, f32)> = top_k_raw
+                        .iter()
+                        .copied()
+                        .filter(|(class_id, score)| {
+                            let active = states.get(*class_id).copied().unwrap_or(false);
+                            *score >= args.threshold || active
+                        })
+                        .collect();
+                    // Ensure we always print at least one label so the runtime doesn't look "stuck".
+                    if top_k.is_empty() && !top_k_raw.is_empty() {
+                        top_k.push(top_k_raw[0]);
+                    }
+
+                    let mut custom_views: Vec<CustomHeadView<'_>> =
+                        Vec::with_capacity(custom_heads.len());
+                    for (idx, runtime) in custom_heads.iter_mut().enumerate() {
+                        if !runtime.enabled {
+                            continue;
+                        }
+                        if let Some(raw_prob) = fused_custom_probs[idx] {
+                            let smoothed_prob = runtime.smoother.update(&[raw_prob])[0];
+                            let active = runtime.hysteresis.update(&[smoothed_prob])[0];
+                            if active || smoothed_prob >= args.custom_head_off {
+                                custom_views.push(CustomHeadView {
+                                    label: runtime.head.positive_label(),
+                                    score: smoothed_prob,
+                                    active,
+                                });
+                            }
+                        }
+                    }
+
+                    if let Err(err) =
+                        display.update(&classifier, &targets, &top_k, rms, &custom_views, doa_deg)
+                    {
+                        eprintln!("Display error: {}", err);
+                    }
+                    if let Err(err) = max7219.update_direction(doa_deg) {
+                        eprintln!("MAX7219 frame write error: {}", err);
+                    }
+                } else {
+                    eprintln!("Inference warning: no beam produced a valid prediction");
+                }
+            } else if frame_counter % 20 == 0 {
+                // Throttle: print roughly once every ~20 loops when skipping inference.
+                eprintln!(
+                    "Audio RMS {:.5} below --min-rms {:.5}; skipping inference",
+                    rms, min_rms
+                );
+            }
+
+            next_process += chunk_duration;
+            while next_process <= now {
+                next_process += chunk_duration;
+            }
+            continue;
+        }
+
+        let sleep_for = if now < next_process {
+            (next_process - now).min(Duration::from_millis(10))
+        } else {
+            Duration::from_millis(2)
+        };
+        std::thread::sleep(sleep_for);
+    }
+
+    println!("\nStopped.");
+    Ok(())
+}
