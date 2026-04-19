@@ -29,60 +29,8 @@ TARGET_CLASSES = {
 TARGET_THRESHOLD = 0.1  # Lower threshold for target classes
 
 # ==========================================
-# AUDIO SETUP
-# ==========================================
-try:
-    import sounddevice as sd
-    print(f"Audio backend: sounddevice")
-    try:
-        print(f"Default input device: {sd.query_devices(kind='input')['name']}")
-    except Exception as e:
-        print(f"WARNING: Could not query default input device: {e}")
-        try:
-            print("Available devices:")
-            print(sd.query_devices())
-        except Exception as e2:
-            print(f"WARNING: Could not list devices either: {e2}")
-except ImportError:
-    print("ERROR: sounddevice not installed")
-    print("Run: pip install sounddevice")
-    exit(1)
-
-# ==========================================
-# TFLITE SETUP
-# ==========================================
-try:
-    import tflite_runtime.interpreter as tflite
-    print("TFLite backend: tflite_runtime")
-except ImportError:
-    import tensorflow.lite as tflite
-    print("TFLite backend: tensorflow.lite")
-
-interpreter = tflite.Interpreter(model_path="yamnet.tflite")
-interpreter.allocate_tensors()
-input_details = interpreter.get_input_details()
-output_details = interpreter.get_output_details()
-print(f"Model loaded: {input_details[0]['shape']}")
-
-# ==========================================
-# LOAD CLASS NAMES
-# ==========================================
-def load_class_names(csv_path='yamnet_class_map.csv'):
-    try:
-        with open(csv_path) as f:
-            reader = csv.reader(f)
-            next(reader)
-            return {int(row[0]): row[2] for row in reader}
-    except:
-        return {}
-
-CLASS_NAMES = load_class_names()
-print(f"Loaded {len(CLASS_NAMES)} class names")
-
-# ==========================================
 # FEATURE EXTRACTION (Mel Spectrogram)
 # ==========================================
-# Pre-compute mel filterbank
 STFT_WINDOW_SEC = 0.025
 STFT_HOP_SEC = 0.010
 MEL_BANDS = 64
@@ -91,19 +39,14 @@ MEL_MAX_HZ = 7500.0
 LOG_OFFSET = 0.001
 PATCH_FRAMES = 96
 
-WIN_LENGTH = int(STFT_WINDOW_SEC * SAMPLE_RATE)
-HOP_LENGTH = int(STFT_HOP_SEC * SAMPLE_RATE)
-N_FFT = 2 ** int(np.ceil(np.log2(WIN_LENGTH)))
-WINDOW = np.hanning(N_FFT).astype(np.float32)
-
 def hz_to_mel(hz):
     return 2595.0 * np.log10(1.0 + hz / 700.0)
 
 def mel_to_hz(mel):
     return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
 
-def create_mel_filterbank():
-    num_fft_bins = N_FFT // 2 + 1
+def create_mel_filterbank(n_fft):
+    num_fft_bins = n_fft // 2 + 1
     mel_min = hz_to_mel(MEL_MIN_HZ)
     mel_max = hz_to_mel(MEL_MAX_HZ)
     mel_points = np.linspace(mel_min, mel_max, MEL_BANDS + 2)
@@ -120,9 +63,7 @@ def create_mel_filterbank():
                 filterbank[i, j] = (upper - freq) / (upper - center)
     return filterbank
 
-MEL_FILTERBANK = create_mel_filterbank()
-
-def audio_to_spectrogram(waveform):
+def audio_to_spectrogram(waveform, mel_filterbank, n_fft, hop_length, window):
     """Convert audio waveform to log-mel spectrogram patch."""
     # Ensure float32 and correct length
     waveform = waveform.astype(np.float32)
@@ -132,19 +73,19 @@ def audio_to_spectrogram(waveform):
         waveform = waveform[:CHUNK_SAMPLES]
     
     # STFT
-    pad_length = N_FFT // 2
+    pad_length = n_fft // 2
     waveform_padded = np.pad(waveform, (pad_length, pad_length), mode='reflect')
     
     num_frames = PATCH_FRAMES
-    spectrogram = np.zeros((num_frames, N_FFT // 2 + 1), dtype=np.float32)
+    spectrogram = np.zeros((num_frames, n_fft // 2 + 1), dtype=np.float32)
     
     for i in range(num_frames):
-        start = i * HOP_LENGTH
-        frame = waveform_padded[start:start + N_FFT] * WINDOW
+        start = i * hop_length
+        frame = waveform_padded[start:start + n_fft] * window
         spectrogram[i] = np.abs(np.fft.rfft(frame))
     
     # Apply mel filterbank and log
-    mel_spec = np.dot(spectrogram, MEL_FILTERBANK.T)
+    mel_spec = np.dot(spectrogram, mel_filterbank.T)
     log_mel = np.log(mel_spec + LOG_OFFSET)
     
     return log_mel.reshape(1, PATCH_FRAMES, MEL_BANDS).astype(np.float32)
@@ -152,7 +93,7 @@ def audio_to_spectrogram(waveform):
 # ==========================================
 # INFERENCE
 # ==========================================
-def classify(spectrogram):
+def classify(interpreter, input_details, output_details, spectrogram):
     """Run inference and return predictions."""
     interpreter.set_tensor(input_details[0]['index'], spectrogram)
     interpreter.invoke()
@@ -161,7 +102,7 @@ def classify(spectrogram):
 # ==========================================
 # DISPLAY
 # ==========================================
-def format_predictions(predictions):
+def format_predictions(predictions, class_names):
     """Format predictions for display."""
     lines = []
     
@@ -181,7 +122,7 @@ def format_predictions(predictions):
     for idx in top_indices:
         conf = predictions[idx]
         if conf >= CONFIDENCE_THRESHOLD:
-            name = CLASS_NAMES.get(idx, f"class_{idx}")
+            name = class_names.get(idx, f"class_{idx}")
             # Truncate long names
             if len(name) > 25:
                 name = name[:22] + "..."
@@ -193,9 +134,66 @@ def format_predictions(predictions):
     return "\n".join(lines) if lines else None
 
 # ==========================================
+# LOAD CLASS NAMES
+# ==========================================
+def load_class_names(csv_path='yamnet_class_map.csv'):
+    try:
+        with open(csv_path) as f:
+            reader = csv.reader(f)
+            next(reader)
+            return {int(row[0]): row[2] for row in reader}
+    except:
+        return {}
+
+# ==========================================
 # MAIN LOOP
 # ==========================================
 def main():
+    # ==========================================
+    # AUDIO SETUP
+    # ==========================================
+    try:
+        import sounddevice as sd
+        print(f"Audio backend: sounddevice")
+        try:
+            print(f"Default input device: {sd.query_devices(kind='input')['name']}")
+        except Exception as e:
+            print(f"WARNING: Could not query default input device: {e}")
+            try:
+                print("Available devices:")
+                print(sd.query_devices())
+            except Exception as e2:
+                print(f"WARNING: Could not list devices either: {e2}")
+    except ImportError:
+        print("ERROR: sounddevice not installed")
+        print("Run: pip install sounddevice")
+        exit(1)
+
+    # ==========================================
+    # TFLITE SETUP
+    # ==========================================
+    try:
+        import tflite_runtime.interpreter as tflite
+        print("TFLite backend: tflite_runtime")
+    except ImportError:
+        import tensorflow.lite as tflite
+        print("TFLite backend: tensorflow.lite")
+
+    interpreter = tflite.Interpreter(model_path="yamnet.tflite")
+    interpreter.allocate_tensors()
+    input_details = interpreter.get_input_details()
+    output_details = interpreter.get_output_details()
+    print(f"Model loaded: {input_details[0]['shape']}")
+
+    class_names = load_class_names()
+    print(f"Loaded {len(class_names)} class names")
+
+    win_length = int(STFT_WINDOW_SEC * SAMPLE_RATE)
+    hop_length = int(STFT_HOP_SEC * SAMPLE_RATE)
+    n_fft = 2 ** int(np.ceil(np.log2(win_length)))
+    window = np.hanning(n_fft).astype(np.float32)
+    mel_filterbank = create_mel_filterbank(n_fft)
+
     print("\n" + "="*60)
     print("🎤 YAMNET REAL-TIME AUDIO CLASSIFIER")
     print("="*60)
@@ -243,12 +241,12 @@ def main():
                         rms = np.sqrt(np.mean(audio_chunk ** 2))
                         
                         # Convert to spectrogram and classify
-                        spectrogram = audio_to_spectrogram(audio_chunk)
-                        predictions = classify(spectrogram)
+                        spectrogram = audio_to_spectrogram(audio_chunk, mel_filterbank, n_fft, hop_length, window)
+                        predictions = classify(interpreter, input_details, output_details, spectrogram)
                         
                         # Display results
                         timestamp = time.strftime("%H:%M:%S")
-                        output = format_predictions(predictions)
+                        output = format_predictions(predictions, class_names)
                         
                         if output:
                             print(f"\n[{timestamp}] (RMS: {rms:.4f})")
