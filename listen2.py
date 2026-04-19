@@ -194,37 +194,51 @@ def format_predictions(predictions):
 # ==========================================
 # MAIN LOOP
 # ==========================================
-def main():
-    print("\n" + "="*60)
-    print("🎤 YAMNET REAL-TIME AUDIO CLASSIFIER")
-    print("="*60)
-    print(f"Listening... (Ctrl+C to stop)")
-    print(f"Chunk: {CHUNK_DURATION}s | Threshold: {CONFIDENCE_THRESHOLD*100:.0f}%")
-    print("-"*60)
-    
-    audio_buffer = deque(maxlen=CHUNK_SAMPLES)
-    
-    def audio_callback(indata, frames, time_info, status):
-        if status:
-            print(f"Audio status: {status}")
-        # Add samples to buffer
-        audio_buffer.extend(indata[:, 0])
-    
-    # Start audio stream
+def setup_audio_stream(callback):
+    """Start audio stream."""
     try:
         stream_ctx = sd.InputStream(
             samplerate=SAMPLE_RATE,
             channels=1,
             dtype=np.float32,
             blocksize=int(SAMPLE_RATE * 0.1),  # 100ms blocks
-            callback=audio_callback,
+            callback=callback,
         )
+        return stream_ctx
     except Exception as e:
         print(f"\nERROR: Failed to open microphone stream: {e}")
         print("If you're on macOS, ensure your terminal/IDE has Microphone permission.")
         print("Also verify an input device exists and supports the requested sample rate (16 kHz).")
+        return None
+
+def process_audio_chunk(audio_buffer):
+    """Process a single audio chunk from the buffer."""
+    if len(audio_buffer) < CHUNK_SAMPLES:
         return
 
+    # Get audio chunk
+    audio_chunk = np.array(list(audio_buffer))[-CHUNK_SAMPLES:]
+
+    # Skip if too quiet (silence detection)
+    rms = np.sqrt(np.mean(audio_chunk ** 2))
+
+    # Convert to spectrogram and classify
+    spectrogram = audio_to_spectrogram(audio_chunk)
+    predictions = classify(spectrogram)
+
+    # Display results
+    timestamp = time.strftime("%H:%M:%S")
+    output = format_predictions(predictions)
+
+    if output:
+        print(f"\n[{timestamp}] (RMS: {rms:.4f})")
+        print(output)
+    else:
+        # Show silence indicator
+        print(f"[{timestamp}] (quiet)", end='\r')
+
+def run_inference_loop(stream_ctx, audio_buffer):
+    """Run the continuous inference loop."""
     with stream_ctx:
         last_process_time = time.time()
         
@@ -234,34 +248,35 @@ def main():
                 
                 # Process every CHUNK_DURATION seconds
                 if current_time - last_process_time >= CHUNK_DURATION:
-                    if len(audio_buffer) >= CHUNK_SAMPLES:
-                        # Get audio chunk
-                        audio_chunk = np.array(list(audio_buffer))[-CHUNK_SAMPLES:]
-                        
-                        # Skip if too quiet (silence detection)
-                        rms = np.sqrt(np.mean(audio_chunk ** 2))
-                        
-                        # Convert to spectrogram and classify
-                        spectrogram = audio_to_spectrogram(audio_chunk)
-                        predictions = classify(spectrogram)
-                        
-                        # Display results
-                        timestamp = time.strftime("%H:%M:%S")
-                        output = format_predictions(predictions)
-                        
-                        if output:
-                            print(f"\n[{timestamp}] (RMS: {rms:.4f})")
-                            print(output)
-                        else:
-                            # Show silence indicator
-                            print(f"[{timestamp}] (quiet)", end='\r')
-                    
+                    process_audio_chunk(audio_buffer)
                     last_process_time = current_time
                 
                 time.sleep(0.05)  # Small sleep to reduce CPU usage
                 
         except KeyboardInterrupt:
             print("\n\nStopped.")
+
+def main():
+    print("\n" + "="*60)
+    print("🎤 YAMNET REAL-TIME AUDIO CLASSIFIER")
+    print("="*60)
+    print(f"Listening... (Ctrl+C to stop)")
+    print(f"Chunk: {CHUNK_DURATION}s | Threshold: {CONFIDENCE_THRESHOLD*100:.0f}%")
+    print("-"*60)
+
+    audio_buffer = deque(maxlen=CHUNK_SAMPLES)
+
+    def audio_callback(indata, frames, time_info, status):
+        if status:
+            print(f"Audio status: {status}")
+        # Add samples to buffer
+        audio_buffer.extend(indata[:, 0])
+
+    stream_ctx = setup_audio_stream(audio_callback)
+    if stream_ctx is None:
+        return
+
+    run_inference_loop(stream_ctx, audio_buffer)
 
 if __name__ == "__main__":
     main()
