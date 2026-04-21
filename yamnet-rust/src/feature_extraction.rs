@@ -150,8 +150,8 @@ impl FeatureExtractor {
                 let filter_row =
                     &self.mel_filterbank[(mel_idx * fft_bins)..((mel_idx + 1) * fft_bins)];
                 let mut acc = 0.0f32;
-                for bin in 0..fft_bins {
-                    acc += spec_row[bin] * filter_row[bin];
+                for (bin_spec, bin_filter) in spec_row.iter().zip(filter_row.iter()) {
+                    acc += bin_spec * bin_filter;
                 }
                 *mel_dst = acc;
             }
