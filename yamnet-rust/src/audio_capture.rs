@@ -111,9 +111,7 @@ impl AudioCapture {
                 .context("No input device available")?,
         };
 
-        let device_name = device
-            .name()
-            .context("Failed to query input device name")?;
+        let device_name = device.name().context("Failed to query input device name")?;
         println!("Input device: {}", device_name);
 
         // Get default config - most reliable cross-platform approach

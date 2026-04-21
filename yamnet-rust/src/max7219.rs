@@ -9,6 +9,18 @@ pub struct Max7219Scaffold {
 
 impl Max7219Scaffold {
     pub fn new(frame_path: Option<String>) -> Self {
+        if let Some(path_str) = &frame_path {
+            if let Some(parent) = std::path::Path::new(path_str).parent() {
+                if !parent.as_os_str().is_empty() {
+                    if let Err(e) = std::fs::create_dir_all(parent) {
+                        eprintln!(
+                            "⚠ Warning: MAX7219 frame file directory cannot be created: {}",
+                            e
+                        );
+                    }
+                }
+            }
+        }
         Self {
             frame_path: frame_path.map(PathBuf::from),
             last_bucket: None,
@@ -146,4 +158,3 @@ mod tests {
         assert!(count > 0);
     }
 }
-

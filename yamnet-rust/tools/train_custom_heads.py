@@ -316,7 +316,7 @@ def load_esc50_rows(esc50_root: Path, max_files_per_label: int, rng: random.Rand
 
 
 def stable_split(path: Path, val_ratio: float) -> str:
-    h = hashlib.md5(str(path).encode("utf-8")).hexdigest()
+    h = hashlib.sha256(str(path).encode("utf-8")).hexdigest()
     value = int(h[:8], 16) / 0xFFFFFFFF
     return "val" if value < val_ratio else "train"
 

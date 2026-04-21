@@ -144,7 +144,8 @@ fn parse_artifact(raw: &str) -> Result<CustomHeadArtifact> {
         scaler_std: extract_f32_array(raw, "scaler_std")?,
         weights: extract_f32_array(raw, "weights")?,
         bias: extract_f32(raw, "bias")?,
-        extra_yamnet_class_ids: extract_usize_array(raw, "extra_yamnet_class_ids").unwrap_or_default(),
+        extra_yamnet_class_ids: extract_usize_array(raw, "extra_yamnet_class_ids")
+            .unwrap_or_default(),
     })
 }
 
@@ -197,11 +198,12 @@ fn extract_usize_array(raw: &str, key: &str) -> Result<Vec<usize>> {
         if token.is_empty() {
             continue;
         }
-        out.push(
-            token.parse::<usize>().with_context(|| {
-                format!("Failed to parse key '{}' array value '{}' as usize", key, token)
-            })?,
-        );
+        out.push(token.parse::<usize>().with_context(|| {
+            format!(
+                "Failed to parse key '{}' array value '{}' as usize",
+                key, token
+            )
+        })?);
     }
     Ok(out)
 }
