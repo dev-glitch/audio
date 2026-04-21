@@ -8,6 +8,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use yamnet_rust::{
+    inference::PredictionView,
     audio_capture::{AudioCapture, ChannelMode},
     classifier::Classifier,
     custom_head::CustomHead,
@@ -743,58 +744,12 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                     }
                                 }
 
-                                if !custom_heads.is_empty() {
-                                    match pred_view.embeddings {
-                                        Some(embeddings) => {
-                                            for (idx, runtime) in custom_heads.iter_mut().enumerate() {
-                                                if !runtime.enabled {
-                                                    continue;
-                                                }
-                                                match runtime.head.score_prob(embeddings) {
-                                                    Ok(mut prob) => {
-                                                        // Optionally OR-in specific base YAMNet class scores (e.g., stomach rumble)
-                                                        // into the head probability. This lets a head be "embedding-trained" while
-                                                        // still hard-linking to a few canonical YAMNet classes.
-                                                        if !runtime.head.extra_yamnet_class_ids().is_empty() {
-                                                            let mut extra = 0.0f32;
-                                                            for &class_id in runtime.head.extra_yamnet_class_ids() {
-                                                                if let Some(&score) = pred_view.scores.get(class_id) {
-                                                                    extra = extra.max(score);
-                                                                }
-                                                            }
-                                                            prob = prob.max(extra);
-                                                        }
-                                                        fused_custom_probs[idx] = Some(
-                                                            match fused_custom_probs[idx] {
-                                                                Some(prev) => prev.max(prob),
-                                                                None => prob,
-                                                            },
-                                                        );
-                                                    }
-                                                    Err(err) => {
-                                                        eprintln!(
-                                                            "Disabling custom head '{}': {}",
-                                                            runtime.head.positive_label(),
-                                                            err
-                                                        );
-                                                        runtime.enabled = false;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        None => {
-                                            if !missing_embeddings_once {
-                                                eprintln!(
-                                                    "Disabling all custom heads: model output missing embeddings"
-                                                );
-                                                missing_embeddings_once = true;
-                                            }
-                                            for runtime in &mut custom_heads {
-                                                runtime.enabled = false;
-                                            }
-                                        }
-                                    }
-                                }
+                                update_custom_heads(
+                                    &mut custom_heads,
+                                    &mut fused_custom_probs,
+                                    &pred_view,
+                                    &mut missing_embeddings_once,
+                                );
 
                                 ok_beams += 1;
                             }
@@ -938,4 +893,63 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
 
     println!("\nStopped.");
     Ok(())
+}
+
+
+fn update_custom_heads(
+    custom_heads: &mut [CustomHeadRuntime],
+    fused_custom_probs: &mut [Option<f32>],
+    pred_view: &PredictionView<'_>,
+    missing_embeddings_once: &mut bool,
+) {
+    if custom_heads.is_empty() {
+        return;
+    }
+
+    match pred_view.embeddings {
+        Some(embeddings) => {
+            for (idx, runtime) in custom_heads.iter_mut().enumerate() {
+                if !runtime.enabled {
+                    continue;
+                }
+                match runtime.head.score_prob(embeddings) {
+                    Ok(mut prob) => {
+                        // Optionally OR-in specific base YAMNet class scores (e.g., stomach rumble)
+                        // into the head probability. This lets a head be "embedding-trained" while
+                        // still hard-linking to a few canonical YAMNet classes.
+                        if !runtime.head.extra_yamnet_class_ids().is_empty() {
+                            let mut extra = 0.0f32;
+                            for &class_id in runtime.head.extra_yamnet_class_ids() {
+                                if let Some(&score) = pred_view.scores.get(class_id) {
+                                    extra = extra.max(score);
+                                }
+                            }
+                            prob = prob.max(extra);
+                        }
+                        fused_custom_probs[idx] = Some(match fused_custom_probs[idx] {
+                            Some(prev) => prev.max(prob),
+                            None => prob,
+                        });
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "Disabling custom head '{}': {}",
+                            runtime.head.positive_label(),
+                            err
+                        );
+                        runtime.enabled = false;
+                    }
+                }
+            }
+        }
+        None => {
+            if !*missing_embeddings_once {
+                eprintln!("Disabling all custom heads: model output missing embeddings");
+                *missing_embeddings_once = true;
+            }
+            for runtime in custom_heads.iter_mut() {
+                runtime.enabled = false;
+            }
+        }
+    }
 }
