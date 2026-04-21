@@ -138,3 +138,116 @@ impl Ord for TopKMinItem {
             .then_with(|| other.idx.cmp(&self.idx))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    #[test]
+    fn test_classifier_new_valid_csv() {
+        let mut temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        writeln!(temp_file, "index,mid,display_name").unwrap();
+        writeln!(temp_file, "0,/m/09x0r,Speech").unwrap();
+        writeln!(temp_file, "1,/m/05zppz,\"Male speech, man speaking\"").unwrap();
+        writeln!(temp_file, "418,/m/01w250,Scream").unwrap();
+
+        let classifier = Classifier::new(temp_file.path()).expect("Failed to create classifier");
+
+        assert_eq!(classifier.class_names.len(), 419);
+        assert_eq!(classifier.class_names[0], "Speech");
+        assert_eq!(classifier.class_names[1], "Male speech, man speaking");
+        assert_eq!(classifier.class_names[418], "Scream");
+        assert_eq!(classifier.class_names[2], ""); // Uninitialized gaps are empty strings
+    }
+
+    #[test]
+    fn test_classifier_missing_file() {
+        let result = Classifier::new("non_existent_file.csv");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_get_top_k() {
+        let classifier = Classifier { class_names: vec![] };
+        let predictions = vec![0.1, 0.5, 0.2, 0.9, std::f32::NAN, 0.4];
+
+        // k = 0
+        let top0 = classifier.get_top_k(&predictions, 0);
+        assert!(top0.is_empty());
+
+        // k = 3
+        let top3 = classifier.get_top_k(&predictions, 3);
+        assert_eq!(top3.len(), 3);
+        assert_eq!(top3[0], (3, 0.9));
+        assert_eq!(top3[1], (1, 0.5));
+        assert_eq!(top3[2], (5, 0.4));
+
+        // k larger than predictions (only finite scores are kept)
+        let top_all = classifier.get_top_k(&predictions, 10);
+        assert_eq!(top_all.len(), 5);
+        assert_eq!(top_all[0], (3, 0.9));
+        assert_eq!(top_all[4], (0, 0.1));
+    }
+
+    #[test]
+    fn test_check_targets() {
+        let classifier = Classifier { class_names: vec![] };
+        let mut predictions = vec![0.0; 500]; // Target IDs are 0 and 418
+        predictions[0] = 0.8;
+        predictions[418] = 0.6;
+        predictions[10] = 0.9; // Not a target
+
+        let alerts = classifier.check_targets(&predictions, 0.7);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0], (0, 0.8));
+
+        let alerts_lower = classifier.check_targets(&predictions, 0.5);
+        assert_eq!(alerts_lower.len(), 2);
+        // Ordering should match iteration order in TARGET_CLASS_IDS which is [418, 0]
+        assert_eq!(alerts_lower[0], (418, 0.6));
+        assert_eq!(alerts_lower[1], (0, 0.8));
+    }
+
+    #[test]
+    fn test_check_targets_from_state() {
+        let classifier = Classifier { class_names: vec![] };
+        let mut predictions = vec![0.0; 500];
+        predictions[0] = 0.8;
+        predictions[418] = 0.6;
+
+        let mut states = vec![false; 500];
+        states[418] = true; // Only 418 is active
+
+        let alerts = classifier.check_targets_from_state(&predictions, &states);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0], (418, 0.6));
+
+        states[0] = true; // Both active
+        let alerts_both = classifier.check_targets_from_state(&predictions, &states);
+        assert_eq!(alerts_both.len(), 2);
+        assert_eq!(alerts_both[0], (418, 0.6));
+        assert_eq!(alerts_both[1], (0, 0.8));
+    }
+
+    #[test]
+    fn test_class_name_and_target_label() {
+        let mut class_names = vec!["".to_string(); 500];
+        class_names[0] = "Speech".to_string();
+        class_names[1] = "Other".to_string();
+        class_names[418] = "Scream".to_string();
+
+        let classifier = Classifier { class_names };
+
+        assert_eq!(classifier.class_name(0), "Speech");
+        assert_eq!(classifier.class_name(1), "Other");
+        assert_eq!(classifier.class_name(2), "Unknown");
+        assert_eq!(classifier.class_name(418), "Scream");
+
+        assert_eq!(classifier.target_label(0), "🗣️  SPEECH");
+        assert_eq!(classifier.target_label(1), "Other");
+        assert_eq!(classifier.target_label(2), "Unknown");
+        assert_eq!(classifier.target_label(418), "🚨 SCREAM");
+    }
+}
