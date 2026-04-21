@@ -108,9 +108,10 @@ impl SpatialFilterScaffold {
             return None;
         }
 
+        let active_channels = &channels[..used_channels];
         let max_lag = self.max_tdoa_lag_samples(used_channels);
         let observed =
-            estimate_pairwise_lags(channels, used_channels, max_lag, &self.mic_positions);
+            estimate_pairwise_lags(active_channels, max_lag, &self.mic_positions);
         let primary_doa = self.estimate_doa_from_lags(&observed);
 
         let beams = self.effective_beams();
@@ -123,7 +124,7 @@ impl SpatialFilterScaffold {
                 normalize_angle_deg(primary_doa + (beam_idx as f32 - mid) * step)
             };
 
-            self.delay_and_sum(channels, used_channels, frame_len, steer_deg);
+            self.delay_and_sum(active_channels, frame_len, steer_deg);
             per_beam(beam_idx, Some(steer_deg), &self.beam_buffer);
         }
 
@@ -187,8 +188,7 @@ impl SpatialFilterScaffold {
 
     fn delay_and_sum(
         &mut self,
-        channels: &[&[f32]],
-        used_channels: usize,
+        active_channels: &[&[f32]],
         frame_len: usize,
         steer_deg: f32,
     ) {
@@ -199,6 +199,7 @@ impl SpatialFilterScaffold {
         let dir_x = rad.cos();
         let dir_y = rad.sin();
         let fs = self.sample_rate as f32;
+        let used_channels = active_channels.len();
         self.delay_samples.clear();
         self.delay_samples.reserve(used_channels);
         for ch_idx in 0..used_channels {
@@ -209,7 +210,7 @@ impl SpatialFilterScaffold {
 
         for n in 0..frame_len {
             let mut sum = 0.0f32;
-            for (ch_idx, ch) in channels.iter().take(used_channels).enumerate() {
+            for (ch_idx, ch) in active_channels.iter().enumerate() {
                 // x_i(t) = s(t - tau_i), so align via x_i(t + tau_i)
                 let src_idx = n as f32 + self.delay_samples[ch_idx];
                 sum += sample_linear(ch, src_idx);
@@ -228,16 +229,16 @@ struct PairLag {
 }
 
 fn estimate_pairwise_lags(
-    channels: &[&[f32]],
-    used_channels: usize,
+    active_channels: &[&[f32]],
     max_lag: i32,
     mic_positions: &[MicPosition],
 ) -> Vec<PairLag> {
+    let used_channels = active_channels.len();
     let pairs = used_channels.saturating_sub(1) * used_channels / 2;
     let mut out = Vec::with_capacity(pairs);
     for i in 0..used_channels {
         for j in (i + 1)..used_channels {
-            let lag = estimate_lag_normalized(channels[i], channels[j], max_lag);
+            let lag = estimate_lag_normalized(active_channels[i], active_channels[j], max_lag);
             let weight = mic_positions[i].pair_distance_m(mic_positions[j]).max(0.01);
             out.push(PairLag {
                 i,
