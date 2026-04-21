@@ -15,8 +15,6 @@ Notes:
 - Audio is decoded via `datasets` (ffmpeg-backed) and re-saved as 16kHz mono WAV (PCM16).
 """
 
-from __future__ import annotations
-
 import argparse
 import csv
 import json
@@ -77,7 +75,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--streaming",
         action="store_true",
-        help="Use HF streaming mode (lower disk, slower). Default downloads parquet shards to cache_dir for faster random access.",
+        help="Use HF streaming mode (lower disk, slower). "
+             "Default downloads parquet shards to cache_dir for faster random access.",
     )
     p.add_argument("--seed", type=int, default=1337)
     return p.parse_args()
@@ -343,7 +342,6 @@ def _export_one(
 
 def main() -> None:
     args = parse_args()
-    rng = random.Random(args.seed)
 
     wanted_labels = {s.strip() for s in args.labels.split(",") if s.strip()}
     dev_rows, eval_rows, dev_meta, eval_meta = load_split_tables(args.cache_root)
