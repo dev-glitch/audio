@@ -12,6 +12,7 @@ import argparse
 import csv
 import json
 import random
+from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Tuple
 
@@ -36,15 +37,18 @@ MEL_MAX_HZ = 7500.0
 LOG_OFFSET = 0.001
 
 
+@dataclass
+class FeatureDatasetConfig:
+    negative_ratio: float
+    augment_copies: int
+    batch_size: int = 32
+
+
 def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--esc50-root", type=Path, required=True)
-    p.add_argument(
-        "--model-onnx", type=Path, default=Path("../yamnet_with_embeddings.onnx")
-    )
-    p.add_argument(
-        "--output-json", type=Path, default=Path("../human_rescue_head.json")
-    )
+    p.add_argument("--model-onnx", type=Path, default=Path("../yamnet_with_embeddings.onnx"))
+    p.add_argument("--output-json", type=Path, default=Path("../human_rescue_head.json"))
     p.add_argument(
         "--positive-labels",
         type=str,
@@ -187,17 +191,13 @@ def discover_model_outputs(sess: ort.InferenceSession) -> Tuple[str, str, int]:
     return in_name, score_name, score_dim
 
 
-def extract_feature(
-    sess: ort.InferenceSession, in_name: str, out_name: str, mel: np.ndarray
-) -> np.ndarray:
+def extract_feature(sess: ort.InferenceSession, in_name: str, out_name: str, mel: np.ndarray) -> np.ndarray:
     inp = mel[np.newaxis, :, :].astype(np.float32)
     out = sess.run([out_name], {in_name: inp})[0]
     return out[0].astype(np.float32)
 
 
-def extract_features_batch(
-    sess: ort.InferenceSession, in_name: str, out_name: str, mels: np.ndarray
-) -> np.ndarray:
+def extract_features_batch(sess: ort.InferenceSession, in_name: str, out_name: str, mels: np.ndarray) -> np.ndarray:
     """
     Run ONNX in batches to reduce Python overhead.
 
@@ -210,9 +210,7 @@ def extract_features_batch(
     return out.astype(np.float32)
 
 
-def load_esc50_samples(
-    esc50_root: Path, positive_labels: set, max_files_per_label: int, rng: random.Random
-):
+def load_esc50_samples(esc50_root: Path, positive_labels: set, max_files_per_label: int, rng: random.Random):
     meta_path = esc50_root / "meta" / "esc50.csv"
     audio_root = esc50_root / "audio"
     by_label = {}
@@ -251,15 +249,13 @@ def build_feature_dataset(
     out_name: str,
     positives: list,
     negatives: list,
-    negative_ratio: float,
-    augment_copies: int,
+    config: FeatureDatasetConfig,
     rng: random.Random,
-    batch_size: int = 32,
 ):
     train_x, train_y = [], []
     val_x, val_y = [], []
 
-    target_neg = int(len(positives) * max(0.1, negative_ratio))
+    target_neg = int(len(positives) * max(0.1, config.negative_ratio))
     rng.shuffle(negatives)
     negatives = negatives[:target_neg]
     all_samples = positives + negatives
@@ -290,7 +286,7 @@ def build_feature_dataset(
         batch_mels.append(mel)
         batch_targets.append(int(y))
         batch_is_val.append(is_val)
-        if len(batch_mels) >= batch_size:
+        if len(batch_mels) >= config.batch_size:
             flush_batch()
 
     for sample in all_samples:
@@ -303,7 +299,7 @@ def build_feature_dataset(
             enqueue(base_mel, sample["target"], is_val)
 
             if not is_val:
-                for _ in range(augment_copies):
+                for _ in range(config.augment_copies):
                     aug_wav = augment_waveform(patch, rng)
                     aug_mel = to_log_mel(aug_wav)
                     aug_mel = augment_log_mel(aug_mel, rng)
@@ -327,16 +323,17 @@ def main():
     positive_labels = {x.strip() for x in args.positive_labels.split(",") if x.strip()}
     print(f"Positive labels: {sorted(positive_labels)}")
 
-    sess = ort.InferenceSession(
-        str(args.model_onnx), providers=["CPUExecutionProvider"]
-    )
+    sess = ort.InferenceSession(str(args.model_onnx), providers=["CPUExecutionProvider"])
     in_name, out_name, feat_dim = discover_model_outputs(sess)
     print(f"Feature output: {out_name} (dim={feat_dim})")
 
-    positives, negatives = load_esc50_samples(
-        args.esc50_root, positive_labels, args.max_files_per_label, rng
-    )
+    positives, negatives = load_esc50_samples(args.esc50_root, positive_labels, args.max_files_per_label, rng)
     print(f"Loaded ESC-50 rows: positives={len(positives)} negatives={len(negatives)}")
+
+    config = FeatureDatasetConfig(
+        negative_ratio=args.negative_ratio,
+        augment_copies=args.augment_copies,
+    )
 
     train_x, train_y, val_x, val_y = build_feature_dataset(
         sess=sess,
@@ -344,8 +341,7 @@ def main():
         out_name=out_name,
         positives=positives,
         negatives=negatives,
-        negative_ratio=args.negative_ratio,
-        augment_copies=args.augment_copies,
+        config=config,
         rng=rng,
     )
 
