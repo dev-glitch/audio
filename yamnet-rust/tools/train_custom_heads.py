@@ -17,8 +17,8 @@ import csv
 import hashlib
 import json
 import random
-import time
 from pathlib import Path
+from timeit import default_timer as timer
 from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
@@ -440,7 +440,7 @@ def build_feature_dataset(
     batch_targets: List[int] = []
     batch_is_val: List[bool] = []
     enqueued = 0
-    t0 = time.time()
+    t0 = timer()
 
     def flush_batch():
         nonlocal batch_mels, batch_targets, batch_is_val
@@ -468,7 +468,7 @@ def build_feature_dataset(
         if len(batch_mels) >= batch_size:
             flush_batch()
         if progress_every and (enqueued % progress_every == 0):
-            elapsed = time.time() - t0
+            elapsed = timer() - t0
             print(
                 f"  ... feature extraction: mels={enqueued} train={len(train_x)} val={len(val_x)} elapsed={elapsed:.1f}s",
                 flush=True,
