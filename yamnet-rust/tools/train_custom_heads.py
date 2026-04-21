@@ -18,6 +18,7 @@ import hashlib
 import json
 import random
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Sequence, Tuple
 
@@ -418,19 +419,24 @@ def mix_with_background(fg: np.ndarray, bg: np.ndarray, rng: random.Random) -> n
     return mixed.astype(np.float32)
 
 
+@dataclass
+class DatasetConfig:
+    negative_ratio: float
+    augment_copies: int
+    mix_fire_aug: int
+    batch_size: int
+    progress_every: int
+
+
 def build_feature_dataset(
     sess: ort.InferenceSession,
     in_name: str,
     out_name: str,
     positives: Sequence[dict],
     negatives: Sequence[dict],
-    negative_ratio: float,
-    augment_copies: int,
-    mix_fire_aug: int,
     fire_patch_pool: Sequence[np.ndarray],
     rng: random.Random,
-    batch_size: int,
-    progress_every: int,
+    config: DatasetConfig,
 ):
     train_x, train_y = [], []
     val_x, val_y = [], []
@@ -465,16 +471,16 @@ def build_feature_dataset(
         batch_targets.append(int(y))
         batch_is_val.append(bool(is_val))
         enqueued += 1
-        if len(batch_mels) >= batch_size:
+        if len(batch_mels) >= config.batch_size:
             flush_batch()
-        if progress_every and (enqueued % progress_every == 0):
+        if config.progress_every and (enqueued % config.progress_every == 0):
             elapsed = time.time() - t0
             print(
                 f"  ... feature extraction: mels={enqueued} train={len(train_x)} val={len(val_x)} elapsed={elapsed:.1f}s",
                 flush=True,
             )
 
-    target_neg = int(len(positives) * max(0.1, negative_ratio))
+    target_neg = int(len(positives) * max(0.1, config.negative_ratio))
     negatives = list(negatives)
     rng.shuffle(negatives)
     negatives = negatives[:target_neg]
@@ -499,13 +505,13 @@ def build_feature_dataset(
                 continue
 
             if is_positive:
-                for _ in range(augment_copies):
+                for _ in range(config.augment_copies):
                     aug_wav = augment_waveform(patch, rng)
                     aug_mel = augment_log_mel(to_log_mel(aug_wav), rng)
                     enqueue(aug_mel, 1, False)
 
                 if fire_patch_pool:
-                    for _ in range(max(0, mix_fire_aug)):
+                    for _ in range(max(0, config.mix_fire_aug)):
                         fire_patch = fire_patch_pool[rng.randrange(len(fire_patch_pool))]
                         mixed = mix_with_background(patch, fire_patch, rng)
                         mixed_mel = augment_log_mel(to_log_mel(mixed), rng)
@@ -603,19 +609,23 @@ def main():
             f"positives={len(positives)} negatives={len(negatives)} hard_neg={len(hard_negatives)}"
         )
 
+        config = DatasetConfig(
+            negative_ratio=args.negative_ratio,
+            augment_copies=args.augment_copies,
+            mix_fire_aug=args.mix_fire_aug,
+            batch_size=int(args.embed_batch_size),
+            progress_every=int(args.progress_every),
+        )
+
         train_x, train_y, val_x, val_y = build_feature_dataset(
             sess=sess,
             in_name=in_name,
             out_name=out_name,
             positives=positives,
             negatives=negatives,
-            negative_ratio=args.negative_ratio,
-            augment_copies=args.augment_copies,
-            mix_fire_aug=args.mix_fire_aug,
             fire_patch_pool=fire_patch_pool,
             rng=rng,
-            batch_size=int(args.embed_batch_size),
-            progress_every=int(args.progress_every),
+            config=config,
         )
 
         print(
