@@ -27,6 +27,7 @@ pub struct SpatialFilterScaffold {
     delay_samples: Vec<f32>,
     doa_delay_samples: Vec<f32>,
     angle_grid_deg: Vec<f32>,
+    last_steer_deg: Option<f32>,
 }
 
 impl SpatialFilterScaffold {
@@ -57,6 +58,7 @@ impl SpatialFilterScaffold {
             delay_samples: Vec::new(),
             doa_delay_samples: vec![0.0; delay_len],
             angle_grid_deg: build_angle_grid_deg(4.0),
+            last_steer_deg: None,
         }
     }
 
@@ -195,16 +197,19 @@ impl SpatialFilterScaffold {
         self.beam_buffer.clear();
         self.beam_buffer.resize(frame_len, 0.0);
 
-        let rad = steer_deg.to_radians();
-        let dir_x = rad.cos();
-        let dir_y = rad.sin();
-        let fs = self.sample_rate as f32;
-        self.delay_samples.clear();
-        self.delay_samples.reserve(used_channels);
-        for ch_idx in 0..used_channels {
-            let pos = self.mic_positions[ch_idx];
-            let tau = -(pos.x_m * dir_x + pos.y_m * dir_y) / self.sound_speed_mps;
-            self.delay_samples.push(tau * fs);
+        if self.last_steer_deg != Some(steer_deg) || self.delay_samples.len() != used_channels {
+            let rad = steer_deg.to_radians();
+            let dir_x = rad.cos();
+            let dir_y = rad.sin();
+            let fs = self.sample_rate as f32;
+            self.delay_samples.clear();
+            self.delay_samples.reserve(used_channels);
+            for ch_idx in 0..used_channels {
+                let pos = self.mic_positions[ch_idx];
+                let tau = -(pos.x_m * dir_x + pos.y_m * dir_y) / self.sound_speed_mps;
+                self.delay_samples.push(tau * fs);
+            }
+            self.last_steer_deg = Some(steer_deg);
         }
 
         for n in 0..frame_len {
