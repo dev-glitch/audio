@@ -352,3 +352,23 @@ mod tests {
         }
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_feature_extractor_default() {
+        let extractor = FeatureExtractor::default();
+        assert_eq!(extractor.noise_alpha, 0.97);
+    }
+
+    #[test]
+    fn test_feature_extractor_new() {
+        let extractor = FeatureExtractor::new();
+        assert_eq!(extractor.noise_alpha, 0.97);
+
+        let patch_waveform_len = WIN_LENGTH + HOP_LENGTH * (PATCH_FRAMES - 1);
+        assert_eq!(extractor.padded_waveform.len(), patch_waveform_len);
+        assert_eq!(extractor.mel_linear.len(), PATCH_FRAMES * MEL_BANDS);
+    }
+}
