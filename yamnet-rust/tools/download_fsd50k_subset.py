@@ -21,6 +21,7 @@ import argparse
 import csv
 import json
 import random
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
@@ -28,7 +29,6 @@ import numpy as np
 import soundfile as sf
 from datasets import load_dataset
 from scipy import signal
-
 
 HF_DATASET = "philgzl/fsd50k"
 HF_BASE = f"https://huggingface.co/datasets/{HF_DATASET}/resolve/main"
@@ -251,25 +251,30 @@ def to_wav_16k(x: np.ndarray, sr: int) -> np.ndarray:
     return x
 
 
+@dataclass
+class ExportConfig:
+    out_root: Path
+    max_duration_sec: float
+    cache_dir: Path
+    streaming: bool
+
+
 def export_split(
     split_name: str,
     wanted: Dict[str, Tuple[str, str, str]],
-    out_root: Path,
-    max_duration_sec: float,
-    cache_dir: Path,
-    streaming: bool,
+    config: ExportConfig,
     seed: int,
 ) -> List[dict]:
     if not wanted:
         return []
 
     rng = random.Random(seed)
-    out_root.mkdir(parents=True, exist_ok=True)
+    config.out_root.mkdir(parents=True, exist_ok=True)
 
     remaining = dict(wanted)  # name -> (label, split, fname)
     manifest: List[dict] = []
 
-    if streaming:
+    if config.streaming:
         ds = load_dataset(HF_DATASET, split=split_name, streaming=True)
         it: Iterable[dict] = ds
         for ex in it:
@@ -277,16 +282,14 @@ def export_split(
             info = remaining.pop(name, None)
             if info is None:
                 continue
-            manifest.append(
-                _export_one(ex, split_name, info, out_root, max_duration_sec, rng)
-            )
+            manifest.append(_export_one(ex, split_name, info, config, rng))
             if len(manifest) % 25 == 0:
                 print(f"{split_name}: exported {len(manifest)} clips...")
             if not remaining:
                 break
     else:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        ds = load_dataset(HF_DATASET, split=split_name, cache_dir=str(cache_dir))
+        config.cache_dir.mkdir(parents=True, exist_ok=True)
+        ds = load_dataset(HF_DATASET, split=split_name, cache_dir=str(config.cache_dir))
         # Index names for fast lookup.
         name_to_idx: Dict[str, int] = {}
         for idx, name in enumerate(ds["name"]):
@@ -296,9 +299,7 @@ def export_split(
             if idx is None:
                 continue
             ex = ds[int(idx)]
-            manifest.append(
-                _export_one(ex, split_name, info, out_root, max_duration_sec, rng)
-            )
+            manifest.append(_export_one(ex, split_name, info, config, rng))
             remaining.pop(wanted_name, None)
             if len(manifest) % 25 == 0:
                 print(f"{split_name}: exported {len(manifest)} clips...")
@@ -314,8 +315,7 @@ def _export_one(
     ex: dict,
     split_name: str,
     info: Tuple[str, str, str],
-    out_root: Path,
-    max_duration_sec: float,
+    config: ExportConfig,
     rng: random.Random,
 ) -> dict:
     norm_label, split, fname = info
@@ -323,10 +323,10 @@ def _export_one(
     arr = np.asarray(audio["array"], dtype=np.float32)
     sr = int(audio["sampling_rate"])
 
-    arr = crop_audio(arr, sr, max_duration_sec, rng)
+    arr = crop_audio(arr, sr, config.max_duration_sec, rng)
     wav = to_wav_16k(arr, sr)
 
-    out_dir = out_root / norm_label / ("val" if split == "val" else "train")
+    out_dir = config.out_root / norm_label / ("val" if split == "val" else "train")
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"{split_name}_{fname}.wav"
     sf.write(out_path, wav, TARGET_SR, subtype="PCM_16")
@@ -343,7 +343,6 @@ def _export_one(
 
 def main() -> None:
     args = parse_args()
-    rng = random.Random(args.seed)
 
     wanted_labels = {s.strip() for s in args.labels.split(",") if s.strip()}
     dev_rows, eval_rows, dev_meta, eval_meta = load_split_tables(args.cache_root)
@@ -367,23 +366,24 @@ def main() -> None:
 
     out_root = args.out_root
     cache_dir = args.cache_root / "hf_datasets_cache"
-    manifest: List[dict] = []
-    manifest += export_split(
-        split_name="dev",
-        wanted=wanted_dev,
+    config = ExportConfig(
         out_root=out_root,
         max_duration_sec=args.max_duration_sec,
         cache_dir=cache_dir,
         streaming=args.streaming,
+    )
+
+    manifest: List[dict] = []
+    manifest += export_split(
+        split_name="dev",
+        wanted=wanted_dev,
+        config=config,
         seed=args.seed,
     )
     manifest += export_split(
         split_name="eval",
         wanted=wanted_eval,
-        out_root=out_root,
-        max_duration_sec=args.max_duration_sec,
-        cache_dir=cache_dir,
-        streaming=args.streaming,
+        config=config,
         seed=args.seed + 1,
     )
 
