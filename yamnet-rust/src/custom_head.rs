@@ -173,8 +173,8 @@ fn extract_f32(raw: &str, key: &str) -> Result<f32> {
 
 fn extract_f32_array(raw: &str, key: &str) -> Result<Vec<f32>> {
     let (start, end) = find_array_body(raw, key)?;
-    let mut out = Vec::new();
     let body = &raw[start..end];
+    let mut out = Vec::with_capacity(body.as_bytes().iter().filter(|&&b| b == b',').count() + 1);
     for token in body.split(',') {
         let token = token.trim();
         if token.is_empty() {
@@ -191,8 +191,8 @@ fn extract_f32_array(raw: &str, key: &str) -> Result<Vec<f32>> {
 
 fn extract_usize_array(raw: &str, key: &str) -> Result<Vec<usize>> {
     let (start, end) = find_array_body(raw, key)?;
-    let mut out = Vec::new();
     let body = &raw[start..end];
+    let mut out = Vec::with_capacity(body.as_bytes().iter().filter(|&&b| b == b',').count() + 1);
     for token in body.split(',') {
         let token = token.trim();
         if token.is_empty() {
@@ -210,7 +210,8 @@ fn extract_usize_array(raw: &str, key: &str) -> Result<Vec<usize>> {
 
 fn extract_string_array(raw: &str, key: &str) -> Result<Vec<String>> {
     let (start, end) = find_array_body(raw, key)?;
-    let mut out = Vec::new();
+    let body = &raw[start..end];
+    let mut out = Vec::with_capacity(body.as_bytes().iter().filter(|&&b| b == b',').count() + 1);
     let mut idx = start;
     while idx < end {
         idx = skip_ws_commas(raw, idx, end);
