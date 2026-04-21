@@ -81,16 +81,13 @@ impl FeatureExtractor {
         }
 
         // Remove DC per chunk for improved robustness in noisy USB audio paths.
-        let waveform_mean = waveform.iter().sum::<f32>() / waveform.len() as f32;
-        let waveform_rms = (waveform
-            .iter()
-            .map(|x| {
-                let y = *x - waveform_mean;
-                y * y
-            })
-            .sum::<f32>()
-            / waveform.len() as f32)
-            .sqrt();
+        let len = waveform.len() as f32;
+        let (sum, sum_sq) = waveform.iter().fold((0.0f32, 0.0f32), |(s, sq), &x| {
+            (s + x, sq + x * x)
+        });
+        let waveform_mean = sum / len;
+        let variance = (sum_sq / len) - (waveform_mean * waveform_mean);
+        let waveform_rms = variance.max(0.0).sqrt();
 
         let fft_bins = N_FFT / 2 + 1;
         let patch_waveform_len = WIN_LENGTH + HOP_LENGTH * (PATCH_FRAMES - 1);
