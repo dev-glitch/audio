@@ -21,6 +21,7 @@ import argparse
 import csv
 import json
 import random
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
@@ -29,11 +30,38 @@ import soundfile as sf
 from datasets import load_dataset
 from scipy import signal
 
-
 HF_DATASET = "philgzl/fsd50k"
 HF_BASE = f"https://huggingface.co/datasets/{HF_DATASET}/resolve/main"
 
 TARGET_SR = 16000
+
+
+@dataclass
+class DownloadConfig:
+    out_root: Path
+    cache_root: Path
+    labels: str
+    max_per_label: int
+    max_duration_sec: float
+    val_ratio_eval: float
+    streaming: bool
+    seed: int
+    wanted_labels: Set[str]
+
+    @classmethod
+    def from_args(cls, args: argparse.Namespace) -> DownloadConfig:
+        wanted_labels = {s.strip() for s in args.labels.split(",") if s.strip()}
+        return cls(
+            out_root=args.out_root,
+            cache_root=args.cache_root,
+            labels=args.labels,
+            max_per_label=args.max_per_label,
+            max_duration_sec=args.max_duration_sec,
+            val_ratio_eval=args.val_ratio_eval,
+            streaming=args.streaming,
+            seed=args.seed,
+            wanted_labels=wanted_labels,
+        )
 
 
 def parse_args() -> argparse.Namespace:
@@ -77,7 +105,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--streaming",
         action="store_true",
-        help="Use HF streaming mode (lower disk, slower). Default downloads parquet shards to cache_dir for faster random access.",
+        help="Use HF streaming mode (lower disk, slower). "
+             "Default downloads parquet shards to cache_dir for faster random access.",
     )
     p.add_argument("--seed", type=int, default=1337)
     return p.parse_args()
@@ -167,20 +196,17 @@ def build_wanted_maps(
     eval_rows: List[dict],
     dev_meta: Dict[str, dict],
     eval_meta: Dict[str, dict],
-    wanted_labels: Set[str],
-    max_per_label: int,
-    val_ratio_eval: float,
-    seed: int,
+    config: DownloadConfig,
 ) -> Tuple[Dict[str, Tuple[str, str, str]], Dict[str, Tuple[str, str, str]]]:
     """
     Returns:
       wanted_dev: name -> (norm_label, split, fname)
       wanted_eval: name -> (norm_label, split, fname)
     """
-    rng = random.Random(seed)
+    rng = random.Random(config.seed)
 
-    per_label_dev: Dict[str, List[Tuple[str, str]]] = {lab: [] for lab in wanted_labels}
-    per_label_eval: Dict[str, List[Tuple[str, str]]] = {lab: [] for lab in wanted_labels}
+    per_label_dev: Dict[str, List[Tuple[str, str]]] = {lab: [] for lab in config.wanted_labels}
+    per_label_eval: Dict[str, List[Tuple[str, str]]] = {lab: [] for lab in config.wanted_labels}
 
     for row in dev_rows:
         fname = row["fname"]
@@ -188,7 +214,7 @@ def build_wanted_maps(
         if not ok_license(license_url):
             continue
         labels = {s.strip() for s in row["labels"].split(",") if s.strip()}
-        hit = labels & wanted_labels
+        hit = labels & config.wanted_labels
         if not hit:
             continue
         split = row.get("split", "train")
@@ -201,10 +227,10 @@ def build_wanted_maps(
         if not ok_license(license_url):
             continue
         labels = {s.strip() for s in row["labels"].split(",") if s.strip()}
-        hit = labels & wanted_labels
+        hit = labels & config.wanted_labels
         if not hit:
             continue
-        split = stable_val_split(fname, val_ratio_eval)
+        split = stable_val_split(fname, config.val_ratio_eval)
         for lab in hit:
             per_label_eval[lab].append((fname, split))
 
@@ -212,18 +238,18 @@ def build_wanted_maps(
     wanted_dev: Dict[str, Tuple[str, str, str]] = {}
     wanted_eval: Dict[str, Tuple[str, str, str]] = {}
 
-    for lab in sorted(wanted_labels):
+    for lab in sorted(config.wanted_labels):
         items = per_label_dev[lab]
         rng.shuffle(items)
-        items = items[:max_per_label]
+        items = items[: config.max_per_label]
         for fname, split in items:
             name = f"dev_audio/{fname}_0.ogg"
             wanted_dev[name] = (normalize_label(lab), split, fname)
 
-    for lab in sorted(wanted_labels):
+    for lab in sorted(config.wanted_labels):
         items = per_label_eval[lab]
         rng.shuffle(items)
-        items = items[:max_per_label]
+        items = items[: config.max_per_label]
         for fname, split in items:
             name = f"eval_audio/{fname}_0.ogg"
             wanted_eval[name] = (normalize_label(lab), split, fname)
@@ -254,22 +280,20 @@ def to_wav_16k(x: np.ndarray, sr: int) -> np.ndarray:
 def export_split(
     split_name: str,
     wanted: Dict[str, Tuple[str, str, str]],
-    out_root: Path,
-    max_duration_sec: float,
     cache_dir: Path,
-    streaming: bool,
-    seed: int,
+    seed_offset: int,
+    config: DownloadConfig,
 ) -> List[dict]:
     if not wanted:
         return []
 
-    rng = random.Random(seed)
-    out_root.mkdir(parents=True, exist_ok=True)
+    rng = random.Random(config.seed + seed_offset)
+    config.out_root.mkdir(parents=True, exist_ok=True)
 
     remaining = dict(wanted)  # name -> (label, split, fname)
     manifest: List[dict] = []
 
-    if streaming:
+    if config.streaming:
         ds = load_dataset(HF_DATASET, split=split_name, streaming=True)
         it: Iterable[dict] = ds
         for ex in it:
@@ -277,9 +301,7 @@ def export_split(
             info = remaining.pop(name, None)
             if info is None:
                 continue
-            manifest.append(
-                _export_one(ex, split_name, info, out_root, max_duration_sec, rng)
-            )
+            manifest.append(_export_one(ex, split_name, info, config.out_root, config.max_duration_sec, rng))
             if len(manifest) % 25 == 0:
                 print(f"{split_name}: exported {len(manifest)} clips...")
             if not remaining:
@@ -296,9 +318,7 @@ def export_split(
             if idx is None:
                 continue
             ex = ds[int(idx)]
-            manifest.append(
-                _export_one(ex, split_name, info, out_root, max_duration_sec, rng)
-            )
+            manifest.append(_export_one(ex, split_name, info, config.out_root, config.max_duration_sec, rng))
             remaining.pop(wanted_name, None)
             if len(manifest) % 25 == 0:
                 print(f"{split_name}: exported {len(manifest)} clips...")
@@ -343,53 +363,44 @@ def _export_one(
 
 def main() -> None:
     args = parse_args()
-    rng = random.Random(args.seed)
+    config = DownloadConfig.from_args(args)
 
-    wanted_labels = {s.strip() for s in args.labels.split(",") if s.strip()}
-    dev_rows, eval_rows, dev_meta, eval_meta = load_split_tables(args.cache_root)
+    dev_rows, eval_rows, dev_meta, eval_meta = load_split_tables(config.cache_root)
     wanted_dev, wanted_eval = build_wanted_maps(
         dev_rows=dev_rows,
         eval_rows=eval_rows,
         dev_meta=dev_meta,
         eval_meta=eval_meta,
-        wanted_labels=wanted_labels,
-        max_per_label=args.max_per_label,
-        val_ratio_eval=args.val_ratio_eval,
-        seed=args.seed,
+        config=config,
     )
 
     print("wanted counts:")
-    for lab in sorted(wanted_labels):
+    for lab in sorted(config.wanted_labels):
         norm = normalize_label(lab)
         dev_n = sum(1 for v in wanted_dev.values() if v[0] == norm)
         eval_n = sum(1 for v in wanted_eval.values() if v[0] == norm)
         print(f"  {lab} -> {norm}: dev={dev_n} eval={eval_n}")
 
-    out_root = args.out_root
-    cache_dir = args.cache_root / "hf_datasets_cache"
+    cache_dir = config.cache_root / "hf_datasets_cache"
     manifest: List[dict] = []
     manifest += export_split(
         split_name="dev",
         wanted=wanted_dev,
-        out_root=out_root,
-        max_duration_sec=args.max_duration_sec,
         cache_dir=cache_dir,
-        streaming=args.streaming,
-        seed=args.seed,
+        seed_offset=0,
+        config=config,
     )
     manifest += export_split(
         split_name="eval",
         wanted=wanted_eval,
-        out_root=out_root,
-        max_duration_sec=args.max_duration_sec,
         cache_dir=cache_dir,
-        streaming=args.streaming,
-        seed=args.seed + 1,
+        seed_offset=1,
+        config=config,
     )
 
-    out_root.mkdir(parents=True, exist_ok=True)
-    (out_root / "MANIFEST.json").write_text(json.dumps({"entries": manifest}, indent=2))
-    print(f"wrote manifest: {out_root / 'MANIFEST.json'}")
+    config.out_root.mkdir(parents=True, exist_ok=True)
+    (config.out_root / "MANIFEST.json").write_text(json.dumps({"entries": manifest}, indent=2))
+    print(f"wrote manifest: {config.out_root / 'MANIFEST.json'}")
 
 
 if __name__ == "__main__":
