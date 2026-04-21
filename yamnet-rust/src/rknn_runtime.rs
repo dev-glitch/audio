@@ -100,6 +100,18 @@ struct rknn_output_extend {
     frame_id: u64,
 }
 
+// Compile-time assertions: ensure FFI struct sizes match the RKNN Toolkit2 1.6.x
+// C SDK on 64-bit targets. If these fail after an SDK update, the struct
+// definitions above must be updated to match the new ABI before the code will
+// compile — preventing silent memory corruption.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<rknn_init_extend>() == 168, "rknn_init_extend size mismatch");
+    assert!(std::mem::size_of::<rknn_run_extend>() == 24, "rknn_run_extend size mismatch");
+    assert!(std::mem::size_of::<rknn_input>() == 32, "rknn_input size mismatch");
+    assert!(std::mem::size_of::<rknn_output>() == 32, "rknn_output size mismatch");
+};
+
 struct OutputReleaseGuard {
     context: rknn_context,
     outputs: *mut rknn_output,

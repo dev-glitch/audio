@@ -151,7 +151,7 @@ if [[ "$RUN_SPEED_PASS" != "0" ]]; then
   if [[ -n "$PERF_BASELINE_DIR" ]]; then
     compare_args+=(--baseline-dir "$PERF_BASELINE_DIR" --fail-on-regression)
   fi
-  python3 tools/compare_speed_pass_json.py "${compare_args[@]}"
+  cargo run --bin speed_pass_compare -- "${compare_args[@]}"
 
   echo "  speed_pass summaries: $SPEED_PASS_LOG_DIR"
   echo "  speed_pass report:    $SPEED_PASS_REPORT_JSON"

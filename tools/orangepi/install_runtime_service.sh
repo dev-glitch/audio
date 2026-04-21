@@ -129,7 +129,7 @@ if [[ -z "${REMOTE_ROOT}" ]]; then
 fi
 
 configure_ssh
-python3 "${REPO_ROOT}/tools/orangepi/check_orangepi_preflight.py" --mode service-install
+cargo run --manifest-path "${REPO_ROOT}/yamnet-rust/Cargo.toml" --bin orangepi_preflight -- --mode service-install
 
 for path in \
   "${REPO_ROOT}/tools/orangepi/run_uma16_runtime.sh" \

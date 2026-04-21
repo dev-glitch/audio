@@ -15,14 +15,14 @@ MIC_PRESET="${YAMNET_MIC_PRESET:-uma16-mirrored}"
 SPATIAL_CHANNELS="${YAMNET_SPATIAL_CHANNELS:-16}"
 SPATIAL_CHANNEL_MAP="${YAMNET_SPATIAL_CHANNEL_MAP:-0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}"
 NUM_BEAMS="${YAMNET_NUM_BEAMS:-3}"
-HOP_SEC="${YAMNET_HOP_SEC:-0.48}"
+HOP_SEC="${YAMNET_HOP_SEC:-0.96}"
 STARTUP_SILENCE_SEC="${YAMNET_STARTUP_SILENCE_SEC:-0}"
 STARTUP_SILENCE_RMS="${YAMNET_STARTUP_SILENCE_RMS:-0.0015}"
 MIN_RMS="${YAMNET_MIN_RMS:-0.0001}"
 DOA_MIN_RMS="${YAMNET_DOA_MIN_RMS:-0.0002}"
 DOA_MIN_CONFIDENCE="${YAMNET_DOA_MIN_CONFIDENCE:-0.00002}"
-DOA_SMOOTH_ALPHA="${YAMNET_DOA_SMOOTH_ALPHA:-0.92}"
-DOA_HOLD_FRAMES="${YAMNET_DOA_HOLD_FRAMES:-8}"
+DOA_SMOOTH_ALPHA="${YAMNET_DOA_SMOOTH_ALPHA:-0.70}"
+DOA_HOLD_FRAMES="${YAMNET_DOA_HOLD_FRAMES:-2}"
 DOA_SECTOR="${YAMNET_DOA_SECTOR:-full}"
 MULTI_SOURCE="${YAMNET_MULTI_SOURCE:-on}"
 MAX_SOURCES="${YAMNET_MAX_SOURCES:-3}"
@@ -33,9 +33,14 @@ RECOGNITION_LOG_FILE="${YAMNET_RECOGNITION_LOG_FILE:-/tmp/yamnet-orangepi-recogn
 DOA_LOG_FILE="${YAMNET_DOA_LOG_FILE:-/tmp/yamnet-orangepi-doa.csv}"
 MAX7219_FRAME_FILE="${YAMNET_MAX7219_FRAME_FILE:-}"
 EXTRA_ARGS="${YAMNET_EXTRA_ARGS:-}"
+supports_multi_source="off"
 
 if command -v amixer >/dev/null 2>&1; then
   amixer -c UMA16v2 sset 'Mic',0 "${UMA_CAPTURE_VOLUME}" cap >/dev/null 2>&1 || true
+fi
+
+if "${RUNTIME_DIR}/target/release/yamnet-rust" --help 2>&1 | grep -q -- '--multi-source'; then
+  supports_multi_source="on"
 fi
 
 cmd=(
@@ -58,10 +63,15 @@ cmd=(
   --doa-smooth-alpha "${DOA_SMOOTH_ALPHA}"
   --doa-hold-frames "${DOA_HOLD_FRAMES}"
   --doa-sector "${DOA_SECTOR}"
-  --multi-source "${MULTI_SOURCE}"
-  --max-sources "${MAX_SOURCES}"
-  --multi-source-log-file "${MULTI_SOURCE_LOG_FILE}"
 )
+
+if [[ "${supports_multi_source}" == "on" ]]; then
+  cmd+=(
+    --multi-source "${MULTI_SOURCE}"
+    --max-sources "${MAX_SOURCES}"
+    --multi-source-log-file "${MULTI_SOURCE_LOG_FILE}"
+  )
+fi
 
 if [[ -n "${SPATIAL_CHANNEL_MAP}" ]]; then
   cmd+=(--spatial-channel-map "${SPATIAL_CHANNEL_MAP}")

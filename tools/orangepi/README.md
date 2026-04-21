@@ -37,7 +37,7 @@ current board state, active warnings, and field-validation notes.
   - adds/removes the `192.168.77.1` alias for an isolated direct link
   - does not touch Internet Sharing, NAT, or IP forwarding
 - `build_cross_linux_arm64.sh`
-  - cross-builds `yamnet-rust` and `speed_pass` for `aarch64-unknown-linux-gnu`
+  - cross-builds `yamnet-rust`, `speed_pass`, and `orangepi_live_view` for `aarch64-unknown-linux-gnu`
   - reuses the selected board image as the Linux runtime/sysroot reference
   - avoids any package downloads on the Orange Pi itself
 - `deploy_direct_link_bundle.sh`
@@ -52,32 +52,37 @@ current board state, active warnings, and field-validation notes.
   - verifies staged hashes, runs `systemd-analyze verify`, and installs only after the verifier passes
 - `run_uma16_runtime.sh`
   - launches the runtime with the tuned UMA defaults discovered during bring-up
-  - enables Orange Pi multi-source mode by default and writes the structured JSONL side log
+  - enables Orange Pi multi-source mode by default when the deployed `yamnet-rust` binary supports those CLI flags
+  - automatically skips `--multi-source*` on older deployed ARM binaries so the service still starts
 - `verify_runtime_bundle_remote.sh`
   - board-local integrity check for launcher shebangs, ELF headers, env/service headers, and key runtime assets
+  - hard-fails on runtime-critical files; checks `orangepi_live_view` only when that diagnostic binary is present
   - used both during service install and via `ExecStartPre=` on later restarts
-- `check_orangepi_preflight.py`
+- `yamnet-rust/src/bin/orangepi_preflight.rs`
   - verifies required local files exist for runtime/bootstrap/deploy/install workflows
+  - rejects unknown `--mode` values instead of silently succeeding
   - checks launcher/env/live-view/service path alignment before the board is touched
 - `run_known_angle_capture_roundtrip.sh`
   - runs `channel_corr_helper` mapping preflight over SSH when a spatial map is not already supplied
   - launches the helper-guided known-angle capture session on the Orange Pi
   - pulls manifests and helper artifacts back to the Mac
   - runs local replay scoring, aggregate diagnostics, and runtime-log summaries by default
-- `live_recognition_doa_view.py`
+- `yamnet-rust/src/bin/orangepi_live_view.rs`
   - merges `/tmp/yamnet-orangepi-recognition.csv`, `/tmp/yamnet-orangepi-doa.csv`, and `/tmp/yamnet-orangepi-multi-source.jsonl` by timestamp
   - prints one live stream with label + primary DoA + retained multi-source arrows/labels + confidence + decision reason
 - `live_recognition_doa_view.sh`
-  - SSH wrapper that runs `live_recognition_doa_view.py` on the Orange Pi from one local terminal
+  - SSH wrapper that runs an incremental remote `python3` viewer on the Orange Pi from one local terminal
+  - supports `--mode text` and `--mode compass`
+  - follows the log files incrementally instead of re-reading full tails every refresh
   - can point at an alternate multi-source JSONL path with `--multi-source-jsonl`
-- `runtime_log_utils.py`
+- `yamnet-rust/src/runtime_log_tools.rs`
   - shared parser/formatting helpers used by the live viewer and the offline runtime-log reporter
-- `summarize_runtime_logs.py`
+- `yamnet-rust/src/bin/runtime_log_report.rs`
   - summarizes recognition CSV + DoA CSV + multi-source JSONL into JSON/text reports
   - reports source-count distribution, churn, DoA status ratios, and silence-dominant custom-head activations
 - `validate_orangepi_offline.sh`
   - runs the non-hardware validation wall from one command
-  - executes fmt/test/clippy, defaults/preflight checks, Python tests, shell syntax checks, replay scoring, and runtime-log reporting
+  - executes fmt/test/clippy, Rust defaults/preflight checks, Rust tooling tests/help smokes, shell syntax checks, replay scoring, and runtime-log reporting
 - `yamnet-orangepi.service`
   - systemd unit for auto-starting the runtime at boot
   - now runs `verify_runtime_bundle_remote.sh` in `ExecStartPre=`
@@ -98,7 +103,7 @@ current board state, active warnings, and field-validation notes.
 3. `./tools/orangepi/setup_mac_direct_eth.sh`
 4. Insert the card into the Orange Pi, connect Ethernet, power the board, and wait 1-2 minutes.
 5. `IMAGE_PATH=/tmp/armbian-opi5pro/orangepi5pro_armbian_vendor_minimal.img ./tools/orangepi/build_cross_linux_arm64.sh`
-6. `python3 tools/orangepi/check_orangepi_preflight.py --mode runtime`
+6. `cargo run --manifest-path yamnet-rust/Cargo.toml --bin orangepi_preflight -- --mode runtime`
 7. `bash tools/orangepi/validate_orangepi_offline.sh --skip-replay`
 8. `./tools/orangepi/deploy_direct_link_bundle.sh`
 9. `./tools/orangepi/install_runtime_service.sh`
@@ -122,7 +127,7 @@ By default this script:
 - pulls the artifacts into `artifacts/orangepi_known_angle_roundtrip/<run_id>/`
 - runs `yamnet-rust/tools/score_capture_dir.sh`
 - runs `yamnet-rust/tools/replay_score_report.sh`
-- runs `tools/orangepi/summarize_runtime_logs.py`
+- runs `cargo run --manifest-path yamnet-rust/Cargo.toml --bin runtime_log_report -- ...`
 
 Use `--skip-local-score`, `--skip-local-report`, or `--no-pull` if you only want raw remote captures.
 
@@ -137,29 +142,40 @@ bash tools/orangepi/validate_orangepi_offline.sh
 This command:
 - runs `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets --all-features -D warnings`
 - runs the Orange Pi defaults and preflight checks
-- runs the host-side Python/unit-test and shell-syntax surfaces
+- runs the host-side Rust tooling tests/help checks and shell-syntax surfaces
 - replays the committed known-angle captures with the current release binary
 - writes a runtime-log report summarizing retained source counts and silence-dominant custom-head activations
 
 For UMA-16 replay scoring, keep the resolved `--spatial-channel-map` from the helper artifact in the loop. The roundtrip script threads it into local scoring automatically after channel-map preflight.
 
-## Single-Terminal Live Speech View
+## Single-Terminal Live Views
 
-After deployment (so the viewer script exists on the Pi), run:
+Text view:
 
 ```bash
-bash tools/orangepi/live_recognition_doa_view.sh --speech-only
+bash tools/orangepi/live_recognition_doa_view.sh --mode text --show-deg
+```
+
+Compass dashboard:
+
+```bash
+bash tools/orangepi/live_recognition_doa_view.sh --mode compass
 ```
 
 Behavior:
-- By default, the viewer starts from the current file tails and only prints fresh merged rows appended after launch.
+- By default, the viewer starts from the current file tails and only shows fresh merged rows appended after launch.
+- The wrapper now runs one remote `python3` session and follows the recognition / DoA / multi-source logs incrementally, so refreshes are faster and stall less than the old whole-file polling path.
+- If the board is not emitting multi-source JSON at all, the viewer now emits the newest merged recognition/DoA frame immediately instead of waiting one extra frame.
+- `--mode text` prints `src1` / `src2` / `src3` source slots explicitly instead of one compact `sources` blob.
+- `--mode compass` redraws a three-card terminal dashboard for the current frame.
 - To replay existing merged rows first, add `--from-beginning`.
+- To keep the old Speech-only focus, add `--speech-only`.
 - By default, the viewer shows a direction arrow (`↑ ↗ → ↘ ↓ ↙ ← ↖`) instead of numeric angles.
 - Add `--show-deg` to include numeric `angle_deg(final)` and `raw_deg` columns for debugging.
 - Add `--deg-360` with `--show-deg` if you prefer `0..360` display for the final angle.
-- The merged line now includes `sources`, a compact `arrow + label` list built from the multi-source JSONL log.
+- The viewer renders up to three source slots/cards from the multi-source JSONL log when that log is available.
+- If the deployed ARM binary is older and does not support `--multi-source`, the launcher skips those flags automatically and the viewer falls back to recognition-top-label slots plus the primary DoA only.
 - Pass `--multi-source-jsonl /tmp/alt.jsonl` if you want to inspect a different structured log path.
-- To see all labels instead of Speech-only, omit `--speech-only`.
 
 ## UMA-16 Constraint
 
@@ -174,14 +190,16 @@ The official Orange Pi Ubuntu `25.02` image boots and reaches the direct link, b
   - `--spatial-channel-map 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15`
   - `--multi-source on`
   - `--max-sources 3`
+  - `--hop-sec 0.96`
   - `--startup-silence-sec 0`
   - `--min-rms 0.0001`
   - `--doa-min-rms 0.0002`
   - `--doa-min-confidence 0.00002`
-  - `--doa-smooth-alpha 0.92`
-  - `--doa-hold-frames 8`
-- These base UMA settings are encoded in `run_uma16_runtime.sh` and `yamnet-orangepi.env`; the launcher now also carries the default-on multi-source flags and JSONL path.
-- The service now writes recognition diagnostics to `/tmp/yamnet-orangepi-recognition.csv`, DoA diagnostics to `/tmp/yamnet-orangepi-doa.csv`, and retained multi-source candidates to `/tmp/yamnet-orangepi-multi-source.jsonl` on the board.
+  - `--doa-smooth-alpha 0.70`
+  - `--doa-hold-frames 2`
+- These base UMA settings are encoded in `run_uma16_runtime.sh` and `yamnet-orangepi.env`; the launcher now probes `yamnet-rust --help` and only passes the multi-source flags when the deployed binary actually supports them.
+- The current connected board is still running an older ARM `yamnet-rust` binary that does not accept `--multi-source`, so the service stays up but does not yet emit `/tmp/yamnet-orangepi-multi-source.jsonl`.
+- Recognition diagnostics still write to `/tmp/yamnet-orangepi-recognition.csv` and DoA diagnostics to `/tmp/yamnet-orangepi-doa.csv` on the board.
 
 ## Current Constraint
 

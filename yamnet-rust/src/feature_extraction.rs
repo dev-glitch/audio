@@ -121,13 +121,10 @@ impl FeatureExtractor {
     #[inline]
     pub fn compute_log_mel_spectrogram_into(&mut self, waveform: &[f32], out: &mut Vec<f32>) {
         out.clear();
-        if out.capacity() < LOG_MEL_LEN {
-            out.reserve_exact(LOG_MEL_LEN);
-        }
-        // SAFETY: the helper below writes every element before the vector is read.
-        unsafe {
-            out.set_len(LOG_MEL_LEN);
-        }
+        // Safe initialization: resize fills with 0.0. The helper below overwrites
+        // every element, but using safe resize eliminates the risk of exposing
+        // uninitialized memory if the write logic is ever modified.
+        out.resize(LOG_MEL_LEN, 0.0);
         let Self {
             rfft,
             fft_input,

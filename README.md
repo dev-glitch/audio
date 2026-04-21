@@ -6,7 +6,7 @@ This repo includes:
 - A Rust runtime (`yamnet-rust/`) for live microphone inference.
 - Base YAMNet models (`yamnet.onnx`, `yamnet_with_embeddings.onnx`).
 - Python tooling to export embeddings-capable ONNX and train/merge custom heads.
-- Legacy Python scripts (`listen2.py`, `yamnet.py`) kept intact.
+- A TensorFlow reference model definition (`yamnet.py`) kept only as a non-runtime reference.
 
 ## Documentation Map
 
@@ -251,7 +251,7 @@ This report is the aggregate scorer: it ranks all scored runs by primary angle e
 
 ### Summarize runtime logs for retained-source quality
 ```bash
-python3 tools/orangepi/summarize_runtime_logs.py \
+cargo run --manifest-path yamnet-rust/Cargo.toml --bin runtime_log_report -- \
   --scores-dir /tmp/capture_scores \
   --require-multi-source-log \
   --report-json /tmp/capture_report/runtime_log_report.json \
@@ -465,7 +465,7 @@ Helper scripts:
 - `yamnet-rust/tools/profile_orangepi.sh`: wraps ONNX run with `--profile` and optional `perf stat`/`perf record`.
 - `yamnet-rust/tools/compare_backends.sh`: runs ONNX vs RKNN and prints stage timing summaries (requires RKNN build/runtime on-device).
 - `yamnet-rust/tools/benchmark_modes.sh`: runs baseline/batched/pipeline mode matrix, can emit `speed_pass` JSON artifacts, and can gate against a baseline dir when `PERF_BASELINE_DIR` is set.
-- `yamnet-rust/tools/compare_speed_pass_json.py`: compares `speed_pass --summary-json` artifacts and emits JSON/text reports suitable for regression gating.
+- `yamnet-rust/src/bin/speed_pass_compare.rs`: compares `speed_pass --summary-json` artifacts and emits JSON/text reports suitable for regression gating.
 - `yamnet-rust/tools/doa_fixed_source_check.sh`: runs `uma16` vs `uma16-mirrored` fixed-source captures and recommends a preset/offset from the DoA CSV logs.
 - `yamnet-rust/tools/replay_score_sweep.sh`: sweeps a compact DoA tuning matrix over a replay capture and writes per-run score JSON plus summaries.
 - `yamnet-rust/tools/score_capture_dir.sh`: batch-scores a directory of replay manifests, using each manifest's `known_angle_deg` and `spatial_channels` when present, rebuilding the current release binary by default, and writing per-run `multi_source.jsonl` alongside the legacy CSV outputs.
@@ -474,9 +474,10 @@ Helper scripts:
 - `yamnet-rust/src/bin/onnx_inference_bench.rs`: offline single-vs-batched ONNX benchmark harness with optional summary JSON.
 - `yamnet-rust/src/bin/spatial_path_bench.rs`: offline spatial-path harness for copy/transpose/calibration/beam work, optionally including ONNX inference.
 - `yamnet-rust/tools/run_anywhere.sh`: run the release binary from any working directory with sane defaults.
-- `tools/orangepi/check_orangepi_defaults.py`: validates that Orange Pi launcher/env/bootstrap defaults stay aligned with the checked CLI/runtime contract.
-- `tools/orangepi/check_orangepi_preflight.py`: validates required local files plus launcher/env/live-view/service alignment before a bootstrap or deploy step touches the board.
-- `tools/orangepi/summarize_runtime_logs.py`: summarizes recognition CSV + DoA CSV + multi-source JSONL into JSON/text reports for offline review.
+- `yamnet-rust/src/bin/orangepi_defaults_check.rs`: validates that Orange Pi launcher/env/bootstrap defaults stay aligned with the checked CLI/runtime contract.
+- `yamnet-rust/src/bin/orangepi_preflight.rs`: validates required local files plus launcher/env/live-view/service alignment before a bootstrap or deploy step touches the board.
+- `yamnet-rust/src/bin/runtime_log_report.rs`: summarizes recognition CSV + DoA CSV + multi-source JSONL into JSON/text reports for offline review.
+- `yamnet-rust/src/bin/orangepi_live_view.rs`: Rust live-view binary that tails recognition/DoA/multi-source logs on the Orange Pi.
 - `tools/orangepi/validate_orangepi_offline.sh`: one-command non-hardware gate for fmt/test/clippy, Orange Pi preflight/default checks, replay scoring, and runtime-log reporting.
 - `tools/orangepi/run_known_angle_capture_roundtrip.sh`: runs a full Mac-to-Pi UMA-16 known-angle loop: channel-helper preflight, guided capture session, artifact pullback, local replay scoring, aggregate reporting, and runtime-log summaries.
 - `yamnet-rust/docs/orangepi_validation.md`: reproducible validation checklist and test matrix.
@@ -600,7 +601,7 @@ ssh -i ~/.ssh/id_ed25519_orangepi orangepi@192.168.77.2
 
 - Runtime service on the deployed board:
 ```bash
-python3 tools/orangepi/check_orangepi_preflight.py --mode service-install
+cargo run --manifest-path yamnet-rust/Cargo.toml --bin orangepi_preflight -- --mode service-install
 ./tools/orangepi/install_runtime_service.sh
 ssh -i ~/.ssh/id_ed25519_orangepi orangepi@192.168.77.2 'sudo journalctl -u yamnet-orangepi.service -f'
 ```
@@ -614,7 +615,7 @@ bash tools/orangepi/run_known_angle_capture_roundtrip.sh \
   --angles 0,15,30,45,60,75,90 \
   --labels voice_000,voice_015,voice_030,voice_045,voice_060,voice_075,voice_090
 ```
-  - This script can run the channel-map helper preflight on the Pi, launch the helper-guided known-angle capture session over SSH, pull artifacts back locally, then run `score_capture_dir.sh`, `replay_score_report.sh`, and `tools/orangepi/summarize_runtime_logs.py` automatically unless you pass `--skip-local-score` or `--skip-local-report`.
+  - This script can run the channel-map helper preflight on the Pi, launch the helper-guided known-angle capture session over SSH, pull artifacts back locally, then run `score_capture_dir.sh`, `replay_score_report.sh`, and `cargo run --manifest-path yamnet-rust/Cargo.toml --bin runtime_log_report -- ...` automatically unless you pass `--skip-local-score` or `--skip-local-report`.
 
 - Pre-hardware Orange Pi validation from the Mac:
 ```bash
@@ -643,12 +644,12 @@ cargo build --release --features rknn
   - `--smooth-window 4`
 - Then tune for your latency/CPU budget.
 
-## Python Scripts Kept in Repo
+## Python Surfaces Still in Repo
 
-- `listen2.py`: original Python realtime script (kept for reference/compatibility).
-- `yamnet.py`: original model utility script.
+- `yamnet.py`: upstream-style TensorFlow model definition/reference file. It is not a supported runtime entrypoint.
+- `yamnet-rust/tools/*.py` and `tools/orangepi/*.py`: training, deployment, and log-analysis tooling that still remains in Python.
 
-They are preserved, but the Rust runtime is the primary deployment path.
+The supported runtime path is Rust-only via `yamnet-rust`.
 
 ## Repo Layout
 

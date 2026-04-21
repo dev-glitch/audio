@@ -26,14 +26,14 @@ LIVE_ARGS_DEFAULT=(
   --spatial-channels 16
   --spatial-channel-map "${SPATIAL_CHANNEL_MAP}"
   --num-beams 3
-  --hop-sec 0.48
+  --hop-sec 0.96
   --startup-silence-sec 0
   --startup-silence-rms "${STARTUP_SILENCE_RMS}"
   --min-rms 0.0001
   --doa-min-rms 0.0002
   --doa-min-confidence "${DOA_MIN_CONFIDENCE}"
-  --doa-smooth-alpha 0.92
-  --doa-hold-frames 8
+  --doa-smooth-alpha 0.70
+  --doa-hold-frames 2
   --doa-sector "${DOA_SECTOR}"
   --recognition-log-file "${RECOGNITION_LOG_FILE}"
   --doa-log-file "${DOA_LOG_FILE}"
@@ -214,7 +214,7 @@ fi
 
 configure_ssh_arrays
 
-python3 "${REPO_ROOT}/tools/orangepi/check_orangepi_preflight.py" --mode bootstrap
+cargo run --manifest-path "${REPO_ROOT}/yamnet-rust/Cargo.toml" --bin orangepi_preflight -- --mode bootstrap
 
 echo "target: ${TARGET_USER}@${TARGET_HOST}:${TARGET_PORT}"
 

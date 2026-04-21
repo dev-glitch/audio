@@ -426,13 +426,14 @@ fn remap_modules(modules: &[[u8; 8]; 4], module_order: &[ModuleLabel; 4]) -> [[u
 }
 
 fn direction_bucket(doa_deg: f32) -> i32 {
-    let mut angle = doa_deg;
-    while angle < 0.0 {
-        angle += 360.0;
-    }
-    while angle >= 360.0 {
-        angle -= 360.0;
-    }
+    // Use rem_euclid for O(1) modular reduction — the previous while-loop
+    // could hang indefinitely on extreme-but-finite inputs, and had no
+    // NaN/Inf guard at all (unlike normalize_angle_deg).
+    let angle = if doa_deg.is_finite() {
+        doa_deg.rem_euclid(360.0)
+    } else {
+        0.0
+    };
     ((angle / 45.0).round() as i32) % 8
 }
 

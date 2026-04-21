@@ -240,7 +240,20 @@ const TARGET_CLASS_IDS: [usize; 2] = [418, 0];
 
 #[cfg(test)]
 mod tests {
-    use super::is_human_vocalization_name;
+    use super::{is_human_vocalization_name, Classifier};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn write_temp_class_map(contents: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time should be after epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("yamnet-class-map-{unique}.csv"));
+        fs::write(&path, contents).expect("should write temp class map");
+        path
+    }
 
     #[test]
     fn human_vocalization_name_filter_accepts_expected_labels() {
@@ -259,5 +272,53 @@ mod tests {
         assert!(!is_human_vocalization_name("Vocal music"));
         assert!(!is_human_vocalization_name("Train whistle"));
         assert!(!is_human_vocalization_name("Synthetic singing"));
+    }
+
+    #[test]
+    fn classifier_loads_sparse_class_map_rows() {
+        let path = write_temp_class_map(
+            "index,mid,display_name\n0,/m/speech,Speech\n3,/m/typing,Typing\n418,/m/scream,Scream\n",
+        );
+        let classifier = Classifier::new(&path).expect("classifier should load csv");
+        fs::remove_file(&path).expect("temp class map should be removed");
+
+        assert_eq!(classifier.class_name(0), "Speech");
+        assert_eq!(classifier.class_name(3), "Typing");
+        assert_eq!(classifier.class_name(418), "Scream");
+        assert_eq!(classifier.class_name(999), "Unknown");
+    }
+
+    #[test]
+    fn classifier_top_k_is_sorted_descending() {
+        let path = write_temp_class_map(
+            "index,mid,display_name\n0,/m/speech,Speech\n1,/m/typing,Typing\n2,/m/scream,Scream\n3,/m/breathing,Breathing\n",
+        );
+        let classifier = Classifier::new(&path).expect("classifier should load csv");
+        fs::remove_file(&path).expect("temp class map should be removed");
+
+        let top = classifier.get_top_k(&[0.40, 0.95, 0.60, 0.20], 3);
+        assert_eq!(top, vec![(1, 0.95), (2, 0.60), (0, 0.40)]);
+    }
+
+    #[test]
+    fn classifier_target_checks_respect_threshold() {
+        let path = write_temp_class_map(
+            "index,mid,display_name\n0,/m/speech,Speech\n418,/m/scream,Scream\n",
+        );
+        let classifier = Classifier::new(&path).expect("classifier should load csv");
+        fs::remove_file(&path).expect("temp class map should be removed");
+
+        let mut predictions = vec![0.0f32; 419];
+        predictions[0] = 0.11;
+        predictions[418] = 0.09;
+
+        assert_eq!(
+            classifier.check_targets(&predictions, 0.10),
+            vec![(0, 0.11)]
+        );
+        assert_eq!(
+            classifier.check_targets(&predictions, 0.08),
+            vec![(418, 0.09), (0, 0.11)]
+        );
     }
 }

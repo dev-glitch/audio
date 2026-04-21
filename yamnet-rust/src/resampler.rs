@@ -98,28 +98,22 @@ pub fn decimate_fir(input: &[f32], ratio: usize, taps: &[f32], output: &mut Vec<
     for (out_idx, dst) in output.iter_mut().enumerate() {
         let center = out_idx * ratio;
         let mut acc = 0.0f32;
-        // Precompute the valid range of taps that don't need clamping
-        let tap_start_unclamped = half as isize - center as isize;
-        let tap_end_unclamped = (in_last + half - center) as isize + 1;
-        let tap_lo = (tap_start_unclamped.max(0) as usize).min(taps.len());
-        let tap_hi = (tap_end_unclamped.max(0) as usize).min(taps.len());
-        // Leading clamped taps (src would be < 0, so use input[0])
-        for &coef in &taps[..tap_lo] {
-            acc = coef.mul_add(input[0], acc);
-        }
-        // Middle taps: no bounds check needed
-        let base = center - half + tap_lo;
-        for (k, &coef) in taps[tap_lo..tap_hi].iter().enumerate() {
-            debug_assert!(
-                base + k < input.len(),
-                "FIR inner loop OOB: base={base} k={k} len={}",
-                input.len()
-            );
-            acc = unsafe { *input.get_unchecked(base + k) }.mul_add(coef, acc);
-        }
-        // Trailing clamped taps (src would be > in_last, so use input[in_last])
-        for &coef in &taps[tap_hi..] {
-            acc = coef.mul_add(input[in_last], acc);
+        // Use isize to avoid usize underflow when center < half.
+        // The previous code computed `center - half + tap_lo` in usize, which
+        // panicked in debug mode for the first few output samples and prevented
+        // the debug_assert from ever validating those edge cases.
+        let center_i = center as isize;
+        let half_i = half as isize;
+        for (tap_idx, &coef) in taps.iter().enumerate() {
+            let src_idx = center_i - half_i + tap_idx as isize;
+            let sample = if src_idx < 0 {
+                input[0]
+            } else if src_idx as usize > in_last {
+                input[in_last]
+            } else {
+                input[src_idx as usize]
+            };
+            acc = coef.mul_add(sample, acc);
         }
         *dst = acc;
     }

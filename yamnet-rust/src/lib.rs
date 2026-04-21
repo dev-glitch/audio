@@ -9,13 +9,21 @@ pub mod inference;
 pub mod latency;
 pub mod max7219;
 pub mod mel_filterbank_data;
+pub mod orangepi_defaults;
+pub mod orangepi_live_view;
+pub mod orangepi_preflight;
 pub mod pipeline;
 pub mod resampler;
 pub mod ring_buffer;
 #[cfg(feature = "rknn")]
 pub mod rknn_runtime;
+pub mod custom_head_merge;
+pub mod runtime_log_report;
+pub mod runtime_log_tools;
+pub mod seed_sweep;
 pub mod spatial;
 pub mod spatial_calibration;
+pub mod speed_pass_compare;
 pub mod temporal;
 
 // Audio Configuration

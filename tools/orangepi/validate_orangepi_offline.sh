@@ -16,7 +16,8 @@ Usage: $(basename "$0") [options]
 Runs the non-hardware Orange Pi hardening gate from the repo root:
   - Rust fmt/test/clippy
   - Orange Pi defaults + preflight checks
-  - Python/unit tests for host tooling
+  - Rust integration tests for host tooling
+  - Rust CLI/help smoke checks for host tooling
   - shell syntax checks for Orange Pi scripts
   - optional replay smoke + runtime-log report over committed artifacts
   - optional tiny perf benchmark smoke
@@ -76,30 +77,17 @@ echo "[3/8] cargo clippy"
 cargo clippy --manifest-path yamnet-rust/Cargo.toml --all-targets --all-features -- -D warnings
 
 echo "[4/8] Orange Pi defaults + preflight"
-python3 tools/orangepi/check_orangepi_defaults.py
-python3 tools/orangepi/check_orangepi_preflight.py --mode runtime
-python3 tools/orangepi/check_orangepi_preflight.py --mode bootstrap
+cargo run --manifest-path yamnet-rust/Cargo.toml --bin orangepi_defaults_check --
+cargo run --manifest-path yamnet-rust/Cargo.toml --bin orangepi_preflight -- --mode runtime
+cargo run --manifest-path yamnet-rust/Cargo.toml --bin orangepi_preflight -- --mode bootstrap
 
-echo "[5/8] Python unit tests"
-python3 -m unittest \
-  tests.test_orangepi_defaults \
-  tests.test_live_recognition_doa_view \
-  tests.test_speed_pass_compare \
-  tests.test_orangepi_preflight \
-  tests.test_runtime_log_report
+echo "[5/8] Rust host-tooling integration tests"
+cargo test --manifest-path yamnet-rust/Cargo.toml --test tooling_ports
 
-echo "[6/8] Python syntax checks"
-python3 -m py_compile \
-  tools/orangepi/check_orangepi_defaults.py \
-  tools/orangepi/check_orangepi_preflight.py \
-  tools/orangepi/live_recognition_doa_view.py \
-  tools/orangepi/runtime_log_utils.py \
-  tools/orangepi/summarize_runtime_logs.py \
-  tests/test_orangepi_defaults.py \
-  tests/test_live_recognition_doa_view.py \
-  tests/test_speed_pass_compare.py \
-  tests/test_orangepi_preflight.py \
-  tests/test_runtime_log_report.py
+echo "[6/8] Rust host-tool CLI smoke"
+cargo run --manifest-path yamnet-rust/Cargo.toml --bin orangepi_live_view -- --help >/dev/null
+cargo run --manifest-path yamnet-rust/Cargo.toml --bin runtime_log_report -- --help >/dev/null
+cargo run --manifest-path yamnet-rust/Cargo.toml --bin speed_pass_compare -- --help >/dev/null
 
 echo "[7/8] shell syntax checks"
 bash -n tools/orangepi/bootstrap_orangepi_headless.sh
@@ -119,7 +107,7 @@ if [[ "${run_replay}" -eq 1 ]]; then
     --captures "${CAPTURES_DIR}" \
     --out-dir "${replay_dir}" \
     --spatial-channel-map "${SPATIAL_CHANNEL_MAP}"
-  python3 "${REPO_ROOT}/tools/orangepi/summarize_runtime_logs.py" \
+  cargo run --manifest-path "${REPO_ROOT}/yamnet-rust/Cargo.toml" --bin runtime_log_report -- \
     --scores-dir "${replay_dir}" \
     --require-multi-source-log \
     --max-observed-sources 1 \

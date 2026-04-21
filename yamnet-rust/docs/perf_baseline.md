@@ -7,7 +7,7 @@ Use this file to record baseline and post-change metrics for:
 Recommended benchmark harness:
 - `tools/benchmark_modes.sh`
 - `tools/simulated_speed_pass.sh` (offline, no mic hardware required)
-- `tools/compare_speed_pass_json.py` (compare/report helper for `speed_pass --summary-json` artifacts)
+- `src/bin/speed_pass_compare.rs` (compare/report helper for `speed_pass --summary-json` artifacts)
 - Directory compare mode matches same-named JSON summaries. `tools/benchmark_modes.sh` clears old `*.json` speed-pass artifacts before generating a new set.
 
 Offline synthetic speed pass (single scenario):
@@ -15,7 +15,7 @@ Offline synthetic speed pass (single scenario):
 - Use `--simulate-fft-delay-ms` and `--simulate-inference-delay-ms` to emulate weaker hardware.
 - The JSON summary captures the run metadata, timing percentiles, and miss counters without parsing terminal output.
 - `tools/benchmark_modes.sh` can turn those JSON summaries into a gate when `PERF_BASELINE_DIR` is set.
-- `tools/compare_speed_pass_json.py` emits both a JSON report and a human-readable summary.
+- `speed_pass_compare` emits both a JSON report and a human-readable summary.
 
 ## 2026-04-13 Host Baseline (MacBook Air M4)
 

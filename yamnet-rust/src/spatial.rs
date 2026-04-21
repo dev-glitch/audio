@@ -710,8 +710,21 @@ impl GccPhatWorkspace {
         let seg_start = (signal.len() - seg_len) / 2;
         let seg = &signal[seg_start..seg_start + seg_len];
         let mean = seg.iter().copied().sum::<f32>() / seg_len.max(1) as f32;
-        for (idx, sample) in seg.iter().take(seg_len).enumerate() {
-            self.fft_input[idx] = (*sample - mean) * self.window[idx];
+        // When seg_len == fft_len, use the pre-computed full-length Hann window.
+        // For shorter segments, generate a correctly-sized window so that both the
+        // rising and falling edges taper the signal — the previous code only
+        // applied window[0..seg_len] from the full-length window, which is just
+        // the rising edge and creates asymmetric spectral leakage.
+        if seg_len == self.fft_len {
+            for (idx, sample) in seg.iter().enumerate() {
+                self.fft_input[idx] = (*sample - mean) * self.window[idx];
+            }
+        } else {
+            let n_minus_1 = (seg_len.max(1) - 1).max(1) as f32;
+            for (idx, sample) in seg.iter().enumerate() {
+                let w = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * idx as f32 / n_minus_1).cos());
+                self.fft_input[idx] = (*sample - mean) * w;
+            }
         }
 
         let start = ch_idx * bins;
@@ -1578,17 +1591,13 @@ fn sample_linear(signal: &[f32], idx: f32) -> f32 {
 }
 
 #[inline]
-pub fn normalize_angle_deg(mut deg: f32) -> f32 {
+pub fn normalize_angle_deg(deg: f32) -> f32 {
     if !deg.is_finite() {
         return 0.0;
     }
-    while deg <= -180.0 {
-        deg += 360.0;
-    }
-    while deg > 180.0 {
-        deg -= 360.0;
-    }
-    deg
+    // Use rem_euclid for O(1) modular reduction — the previous while-loop
+    // could hang indefinitely on extreme-but-finite inputs (e.g. 1e30).
+    ((deg + 180.0).rem_euclid(360.0)) - 180.0
 }
 
 #[inline]

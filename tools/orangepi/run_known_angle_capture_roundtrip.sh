@@ -708,7 +708,7 @@ if [[ "${local_report_enabled}" == "on" ]]; then
   bash "${repo_root}/yamnet-rust/tools/replay_score_report.sh" \
     --scores "${local_scores_dir}" \
     --out-dir "${local_report_dir}"
-  python3 "${repo_root}/tools/orangepi/summarize_runtime_logs.py" \
+  cargo run --manifest-path "${repo_root}/yamnet-rust/Cargo.toml" --bin runtime_log_report -- \
     --scores-dir "${local_scores_dir}" \
     --require-multi-source-log \
     --report-json "${local_report_dir}/runtime_log_report.json" \
@@ -726,7 +726,7 @@ if [[ "${pull_enabled}" == "on" ]]; then
   echo "Manual aggregate diagnostics:"
   echo "  bash yamnet-rust/tools/replay_score_report.sh --scores ${local_scores_dir} --out-dir ${local_report_dir}"
   echo "Manual runtime-log report:"
-  echo "  python3 tools/orangepi/summarize_runtime_logs.py --scores-dir ${local_scores_dir} --require-multi-source-log --report-json ${local_report_dir}/runtime_log_report.json --report-text ${local_report_dir}/runtime_log_report.txt"
+  echo "  cargo run --manifest-path yamnet-rust/Cargo.toml --bin runtime_log_report -- --scores-dir ${local_scores_dir} --require-multi-source-log --report-json ${local_report_dir}/runtime_log_report.json --report-text ${local_report_dir}/runtime_log_report.txt"
   echo
 fi
 echo "If you want the final channel map artifact only:"

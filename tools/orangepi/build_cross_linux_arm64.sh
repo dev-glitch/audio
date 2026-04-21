@@ -25,6 +25,7 @@ Requirements already expected on this machine:
 Outputs:
   ${REPO_ROOT}/yamnet-rust/target/${TARGET}/release/yamnet-rust
   ${REPO_ROOT}/yamnet-rust/target/${TARGET}/release/speed_pass
+  ${REPO_ROOT}/yamnet-rust/target/${TARGET}/release/orangepi_live_view
 EOF
 }
 
@@ -165,6 +166,7 @@ build_binaries() {
   (
     cd "${REPO_ROOT}/yamnet-rust"
     cargo build --release --target "${TARGET}" --bin speed_pass
+    cargo build --release --target "${TARGET}" --bin orangepi_live_view
     cargo build --release --target "${TARGET}" --bin yamnet-rust
   )
 }
@@ -199,7 +201,8 @@ main() {
 
   ls -lh \
     "${REPO_ROOT}/yamnet-rust/target/${TARGET}/release/yamnet-rust" \
-    "${REPO_ROOT}/yamnet-rust/target/${TARGET}/release/speed_pass"
+    "${REPO_ROOT}/yamnet-rust/target/${TARGET}/release/speed_pass" \
+    "${REPO_ROOT}/yamnet-rust/target/${TARGET}/release/orangepi_live_view"
 }
 
 main "$@"

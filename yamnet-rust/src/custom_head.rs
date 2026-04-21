@@ -166,15 +166,10 @@ impl CustomHead {
         let dim = self.feature_dim;
         let score_single = |linear: &RawLinearModel| -> f32 {
             let mut z = linear.raw_bias;
-            let feat_ptr = features.as_ptr();
-            let w_ptr = linear.raw_weights.as_ptr();
-            let mut i = 0usize;
-            while i < dim {
-                // Safety: `features` and `raw_weights` lengths were validated to `feature_dim`.
-                let f = unsafe { *feat_ptr.add(i) };
-                let w = unsafe { *w_ptr.add(i) };
-                z = f.mul_add(w, z);
-                i += 1;
+            // Safe indexing: bounds are validated above (features.len() == dim)
+            // and raw_weights is built with exactly feature_dim elements.
+            for i in 0..dim {
+                z = features[i].mul_add(linear.raw_weights[i], z);
             }
             z
         };

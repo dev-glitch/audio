@@ -18,6 +18,7 @@ Copies the host-built Orange Pi runtime bundle over the isolated direct Ethernet
 Expected local artifacts:
   ${REPO_ROOT}/yamnet-rust/target/${TARGET_TRIPLE}/release/yamnet-rust
   ${REPO_ROOT}/yamnet-rust/target/${TARGET_TRIPLE}/release/speed_pass
+  ${REPO_ROOT}/yamnet-rust/target/${TARGET_TRIPLE}/release/orangepi_live_view
 EOF
 }
 
@@ -122,12 +123,13 @@ main() {
   need python3
 
   configure_ssh
-  python3 "${REPO_ROOT}/tools/orangepi/check_orangepi_preflight.py" \
+  cargo run --manifest-path "${REPO_ROOT}/yamnet-rust/Cargo.toml" --bin orangepi_preflight -- \
     --mode deploy-bundle \
     --target-triple "${TARGET_TRIPLE}"
 
   local_bin="${REPO_ROOT}/yamnet-rust/target/${TARGET_TRIPLE}/release/yamnet-rust"
   local_speed_pass="${REPO_ROOT}/yamnet-rust/target/${TARGET_TRIPLE}/release/speed_pass"
+  local_live_view="${REPO_ROOT}/yamnet-rust/target/${TARGET_TRIPLE}/release/orangepi_live_view"
   local_model="${REPO_ROOT}/yamnet_with_embeddings.onnx"
   local_class_map="${REPO_ROOT}/yamnet_class_map.csv"
   local_custom_head="${REPO_ROOT}/yamnet-rust/models/rescue_combined_head.json"
@@ -137,6 +139,7 @@ main() {
   mkdir -p "${stage_dir}/yamnet-rust/target/release" "${stage_dir}/yamnet-rust/models"
   cp "${local_bin}" "${stage_dir}/yamnet-rust/target/release/yamnet-rust"
   cp "${local_speed_pass}" "${stage_dir}/yamnet-rust/target/release/speed_pass"
+  cp "${local_live_view}" "${stage_dir}/yamnet-rust/target/release/orangepi_live_view"
   cp "${local_model}" "${stage_dir}/yamnet_with_embeddings.onnx"
   cp "${local_class_map}" "${stage_dir}/yamnet_class_map.csv"
   cp "${local_custom_head}" "${stage_dir}/yamnet-rust/models/rescue_combined_head.json"
@@ -146,13 +149,15 @@ main() {
 
   verify_remote_hash "${local_bin}" "${REMOTE_ROOT}/yamnet-rust/target/release/yamnet-rust" "runtime binary"
   verify_remote_hash "${local_speed_pass}" "${REMOTE_ROOT}/yamnet-rust/target/release/speed_pass" "speed_pass binary"
+  verify_remote_hash "${local_live_view}" "${REMOTE_ROOT}/yamnet-rust/target/release/orangepi_live_view" "live-view binary"
   verify_remote_hash "${local_model}" "${REMOTE_ROOT}/yamnet_with_embeddings.onnx" "onnx model"
   verify_remote_hash "${local_class_map}" "${REMOTE_ROOT}/yamnet_class_map.csv" "class map"
   verify_remote_hash "${local_custom_head}" "${REMOTE_ROOT}/yamnet-rust/models/rescue_combined_head.json" "custom head"
   verify_remote_magic "${REMOTE_ROOT}/yamnet-rust/target/release/yamnet-rust" "7f454c46" "runtime binary"
   verify_remote_magic "${REMOTE_ROOT}/yamnet-rust/target/release/speed_pass" "7f454c46" "speed_pass binary"
+  verify_remote_magic "${REMOTE_ROOT}/yamnet-rust/target/release/orangepi_live_view" "7f454c46" "live-view binary"
 
-  remote "chmod +x '${REMOTE_ROOT}/yamnet-rust/target/release/yamnet-rust' '${REMOTE_ROOT}/yamnet-rust/target/release/speed_pass'"
+  remote "chmod +x '${REMOTE_ROOT}/yamnet-rust/target/release/yamnet-rust' '${REMOTE_ROOT}/yamnet-rust/target/release/speed_pass' '${REMOTE_ROOT}/yamnet-rust/target/release/orangepi_live_view'"
   remote "cd '${REMOTE_ROOT}/yamnet-rust' && ./target/release/yamnet-rust --list-input-devices || true"
 }
 

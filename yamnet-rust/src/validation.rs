@@ -355,7 +355,7 @@ mod orangepi_defaults_tests {
                 "launcher spatial channels",
             ),
             ("NUM_BEAMS=\"${YAMNET_NUM_BEAMS:-3}\"", "launcher num beams"),
-            ("HOP_SEC=\"${YAMNET_HOP_SEC:-0.48}\"", "launcher hop sec"),
+            ("HOP_SEC=\"${YAMNET_HOP_SEC:-0.96}\"", "launcher hop sec"),
             (
                 "STARTUP_SILENCE_SEC=\"${YAMNET_STARTUP_SILENCE_SEC:-0}\"",
                 "launcher startup silence sec",
@@ -374,11 +374,11 @@ mod orangepi_defaults_tests {
                 "launcher doa min confidence",
             ),
             (
-                "DOA_SMOOTH_ALPHA=\"${YAMNET_DOA_SMOOTH_ALPHA:-0.92}\"",
+                "DOA_SMOOTH_ALPHA=\"${YAMNET_DOA_SMOOTH_ALPHA:-0.70}\"",
                 "launcher doa smooth alpha",
             ),
             (
-                "DOA_HOLD_FRAMES=\"${YAMNET_DOA_HOLD_FRAMES:-8}\"",
+                "DOA_HOLD_FRAMES=\"${YAMNET_DOA_HOLD_FRAMES:-2}\"",
                 "launcher doa hold frames",
             ),
             (
@@ -400,7 +400,7 @@ mod orangepi_defaults_tests {
             ("YAMNET_MIC_PRESET=uma16-mirrored", "env mic preset"),
             ("YAMNET_SPATIAL_CHANNELS=16", "env spatial channels"),
             ("YAMNET_NUM_BEAMS=3", "env num beams"),
-            ("YAMNET_HOP_SEC=0.48", "env hop sec"),
+            ("YAMNET_HOP_SEC=0.96", "env hop sec"),
             ("YAMNET_STARTUP_SILENCE_SEC=0", "env startup silence sec"),
             (
                 "YAMNET_STARTUP_SILENCE_RMS=0.0015",
@@ -412,8 +412,8 @@ mod orangepi_defaults_tests {
                 "YAMNET_DOA_MIN_CONFIDENCE=0.00002",
                 "env doa min confidence",
             ),
-            ("YAMNET_DOA_SMOOTH_ALPHA=0.92", "env doa smooth alpha"),
-            ("YAMNET_DOA_HOLD_FRAMES=8", "env doa hold frames"),
+            ("YAMNET_DOA_SMOOTH_ALPHA=0.70", "env doa smooth alpha"),
+            ("YAMNET_DOA_HOLD_FRAMES=2", "env doa hold frames"),
             (
                 "YAMNET_RECOGNITION_LOG_FILE=/tmp/yamnet-orangepi-recognition.csv",
                 "env recognition log file",
