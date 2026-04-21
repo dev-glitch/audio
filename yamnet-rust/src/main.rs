@@ -335,14 +335,28 @@ fn decimate_fir(input: &[f32], ratio: usize, taps: &[f32], output: &mut Vec<f32>
     let half = taps.len() / 2;
     output.resize(out_len, 0.0);
 
+    let input_len = input.len() as isize;
+    let num_taps = taps.len();
+
     for (out_idx, dst) in output.iter_mut().enumerate() {
         let center = out_idx * ratio;
         let mut acc = 0.0f32;
 
-        for (tap_idx, &coef) in taps.iter().enumerate() {
-            let src = center as isize + tap_idx as isize - half as isize;
-            let src = src.clamp(0, (input.len() - 1) as isize) as usize;
-            acc += input[src] * coef;
+        let start_src = center as isize - half as isize;
+        let end_src = start_src + num_taps as isize;
+
+        if start_src >= 0 && end_src <= input_len {
+            let start = start_src as usize;
+            let slice = &input[start..start + num_taps];
+            for i in 0..num_taps {
+                acc += slice[i] * taps[i];
+            }
+        } else {
+            for (tap_idx, &coef) in taps.iter().enumerate() {
+                let src = center as isize + tap_idx as isize - half as isize;
+                let src = src.clamp(0, input_len - 1) as usize;
+                acc += input[src] * coef;
+            }
         }
 
         *dst = acc;
