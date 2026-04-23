@@ -206,12 +206,20 @@ pub(crate) fn handle_active_frame_post(ctx: ActiveFramePostCtx<'_>) -> ActiveFra
         );
         let inference_activity =
             states.iter().copied().any(|active| active) || !custom_views.is_empty();
-        let doa_view = doa_decision.output_deg.map(|output_deg| DoaView {
+        let display_doa_deg = doa_decision.display_output_deg();
+        let doa_view = display_doa_deg.map(|output_deg| DoaView {
             output_deg,
-            status: doa_decision.status.display_name(),
+            status: doa_decision.display_status_name(),
             confidence: doa_decision.confidence,
             secondary_deg: doa_decision.secondary_deg,
             beam_score: (doa_decision.beam_score > 0.0).then_some(doa_decision.beam_score),
+            confirmed_output_deg: doa_decision
+                .has_provisional_override()
+                .then_some(doa_decision.output_deg)
+                .flatten(),
+            confirmed_status: doa_decision
+                .has_provisional_override()
+                .then_some(doa_decision.status.display_name()),
         });
         let source_views: Vec<SourceView<'_>> = multi_source_candidates
             .iter()
@@ -232,7 +240,7 @@ pub(crate) fn handle_active_frame_post(ctx: ActiveFramePostCtx<'_>) -> ActiveFra
         }) {
             eprintln!("Display error: {}", err);
         }
-        if let Err(err) = max7219.update_direction(doa_decision.output_deg) {
+        if let Err(err) = max7219.update_direction(display_doa_deg) {
             eprintln!("MAX7219 frame write error: {}", err);
         }
 

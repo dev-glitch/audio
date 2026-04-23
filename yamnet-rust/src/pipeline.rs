@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{feature_extraction::FeatureExtractor, MEL_BANDS, PATCH_FRAMES};
+use crate::{feature_extraction::FeatureExtractor, spatial::DoaEstimate, MEL_BANDS, PATCH_FRAMES};
 
 /// Waveform chunk to be processed by the FFT worker.
 pub struct FftRequest {
@@ -52,6 +52,40 @@ pub struct Pipeline {
     /// Inference worker join handle.
     infer_handle: Option<thread::JoinHandle<()>>,
     waveform_pool: Arc<ArrayQueue<Vec<f32>>>,
+}
+
+/// Prepared multibeam spectrogram batch ready for background inference.
+pub struct SpatialInferenceRequest {
+    pub spectrogram_batch: Vec<f32>,
+    pub batch_size: usize,
+    pub steer_degs: Vec<Option<f32>>,
+    pub doa_estimate: Option<DoaEstimate>,
+    pub frame_id: u64,
+    pub fft_time: Duration,
+}
+
+/// One beam's predictions from the spatial async stage.
+pub struct SpatialBeamPrediction {
+    pub steer_deg: Option<f32>,
+    pub scores: Vec<f32>,
+    pub embeddings: Option<Vec<f32>>,
+}
+
+/// Result returned by the background spatial inference stage.
+pub struct SpatialInferenceResult {
+    pub beams: Vec<SpatialBeamPrediction>,
+    pub batch_disabled: bool,
+    pub doa_estimate: Option<DoaEstimate>,
+    pub fft_time: Duration,
+    pub frame_id: u64,
+    pub inference_time: Duration,
+}
+
+/// Async spatial inference stage: prepared spectrogram batch -> model inference.
+pub struct SpatialInferencePipeline {
+    infer_tx: Option<Sender<SpatialInferenceRequest>>,
+    pub result_rx: Receiver<SpatialInferenceResult>,
+    infer_handle: Option<thread::JoinHandle<()>>,
 }
 
 impl Pipeline {
@@ -209,6 +243,90 @@ impl Pipeline {
     }
 }
 
+impl SpatialInferencePipeline {
+    /// Create the spatial async stage with default bounded queue depths.
+    pub fn new<F>(run_inference: F) -> Self
+    where
+        F: FnMut(&[f32], usize, &[Option<f32>], &mut Vec<SpatialBeamPrediction>) -> bool
+            + Send
+            + 'static,
+    {
+        Self::new_with_capacity(2, 2, run_inference)
+    }
+
+    /// Create the spatial async stage with explicit request/result queue capacities.
+    pub fn new_with_capacity<F>(
+        infer_queue_depth: usize,
+        result_queue_depth: usize,
+        mut run_inference: F,
+    ) -> Self
+    where
+        F: FnMut(&[f32], usize, &[Option<f32>], &mut Vec<SpatialBeamPrediction>) -> bool
+            + Send
+            + 'static,
+    {
+        let (infer_tx, infer_rx) =
+            channel::bounded::<SpatialInferenceRequest>(infer_queue_depth.max(1));
+        let (result_tx, result_rx) =
+            channel::bounded::<SpatialInferenceResult>(result_queue_depth.max(1));
+
+        let infer_handle = thread::Builder::new()
+            .name("spatial-inference-worker".into())
+            .spawn(move || {
+                while let Ok(req) = infer_rx.recv() {
+                    let mut beams = Vec::with_capacity(req.batch_size);
+                    let infer_start = Instant::now();
+                    let batch_disabled = run_inference(
+                        &req.spectrogram_batch,
+                        req.batch_size,
+                        &req.steer_degs,
+                        &mut beams,
+                    );
+                    let inference_time = infer_start.elapsed();
+                    let result = SpatialInferenceResult {
+                        beams,
+                        batch_disabled,
+                        doa_estimate: req.doa_estimate,
+                        fft_time: req.fft_time,
+                        frame_id: req.frame_id,
+                        inference_time,
+                    };
+                    if result_tx.send(result).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("failed to spawn spatial inference worker thread");
+
+        Self {
+            infer_tx: Some(infer_tx),
+            result_rx,
+            infer_handle: Some(infer_handle),
+        }
+    }
+
+    /// Submit a prepared batch. Non-blocking; returns the request back on queue-full/closed.
+    pub fn submit(
+        &self,
+        request: SpatialInferenceRequest,
+    ) -> Result<(), Box<SpatialInferenceRequest>> {
+        let Some(infer_tx) = self.infer_tx.as_ref() else {
+            return Err(Box::new(request));
+        };
+        match infer_tx.try_send(request) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(err)) | Err(TrySendError::Disconnected(err)) => {
+                Err(Box::new(err))
+            }
+        }
+    }
+
+    /// Try to receive a spatial inference result without blocking.
+    pub fn try_recv(&self) -> Option<SpatialInferenceResult> {
+        self.result_rx.try_recv().ok()
+    }
+}
+
 impl Drop for Pipeline {
     fn drop(&mut self) {
         // Close the first stage so workers naturally drain and exit.
@@ -217,6 +335,16 @@ impl Drop for Pipeline {
         if let Some(handle) = self.fft_handle.take() {
             let _ = handle.join();
         }
+        if let Some(handle) = self.infer_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for SpatialInferencePipeline {
+    fn drop(&mut self) {
+        self.infer_tx.take();
+
         if let Some(handle) = self.infer_handle.take() {
             let _ = handle.join();
         }
@@ -285,5 +413,111 @@ mod tests {
         let second = pipeline.result_rx.recv().expect("missing second result");
         assert_eq!(first.frame_id, 7);
         assert_eq!(second.frame_id, 8);
+    }
+
+    #[test]
+    fn spatial_pipeline_preserves_metadata() {
+        let pipeline = SpatialInferencePipeline::new(|specs, batch_size, steer_degs, out| {
+            for beam_idx in 0..batch_size {
+                out.push(SpatialBeamPrediction {
+                    steer_deg: steer_degs.get(beam_idx).copied().flatten(),
+                    scores: vec![specs[beam_idx * SPECTROGRAM_LEN]],
+                    embeddings: Some(vec![beam_idx as f32]),
+                });
+            }
+            false
+        });
+
+        let doa_estimate = DoaEstimate {
+            raw_deg: 12.5,
+            geometry_deg: 10.0,
+            secondary_deg: Some(-15.0),
+            confidence: 0.42,
+            beam_score: 0.15,
+            best_err: 0.1,
+            second_err: 0.2,
+            valid_pairs: 8,
+            candidates: smallvec::smallvec![],
+        };
+        let mut spectrogram_batch = vec![0.0f32; SPECTROGRAM_LEN * 2];
+        spectrogram_batch[0] = 1.5;
+        spectrogram_batch[SPECTROGRAM_LEN] = 2.5;
+        assert!(pipeline
+            .submit(SpatialInferenceRequest {
+                spectrogram_batch,
+                batch_size: 2,
+                steer_degs: vec![Some(15.0), Some(-25.0)],
+                doa_estimate: Some(doa_estimate.clone()),
+                frame_id: 11,
+                fft_time: Duration::from_millis(7),
+            })
+            .is_ok());
+
+        let result = pipeline
+            .result_rx
+            .recv()
+            .expect("should receive spatial result");
+        assert_eq!(result.frame_id, 11);
+        assert_eq!(result.fft_time, Duration::from_millis(7));
+        assert!(!result.batch_disabled);
+        assert_eq!(
+            result.doa_estimate.expect("missing doa").raw_deg,
+            doa_estimate.raw_deg
+        );
+        assert_eq!(result.beams.len(), 2);
+        assert_eq!(result.beams[0].steer_deg, Some(15.0));
+        assert_eq!(result.beams[0].scores, vec![1.5]);
+        assert_eq!(result.beams[0].embeddings.as_deref(), Some(&[0.0][..]));
+        assert_eq!(result.beams[1].steer_deg, Some(-25.0));
+        assert_eq!(result.beams[1].scores, vec![2.5]);
+        assert_eq!(result.beams[1].embeddings.as_deref(), Some(&[1.0][..]));
+    }
+
+    #[test]
+    fn spatial_pipeline_preserves_request_order() {
+        let pipeline =
+            SpatialInferencePipeline::new_with_capacity(2, 2, |specs, batch_size, _, out| {
+                for beam_idx in 0..batch_size {
+                    out.push(SpatialBeamPrediction {
+                        steer_deg: None,
+                        scores: vec![specs[beam_idx * SPECTROGRAM_LEN]],
+                        embeddings: None,
+                    });
+                }
+                false
+            });
+
+        let mut first_batch = vec![0.0f32; SPECTROGRAM_LEN];
+        first_batch[0] = 7.0;
+        let mut second_batch = vec![0.0f32; SPECTROGRAM_LEN];
+        second_batch[0] = 8.0;
+
+        assert!(pipeline
+            .submit(SpatialInferenceRequest {
+                spectrogram_batch: first_batch,
+                batch_size: 1,
+                steer_degs: vec![None],
+                doa_estimate: None,
+                frame_id: 7,
+                fft_time: Duration::default(),
+            })
+            .is_ok());
+        assert!(pipeline
+            .submit(SpatialInferenceRequest {
+                spectrogram_batch: second_batch,
+                batch_size: 1,
+                steer_degs: vec![None],
+                doa_estimate: None,
+                frame_id: 8,
+                fft_time: Duration::default(),
+            })
+            .is_ok());
+
+        let first = pipeline.result_rx.recv().expect("missing first result");
+        let second = pipeline.result_rx.recv().expect("missing second result");
+        assert_eq!(first.frame_id, 7);
+        assert_eq!(first.beams[0].scores[0], 7.0);
+        assert_eq!(second.frame_id, 8);
+        assert_eq!(second.beams[0].scores[0], 8.0);
     }
 }

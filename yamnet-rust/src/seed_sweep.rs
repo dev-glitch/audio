@@ -74,8 +74,11 @@ pub fn save_json(path: &Path, payload: &Value) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create parent {}", parent.display()))?;
     }
-    std::fs::write(path, format!("{}\n", serde_json::to_string_pretty(payload)?))
-        .with_context(|| format!("write {}", path.display()))
+    std::fs::write(
+        path,
+        format!("{}\n", serde_json::to_string_pretty(payload)?),
+    )
+    .with_context(|| format!("write {}", path.display()))
 }
 
 pub fn build_train_cmd(args: &SeedSweepArgs, seed: u64, head: &str, out_dir: &Path) -> Vec<String> {

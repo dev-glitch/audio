@@ -45,8 +45,8 @@ pub struct MergedHeadMeta {
 pub fn load_head(path: &Path) -> Result<MergeableHead> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("read head JSON {}", path.display()))?;
-    let head: MergeableHead =
-        serde_json::from_str(&raw).with_context(|| format!("parse head JSON {}", path.display()))?;
+    let head: MergeableHead = serde_json::from_str(&raw)
+        .with_context(|| format!("parse head JSON {}", path.display()))?;
     validate_head(&head, path)?;
     Ok(head)
 }
@@ -164,7 +164,10 @@ fn to_raw_linear(head: &MergeableHead) -> Result<(Vec<f32>, f32)> {
         || head.scaler_std.len() != head.feature_dim
         || head.weights.len() != head.feature_dim
     {
-        bail!("feature vector lengths must match feature_dim {}", head.feature_dim);
+        bail!(
+            "feature vector lengths must match feature_dim {}",
+            head.feature_dim
+        );
     }
 
     let raw_weights = head
@@ -186,4 +189,98 @@ fn to_raw_linear(head: &MergeableHead) -> Result<(Vec<f32>, f32)> {
         .map(|(mean, raw_weight)| mean * raw_weight)
         .sum::<f32>();
     Ok((raw_weights, head.bias - offset))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_heads;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    #[test]
+    fn merge_heads_averages_raw_logits_and_labels() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let head_a = temp.path().join("head_a.json");
+        let head_b = temp.path().join("head_b.json");
+        std::fs::write(
+            &head_a,
+            serde_json::to_vec(&json!({
+                "feature_dim": 2,
+                "feature_output": "embeddings",
+                "scaler_mean": [1.0, 2.0],
+                "scaler_std": [2.0, 4.0],
+                "weights": [4.0, 8.0],
+                "bias": 10.0,
+                "positive_labels": ["speech", "chant"],
+            }))?,
+        )?;
+        std::fs::write(
+            &head_b,
+            serde_json::to_vec(&json!({
+                "feature_dim": 2,
+                "feature_output": "embeddings",
+                "scaler_mean": [0.0, 1.0],
+                "scaler_std": [1.0, 2.0],
+                "weights": [2.0, 6.0],
+                "bias": 4.0,
+                "positive_labels": ["clapping"],
+            }))?,
+        )?;
+
+        let merged = merge_heads(
+            &[head_a.clone(), head_b.clone()],
+            "rescue_combined",
+            &["footsteps".to_string()],
+        )?;
+
+        assert_eq!(merged.feature_dim, 2);
+        assert_eq!(merged.feature_output, "embeddings");
+        assert_eq!(merged.weights, vec![2.0, 2.5]);
+        assert!((merged.bias - 2.5).abs() < 1e-6, "bias={}", merged.bias);
+        assert_eq!(
+            merged.positive_labels,
+            vec![
+                "chant".to_string(),
+                "clapping".to_string(),
+                "footsteps".to_string(),
+                "speech".to_string(),
+            ]
+        );
+        assert_eq!(
+            merged.meta.merged_from,
+            vec![head_a.display().to_string(), head_b.display().to_string()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn merge_heads_rejects_feature_dim_mismatch() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let head_a = temp.path().join("head_a.json");
+        let head_b = temp.path().join("head_b.json");
+        std::fs::write(
+            &head_a,
+            serde_json::to_vec(&json!({
+                "feature_dim": 2,
+                "scaler_mean": [0.0, 0.0],
+                "scaler_std": [1.0, 1.0],
+                "weights": [1.0, 1.0],
+                "bias": 0.0,
+            }))?,
+        )?;
+        std::fs::write(
+            &head_b,
+            serde_json::to_vec(&json!({
+                "feature_dim": 3,
+                "scaler_mean": [0.0, 0.0, 0.0],
+                "scaler_std": [1.0, 1.0, 1.0],
+                "weights": [1.0, 1.0, 1.0],
+                "bias": 0.0,
+            }))?,
+        )?;
+
+        let err = merge_heads(&[head_a, head_b], "rescue_combined", &[]).expect_err("must fail");
+        assert!(err.to_string().contains("feature_dim mismatch"), "{err:#}");
+        Ok(())
+    }
 }

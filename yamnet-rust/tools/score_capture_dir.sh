@@ -3,7 +3,8 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 project_dir="$(cd "${script_dir}/.." && pwd)"
-binary="${project_dir}/target/release/yamnet-rust"
+runtime_bin="${project_dir}/target/release/yamnet-rust"
+report_bin="${project_dir}/target/release/runtime_log_report"
 
 usage() {
   cat <<'EOF'
@@ -11,26 +12,28 @@ Usage:
   score_capture_dir.sh --captures DIR [options]
 
 Required:
-  --captures DIR            Directory containing replay manifest JSON files
+  --captures DIR              Directory containing replay manifest JSON files
 
 Optional:
-  --out-dir DIR             Output directory for run artifacts
-  --known-angle DEG         Override known angle for every capture
-  --model PATH              ONNX model path (default: ../yamnet_with_embeddings.onnx)
-  --class-map PATH          Class map CSV path (default: ../yamnet_class_map.csv)
-  --spatial-channel-map CSV Channel map passed into replay runs
-  --pattern GLOB            Filename glob to select manifests (default: *_manifest.json)
-  --extra-args TOKEN        Extra runtime arg token appended to every run (repeat once per token)
-  --skip-build              Reuse the existing release binary instead of rebuilding
-  --help                    Show this message
+  --out-dir DIR               Output directory for run artifacts
+  --known-angle DEG           Override known angle for every capture
+  --model PATH                ONNX model path (default: ../yamnet_with_embeddings.onnx)
+  --class-map PATH            Class map CSV path (default: ../yamnet_class_map.csv)
+  --spatial-channel-map CSV   Channel map passed into replay runs
+  --pattern GLOB              Filename glob to select manifests (default: *_manifest.json)
+  --report-threshold-arg TOK  Extra runtime_log_report arg token appended to every report run (repeat once per token)
+  --extra-args TOKEN          Extra runtime arg token appended to every run (repeat once per token)
+  --skip-runtime-log-report   Skip per-run runtime_log_report generation
+  --skip-build                Reuse the existing release binaries instead of rebuilding
+  --help                      Show this message
 
 Behavior:
-  - If --known-angle is not provided, the script reads known_angle_deg from each
-    manifest JSON when present.
-  - Each replay run writes its own score JSON, DoA CSV, recognition CSV,
-    multi-source JSONL, and runtime log under the output directory.
-  - The script also writes summary.tsv and summary.json at the top level of the
-    output directory.
+  - If --known-angle is not provided, the script reads `known_angle_deg` from
+    each manifest JSON when present.
+  - Each replay run writes `score.json`, DoA/recognition logs, and by default
+    `runtime_log_report.json` + `runtime_log_report.txt`.
+  - The top-level summary surfaces now include both replay-accuracy metrics and
+    stickiness-oriented DoA tuning metrics for each capture.
 EOF
 }
 
@@ -42,7 +45,9 @@ class_map="${CLASS_MAP:-${project_dir}/../yamnet_class_map.csv}"
 spatial_channel_map=""
 pattern="${PATTERN:-*_manifest.json}"
 extra_args=()
+report_threshold_args=()
 build_enabled="on"
+runtime_log_report_enabled="on"
 
 while (($# > 0)); do
   case "$1" in
@@ -74,9 +79,17 @@ while (($# > 0)); do
       pattern="${2:-}"
       shift 2
       ;;
+    --report-threshold-arg)
+      report_threshold_args+=("${2:-}")
+      shift 2
+      ;;
     --extra-args)
       extra_args+=("${2:-}")
       shift 2
+      ;;
+    --skip-runtime-log-report)
+      runtime_log_report_enabled="off"
+      shift
       ;;
     --skip-build)
       build_enabled="off"
@@ -110,10 +123,20 @@ fi
 mkdir -p "${out_dir}"
 
 if [[ "${build_enabled}" == "on" ]]; then
-  cargo build --manifest-path "${project_dir}/Cargo.toml" --release
-elif [[ ! -x "${binary}" ]]; then
-  echo "Release binary not found and --skip-build was set: ${binary}" >&2
-  exit 2
+  if [[ "${runtime_log_report_enabled}" == "on" ]]; then
+    cargo build --manifest-path "${project_dir}/Cargo.toml" --release --bin yamnet-rust --bin runtime_log_report
+  else
+    cargo build --manifest-path "${project_dir}/Cargo.toml" --release --bin yamnet-rust
+  fi
+else
+  if [[ ! -x "${runtime_bin}" ]]; then
+    echo "Release binary not found and --skip-build was set: ${runtime_bin}" >&2
+    exit 2
+  fi
+  if [[ "${runtime_log_report_enabled}" == "on" && ! -x "${report_bin}" ]]; then
+    echo "Report binary not found and --skip-build was set: ${report_bin}" >&2
+    exit 2
+  fi
 fi
 
 python_args=(
@@ -124,14 +147,23 @@ python_args=(
   "${class_map}"
   "${spatial_channel_map}"
   "${pattern}"
-  "${binary}"
+  "${runtime_bin}"
+  "${report_bin}"
+  "${runtime_log_report_enabled}"
+  "--extra-args-count" "${#extra_args[@]}"
 )
 if ((${#extra_args[@]} > 0)); then
   python_args+=("${extra_args[@]}")
 fi
+python_args+=("--report-args-count" "${#report_threshold_args[@]}")
+if ((${#report_threshold_args[@]} > 0)); then
+  python_args+=("${report_threshold_args[@]}")
+fi
 
 python3 - "${python_args[@]}" <<'PY'
+import csv
 import json
+import math
 import pathlib
 import subprocess
 import sys
@@ -143,42 +175,70 @@ model = sys.argv[4]
 class_map = sys.argv[5]
 spatial_channel_map = sys.argv[6].strip()
 pattern = sys.argv[7]
-binary = sys.argv[8]
-extra_args = list(sys.argv[9:])
+runtime_bin = sys.argv[8]
+report_bin = sys.argv[9]
+runtime_log_report_enabled = sys.argv[10] == "on"
 
-manifests = sorted(path for path in captures_dir.rglob(pattern) if path.is_file())
-if not manifests:
-    print(f"No manifests matched {pattern!r} under {captures_dir}", file=sys.stderr)
-    sys.exit(2)
+idx = 11
+if sys.argv[idx] != "--extra-args-count":
+    raise SystemExit("expected --extra-args-count marker")
+extra_count = int(sys.argv[idx + 1])
+idx += 2
+extra_args = list(sys.argv[idx : idx + extra_count])
+idx += extra_count
+if sys.argv[idx] != "--report-args-count":
+    raise SystemExit("expected --report-args-count marker")
+report_count = int(sys.argv[idx + 1])
+idx += 2
+report_args = list(sys.argv[idx : idx + report_count])
 
-def read_known_angle(path: pathlib.Path):
+
+def load_json(path):
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def nested(mapping, *keys):
+    current = mapping
+    for key in keys:
+        if not isinstance(current, dict):
+            return None
+        current = current.get(key)
+    return current
+
+
+def safe_float(value):
+    try:
+        result = float(value)
     except Exception:
         return None
+    if not math.isfinite(result):
+        return None
+    return result
+
+
+def read_known_angle(path):
+    data = load_json(path)
     value = data.get("known_angle_deg")
-    if value is None:
-        return None
-    try:
-        value = float(value)
-    except Exception:
-        return None
-    if not (value == value and abs(value) != float("inf")):
-        return None
-    return value
+    return safe_float(value)
 
 
-def read_spatial_channels(path: pathlib.Path):
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
+def read_spatial_channels(path):
+    data = load_json(path)
     value = data.get("spatial_channels")
     try:
         value = int(value)
     except Exception:
         return None
     return value if value >= 1 else None
+
+
+manifests = sorted(path for path in captures_dir.rglob(pattern) if path.is_file())
+if not manifests:
+    print(f"No manifests matched {pattern!r} under {captures_dir}", file=sys.stderr)
+    sys.exit(2)
 
 rows = []
 for manifest in manifests:
@@ -190,52 +250,46 @@ for manifest in manifests:
     recognition_file = run_dir / "recognition.csv"
     multi_source_file = run_dir / "multi_source.jsonl"
     runtime_log = run_dir / "runtime.log"
+    report_json = run_dir / "runtime_log_report.json"
+    report_text = run_dir / "runtime_log_report.txt"
 
-    known_angle = known_angle_override if known_angle_override != "" else None
+    known_angle = safe_float(known_angle_override) if known_angle_override else None
     spatial_channels = read_spatial_channels(manifest)
     if known_angle is None:
-        manifest_angle = read_known_angle(manifest)
-        if manifest_angle is None:
-            print(
-                f"Skipping {manifest}: no --known-angle override and no known_angle_deg field in manifest",
-                file=sys.stderr,
-            )
-            score_file.write_text(
-                json.dumps(
-                    {
-                        "run_id": run_id,
-                        "manifest": str(manifest),
-                        "status": "skipped_no_known_angle",
-                    },
-                    indent=2,
-                    sort_keys=True,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            rows.append(
-                {
-                    "run_id": run_id,
-                    "manifest": str(manifest),
-                    "score_file": str(score_file),
-                    "status": "skipped_no_known_angle",
-                    "known_angle_deg": None,
-                    "spatial_channels": spatial_channels,
-                }
-            )
-            continue
-        known_angle = f"{manifest_angle:g}"
-    if spatial_channels is None:
+        known_angle = read_known_angle(manifest)
+    if known_angle is None:
         print(
-            f"Skipping {manifest}: missing spatial_channels field in manifest",
+            f"Skipping {manifest}: no --known-angle override and no known_angle_deg field in manifest",
             file=sys.stderr,
         )
+        score_file.write_text(
+            json.dumps(
+                {"run_id": run_id, "manifest": str(manifest), "status": "skipped_no_known_angle"},
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        rows.append(
+            {
+                "run_id": run_id,
+                "manifest": str(manifest),
+                "status": "skipped_no_known_angle",
+                "known_angle_deg": None,
+                "spatial_channels": spatial_channels,
+                "score_file": str(score_file),
+            }
+        )
+        continue
+    if spatial_channels is None:
+        print(f"Skipping {manifest}: missing spatial_channels field in manifest", file=sys.stderr)
         score_file.write_text(
             json.dumps(
                 {
                     "run_id": run_id,
                     "manifest": str(manifest),
-                    "known_angle_deg": float(known_angle),
+                    "known_angle_deg": known_angle,
                     "status": "skipped_no_spatial_channels",
                 },
                 indent=2,
@@ -248,16 +302,16 @@ for manifest in manifests:
             {
                 "run_id": run_id,
                 "manifest": str(manifest),
-                "score_file": str(score_file),
                 "status": "skipped_no_spatial_channels",
-                "known_angle_deg": float(known_angle),
+                "known_angle_deg": known_angle,
                 "spatial_channels": None,
+                "score_file": str(score_file),
             }
         )
         continue
 
-    cmd = [
-        binary,
+    runtime_cmd = [
+        runtime_bin,
         "--model",
         model,
         "--class-map",
@@ -267,7 +321,7 @@ for manifest in manifests:
         "--spatial-channels",
         str(spatial_channels),
         "--replay-known-angle-deg",
-        known_angle,
+        f"{known_angle:g}",
         "--replay-score-file",
         str(score_file),
         "--doa-log-file",
@@ -282,20 +336,16 @@ for manifest in manifests:
         str(multi_source_file),
     ]
     if spatial_channel_map:
-        cmd.extend(["--spatial-channel-map", spatial_channel_map])
-    cmd.extend(extra_args)
+        runtime_cmd.extend(["--spatial-channel-map", spatial_channel_map])
+    runtime_cmd.extend(extra_args)
 
     with runtime_log.open("w", encoding="utf-8") as handle:
-        result = subprocess.run(cmd, stdout=handle, stderr=subprocess.STDOUT)
+        result = subprocess.run(runtime_cmd, stdout=handle, stderr=subprocess.STDOUT)
 
     if not score_file.exists():
         score_file.write_text(
             json.dumps(
-                {
-                    "run_id": run_id,
-                    "manifest": str(manifest),
-                    "status": "missing_score_file",
-                },
+                {"run_id": run_id, "manifest": str(manifest), "status": "missing_score_file"},
                 indent=2,
                 sort_keys=True,
             )
@@ -303,47 +353,129 @@ for manifest in manifests:
             encoding="utf-8",
         )
 
+    report_exit_code = None
+    report_error = None
+    if runtime_log_report_enabled:
+        report_cmd = [
+            report_bin,
+            "--run-dir",
+            str(run_dir),
+            "--report-json",
+            str(report_json),
+            "--report-text",
+            str(report_text),
+        ] + report_args
+        try:
+            subprocess.run(report_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            report_exit_code = 0
+        except subprocess.CalledProcessError as exc:
+            report_exit_code = exc.returncode
+            report_error = exc.stderr.decode("utf-8", errors="replace")
+
+    score = load_json(score_file)
+    report = load_json(report_json) if runtime_log_report_enabled else {}
+    run_report = report.get("runs", [{}])[0] if isinstance(report.get("runs"), list) and report.get("runs") else {}
     rows.append(
         {
             "run_id": run_id,
             "manifest": str(manifest),
+            "known_angle_deg": known_angle,
+            "spatial_channels": spatial_channels,
+            "exit_code": result.returncode,
+            "status": "ok" if result.returncode == 0 else "failed",
+            "report_status": (
+                "ok"
+                if runtime_log_report_enabled and report_exit_code == 0
+                else ("skipped" if not runtime_log_report_enabled else "failed")
+            ),
+            "report_exit_code": report_exit_code,
             "score_file": str(score_file),
             "doa_file": str(doa_file),
             "recognition_file": str(recognition_file),
             "multi_source_file": str(multi_source_file),
             "runtime_log": str(runtime_log),
-            "known_angle_deg": float(known_angle),
-            "spatial_channels": spatial_channels,
-            "exit_code": result.returncode,
-            "status": "ok" if result.returncode == 0 else "failed",
+            "runtime_log_report_json": str(report_json) if runtime_log_report_enabled else "",
+            "runtime_log_report_text": str(report_text) if runtime_log_report_enabled else "",
+            "mean_abs_error_deg": safe_float(score.get("mean_abs_error_deg")),
+            "speech_weighted_mean_abs_error_deg": safe_float(score.get("speech_weighted_mean_abs_error_deg")),
+            "mean_onset_resolution_frames": safe_float(score.get("mean_onset_resolution_frames")),
+            "mean_geometry_pull_deg": safe_float(score.get("mean_geometry_pull_deg")),
+            "mean_jitter_deg": safe_float(score.get("mean_jitter_deg")),
+            "accepted_frames": score.get("accepted_frames"),
+            "held_frames": score.get("held_frames"),
+            "stale_frames": score.get("stale_frames"),
+            "suppressed_frames": score.get("suppressed_frames"),
+            "sticky_status_rate": safe_float(nested(run_report, "tuning", "sticky_status_rate")),
+            "lagged_output_rate": safe_float(nested(run_report, "tuning", "lagged_output_rate")),
+            "raw_output_lag_p90_deg": safe_float(nested(run_report, "tuning", "raw_output_lag_deg", "p90")),
+            "held_streak_p95_frames": safe_float(nested(run_report, "tuning", "held_streak_frames", "p95")),
+            "stale_streak_p95_frames": safe_float(nested(run_report, "tuning", "stale_streak_frames", "p95")),
+            "settle_p90_frames": safe_float(nested(run_report, "tuning", "turn_settle", "settle_frames", "p90")),
+            "settled_turn_rate": safe_float(nested(run_report, "tuning", "turn_settle", "settled_rate")),
+            "turn_events": nested(run_report, "tuning", "turn_settle", "turn_events"),
+            "unresolved_turns": nested(run_report, "tuning", "turn_settle", "unresolved_turns"),
+            "output_step_p90_deg": safe_float(nested(run_report, "tuning", "output_step_deg", "p90")),
+            "report_failures": report.get("failures", []),
+            "report_error": report_error,
         }
     )
 
+fieldnames = [
+    "run_id",
+    "manifest",
+    "known_angle_deg",
+    "spatial_channels",
+    "exit_code",
+    "status",
+    "report_status",
+    "report_exit_code",
+    "mean_abs_error_deg",
+    "speech_weighted_mean_abs_error_deg",
+    "mean_onset_resolution_frames",
+    "mean_geometry_pull_deg",
+    "mean_jitter_deg",
+    "sticky_status_rate",
+    "lagged_output_rate",
+    "raw_output_lag_p90_deg",
+    "held_streak_p95_frames",
+    "stale_streak_p95_frames",
+    "settle_p90_frames",
+    "settled_turn_rate",
+    "turn_events",
+    "unresolved_turns",
+    "output_step_p90_deg",
+    "accepted_frames",
+    "held_frames",
+    "stale_frames",
+    "suppressed_frames",
+    "score_file",
+    "doa_file",
+    "recognition_file",
+    "multi_source_file",
+    "runtime_log",
+    "runtime_log_report_json",
+    "runtime_log_report_text",
+]
+
 summary_tsv = out_dir / "summary.tsv"
-with summary_tsv.open("w", encoding="utf-8") as handle:
-    handle.write(
-        "run_id\tmanifest\tknown_angle_deg\tspatial_channels\texit_code\tstatus\tscore_file\tdoa_file\trecognition_file\tmulti_source_file\truntime_log\n"
-    )
+with summary_tsv.open("w", encoding="utf-8", newline="") as handle:
+    writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter="\t", extrasaction="ignore")
+    writer.writeheader()
     for row in rows:
-        handle.write(
-            "{run_id}\t{manifest}\t{known_angle_deg}\t{spatial_channels}\t{exit_code}\t{status}\t{score_file}\t{doa_file}\t{recognition_file}\t{multi_source_file}\t{runtime_log}\n".format(
-                run_id=row["run_id"],
-                manifest=row["manifest"],
-                known_angle_deg="" if row.get("known_angle_deg") is None else row["known_angle_deg"],
-                spatial_channels="" if row.get("spatial_channels") is None else row["spatial_channels"],
-                exit_code=row.get("exit_code", ""),
-                status=row["status"],
-                score_file=row["score_file"],
-                doa_file=row.get("doa_file", ""),
-                recognition_file=row.get("recognition_file", ""),
-                multi_source_file=row.get("multi_source_file", ""),
-                runtime_log=row.get("runtime_log", ""),
-            )
-        )
+        writer.writerow(row)
 
 summary_json = out_dir / "summary.json"
 summary_json.write_text(
-    json.dumps({"captures": rows}, indent=2, sort_keys=True) + "\n",
+    json.dumps(
+        {
+            "captures": rows,
+            "runtime_log_report_enabled": runtime_log_report_enabled,
+            "runtime_report_threshold_args": report_args,
+        },
+        indent=2,
+        sort_keys=True,
+    )
+    + "\n",
     encoding="utf-8",
 )
 

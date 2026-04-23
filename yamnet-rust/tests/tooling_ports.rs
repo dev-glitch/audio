@@ -9,7 +9,7 @@ use yamnet_rust::runtime_log_tools::{format_sources, MergedRuntimeRow};
 use yamnet_rust::speed_pass_compare;
 
 const RECOGNITION_HEADER: &str = "timestamp_ms,rms,status,reason,detection_profile,top1_label,top1_score,shown_labels,suppressed_labels,targets,custom_heads\n";
-const DOA_HEADER: &str = "timestamp_ms,rms,raw_doa_deg,geometry_doa_deg,secondary_doa_deg,smoothed_doa_deg,confidence,beam_score,geometry_pull_deg,secondary_gap_deg,best_err,second_err,valid_pairs,status,reason,jump_deg,rms_ratio,stale_frames,room_profile,lag_mode,preset,sector\n";
+const DOA_HEADER: &str = "timestamp_ms,rms,raw_doa_deg,geometry_doa_deg,secondary_doa_deg,provisional_doa_deg,smoothed_doa_deg,confidence,beam_score,geometry_pull_deg,secondary_gap_deg,best_err,second_err,valid_pairs,status,reason,jump_deg,rms_ratio,stale_frames,room_profile,lag_mode,preset,sector\n";
 
 #[test]
 fn runtime_log_report_tracks_sources_and_silence_custom_heads() -> anyhow::Result<()> {
@@ -18,19 +18,25 @@ fn runtime_log_report_tracks_sources_and_silence_custom_heads() -> anyhow::Resul
     std::fs::write(
         run_dir.join("recognition.csv"),
         format!(
-            "{}{}{}",
+            "{}{}{}{}{}{}",
             RECOGNITION_HEADER,
             "100,0.0005,monitoring,custom_head_latched,balanced,Silence,0.9999,\"Silence:1.0\",,,\"rescue_combined:0.51\"\n",
-            "200,0.0042,active,targets_latched,balanced,Speech,0.83,\"Speech:0.83\",,Speech,\n"
+            "200,0.0042,active,targets_latched,balanced,Speech,0.83,\"Speech:0.83\",,Speech,\n",
+            "300,0.0041,active,targets_latched,balanced,Speech,0.82,\"Speech:0.82\",,Speech,\n",
+            "400,0.0040,active,targets_latched,balanced,Speech,0.84,\"Speech:0.84\",,Speech,\n",
+            "500,0.0038,active,targets_latched,balanced,Speech,0.81,\"Speech:0.81\",,Speech,\n"
         ),
     )?;
     std::fs::write(
         run_dir.join("doa.csv"),
         format!(
-            "{}{}{}",
+            "{}{}{}{}{}{}",
             DOA_HEADER,
-            "100,0.0005,,,,,0.000001,0.02,,,,,0,suppressed,low_confidence,,,0,default,gcc-phat,uma16-mirrored,full\n",
-            "200,0.0042,90.0,90.0,,90.0,0.250000,0.31,0.0,,0.1,,8,accepted,accepted,,,0,default,gcc-phat,uma16-mirrored,full\n"
+            "100,0.0005,0.0,0.0,,0.0,0.0,0.200000,0.02,,,,,8,accepted,accepted,,,0,default,gcc-phat,uma16-mirrored,full\n",
+            "200,0.0042,60.0,60.0,,62.0,0.0,0.250000,0.31,0.0,,0.1,,8,held,jump_guard_pending,60.0,,0,default,gcc-phat,uma16-mirrored,full\n",
+            "300,0.0041,60.0,60.0,,61.0,0.0,0.240000,0.30,0.0,,0.1,,8,held,jump_guard_pending,60.0,,0,default,gcc-phat,uma16-mirrored,full\n",
+            "400,0.0040,60.0,60.0,,60.0,58.0,0.280000,0.33,0.0,,0.1,,8,accepted,accepted,2.0,,0,default,gcc-phat,uma16-mirrored,full\n",
+            "500,0.0038,120.0,120.0,,118.0,58.0,0.180000,0.27,0.0,,0.1,,8,stale,weak_confidence,62.0,,1,default,gcc-phat,uma16-mirrored,full\n"
         ),
     )?;
     std::fs::write(
@@ -38,10 +44,10 @@ fn runtime_log_report_tracks_sources_and_silence_custom_heads() -> anyhow::Resul
         format!(
             "{}\n",
             json!({
-                "timestamp_ms": 200,
-                "rms": 0.0042,
-                "primary": {"rank": 1, "angle_deg": 90.0, "label": "Speech"},
-                "candidates": [{"rank": 1, "angle_deg": 90.0, "label": "Speech", "source_type": "human_vocalization"}],
+                "timestamp_ms": 400,
+                "rms": 0.0040,
+                "primary": {"rank": 1, "angle_deg": 58.0, "label": "Speech"},
+                "candidates": [{"rank": 1, "angle_deg": 58.0, "label": "Speech", "source_type": "human_vocalization"}],
             })
         ),
     )?;
@@ -53,13 +59,23 @@ fn runtime_log_report_tracks_sources_and_silence_custom_heads() -> anyhow::Resul
         &run_dir.join("multi_source.jsonl"),
     )?;
 
-    assert_eq!(summary.row_counts.merged, 2);
-    assert_eq!(summary.sources.count_distribution.get("0"), Some(&1));
+    assert_eq!(summary.row_counts.merged, 5);
+    assert_eq!(summary.sources.count_distribution.get("0"), Some(&4));
     assert_eq!(summary.sources.count_distribution.get("1"), Some(&1));
     assert_eq!(summary.sources.max_observed_sources, 1);
     assert_eq!(summary.custom_heads.silence_dominant_activations, 1);
-    assert_eq!(summary.doa.status_counts.get("accepted"), Some(&1));
-    assert_eq!(summary.doa.status_counts.get("suppressed"), Some(&1));
+    assert_eq!(summary.doa.status_counts.get("accepted"), Some(&2));
+    assert_eq!(summary.doa.status_counts.get("held"), Some(&2));
+    assert_eq!(summary.doa.status_counts.get("stale"), Some(&1));
+    assert_eq!(summary.tuning.sticky_status_frames, 3);
+    assert_eq!(summary.tuning.lagged_output_frames, 3);
+    assert_eq!(summary.tuning.held_streak_frames.samples, 1);
+    assert_eq!(summary.tuning.held_streak_frames.mean, Some(2.0));
+    assert_eq!(summary.tuning.stale_streak_frames.max, Some(1.0));
+    assert_eq!(summary.tuning.turn_settle.turn_events, 2);
+    assert_eq!(summary.tuning.turn_settle.settled_turns, 1);
+    assert_eq!(summary.tuning.turn_settle.unresolved_turns, 1);
+    assert_eq!(summary.tuning.turn_settle.settle_frames.p50, Some(2.0));
     Ok(())
 }
 
@@ -108,6 +124,61 @@ fn runtime_log_report_flags_threshold_failures() {
             frames_with_custom_heads: 0,
             silence_dominant_activations: 2,
         },
+        tuning: yamnet_rust::runtime_log_report::DoaTuningSummary {
+            sticky_status_frames: 2,
+            sticky_status_rate: 0.5,
+            lag_threshold_deg: 20.0,
+            lagged_output_frames: 2,
+            lagged_output_rate: 0.5,
+            raw_output_lag_deg: yamnet_rust::runtime_log_report::DistributionSummary {
+                samples: 4,
+                mean: Some(19.0),
+                p50: Some(18.0),
+                p90: Some(24.0),
+                p95: Some(24.0),
+                max: Some(24.0),
+            },
+            output_step_deg: yamnet_rust::runtime_log_report::DistributionSummary {
+                samples: 3,
+                mean: Some(12.0),
+                p50: Some(10.0),
+                p90: Some(20.0),
+                p95: Some(20.0),
+                max: Some(20.0),
+            },
+            held_streak_frames: yamnet_rust::runtime_log_report::DistributionSummary {
+                samples: 2,
+                mean: Some(2.5),
+                p50: Some(2.0),
+                p90: Some(4.0),
+                p95: Some(4.0),
+                max: Some(4.0),
+            },
+            stale_streak_frames: yamnet_rust::runtime_log_report::DistributionSummary {
+                samples: 1,
+                mean: Some(1.0),
+                p50: Some(1.0),
+                p90: Some(1.0),
+                p95: Some(1.0),
+                max: Some(1.0),
+            },
+            turn_settle: yamnet_rust::runtime_log_report::TurnSettleSummary {
+                raw_turn_threshold_deg: 30.0,
+                settle_tolerance_deg: 12.0,
+                turn_events: 3,
+                settled_turns: 2,
+                unresolved_turns: 1,
+                settled_rate: 2.0 / 3.0,
+                settle_frames: yamnet_rust::runtime_log_report::DistributionSummary {
+                    samples: 2,
+                    mean: Some(4.5),
+                    p50: Some(4.0),
+                    p90: Some(6.0),
+                    p95: Some(6.0),
+                    max: Some(6.0),
+                },
+            },
+        },
     };
 
     let report = build_report(
@@ -116,11 +187,14 @@ fn runtime_log_report_flags_threshold_failures() {
             require_multi_source_log: true,
             max_observed_sources: Some(1),
             max_silence_custom_head_activations: Some(0),
+            max_raw_output_lag_p90_deg: Some(20.0),
+            max_hold_streak_p95_frames: Some(3.0),
+            max_settle_p90_frames: Some(5.0),
         },
     );
 
     assert!(!report.ok);
-    assert_eq!(report.failures.len(), 3);
+    assert_eq!(report.failures.len(), 6);
 }
 
 #[test]
@@ -223,6 +297,47 @@ fn live_view_speech_filter_consumes_rows() {
         multi_source: None,
     };
     assert!(render_frame(&frame, &options).is_none());
+}
+
+#[test]
+fn live_view_prefers_provisional_doa_when_present() {
+    let options = LiveViewOptions {
+        recognition_csv: Path::new("/tmp/rec.csv"),
+        doa_csv: Path::new("/tmp/doa.csv"),
+        multi_source_jsonl: Path::new("/tmp/multi.jsonl"),
+        speech_only: false,
+        from_beginning: false,
+        poll_sec: 0.1,
+        window_rows: 300,
+        deg_360: false,
+        show_deg: true,
+    };
+    let frame = MergedRuntimeRow {
+        timestamp_ms: "200".to_string(),
+        recognition: [
+            ("top1_label".to_string(), "Speech".to_string()),
+            ("top1_score".to_string(), "0.5".to_string()),
+            ("status".to_string(), "monitoring".to_string()),
+            ("reason".to_string(), "monitoring_only".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+        doa: [
+            ("raw_doa_deg".to_string(), "150.0".to_string()),
+            ("provisional_doa_deg".to_string(), "148.0".to_string()),
+            ("smoothed_doa_deg".to_string(), "12.0".to_string()),
+            ("confidence".to_string(), "0.2".to_string()),
+            ("status".to_string(), "held".to_string()),
+            ("reason".to_string(), "jump_guard_pending".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+        multi_source: None,
+    };
+
+    let rendered = render_frame(&frame, &options).expect("line");
+    assert!(rendered.contains(" | 148.0 | 12.0 | 150.0 | "));
+    assert!(rendered.ends_with("monitoring/monitoring_only | pending->held/jump_guard_pending"));
 }
 
 #[test]

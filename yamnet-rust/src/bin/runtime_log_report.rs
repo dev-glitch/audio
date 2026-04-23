@@ -26,6 +26,12 @@ struct Args {
     max_observed_sources: Option<usize>,
     #[arg(long)]
     max_silence_custom_head_activations: Option<usize>,
+    #[arg(long)]
+    max_raw_output_lag_p90_deg: Option<f64>,
+    #[arg(long)]
+    max_hold_streak_p95_frames: Option<f64>,
+    #[arg(long)]
+    max_settle_p90_frames: Option<f64>,
     #[arg(long, default_value_t = false)]
     fail_on_thresholds: bool,
 }
@@ -58,6 +64,9 @@ fn main() -> anyhow::Result<()> {
             require_multi_source_log: args.require_multi_source_log,
             max_observed_sources: args.max_observed_sources,
             max_silence_custom_head_activations: args.max_silence_custom_head_activations,
+            max_raw_output_lag_p90_deg: args.max_raw_output_lag_p90_deg,
+            max_hold_streak_p95_frames: args.max_hold_streak_p95_frames,
+            max_settle_p90_frames: args.max_settle_p90_frames,
         },
     );
 

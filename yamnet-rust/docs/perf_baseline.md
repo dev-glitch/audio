@@ -46,6 +46,7 @@ Mode:
 - onnx_baseline_spatial
 - onnx_batched_spatial
 - onnx_mono_pipeline
+- onnx_spatial_pipeline
 - rknn_spatial
 
 ### Runtime counters (5s snapshots)
@@ -56,6 +57,7 @@ Mode:
 - fallbacks:
 - pipeline_submit_drops:
 - pipeline_invalid_results:
+- pipeline_stale_results:
 - last_success_age:
 
 ### Stage timings (`--profile`)
@@ -77,3 +79,4 @@ Mode:
 - RKNN quantized artifacts should only be adopted if activation behavior remains stable and no sustained queue drops are introduced.
 - Batched ONNX should only replace per-beam ONNX if `onnx_failures` does not increase and p95 inference time improves in the same topology.
 - Pipeline mode should only replace synchronous mono mode if end-to-end loop p95 does not regress and pipeline drop counters remain at zero.
+- Spatial pipeline mode should only replace synchronous spatial ONNX if DoA responsiveness remains acceptable and `pipeline_submit_drops` / `pipeline_stale_results` stay near zero on the target topology.

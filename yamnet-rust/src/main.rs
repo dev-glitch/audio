@@ -36,7 +36,9 @@ use crate::logging::{
     write_multi_source_log_if_enabled, write_recognition_log_if_enabled, DoaLogWriter,
     MultiSourceLogWriter, RecognitionFrameReason, RecognitionFrameStatus, RecognitionLogWriter,
 };
-use crate::runtime::{maybe_simulate_delay, InferenceRuntimeState, ModelRuntime};
+use crate::runtime::{
+    maybe_simulate_delay, InferenceRuntimeState, ModelRuntime, YAMNET_CLASS_COUNT,
+};
 use crate::scoring::DoaReplayScorer;
 use clap::Parser;
 use std::fs::{self, File};
@@ -59,7 +61,7 @@ use yamnet_rust::{
     inference::{InferenceBackend, YamnetModel},
     latency::{LatencyDebug, LatencyRecordInput},
     max7219::{Max7219Config, Max7219Scaffold},
-    pipeline::Pipeline,
+    pipeline::{Pipeline, SpatialBeamPrediction, SpatialInferencePipeline},
     resampler::Resampler,
     ring_buffer::{compute_rms, AudioRingBuffer, InterleavedRingBuffer},
     spatial::{
@@ -853,12 +855,9 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     }
 
     let mut mono_pipeline: Option<Pipeline> = None;
+    let mut spatial_pipeline: Option<SpatialInferencePipeline> = None;
     if args.pipeline {
-        if spatial_enabled {
-            eprintln!(
-                "⚠ --pipeline currently supports mono/non-spatial mode only; spatial path keeps synchronous inference."
-            );
-        } else if !matches!(&model, ModelRuntime::Onnx(_)) {
+        if !matches!(&model, ModelRuntime::Onnx(_)) {
             eprintln!("⚠ --pipeline requires ONNX backend; keeping synchronous mode.");
         } else {
             let queue_depth = args.pipeline_queue_depth.max(1);
@@ -867,56 +866,217 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     let mut last_pipeline_error_log = Instant::now() - Duration::from_secs(60);
                     let pipeline_need_embeddings = need_embeddings;
                     let pipeline_inference_delay = simulate_inference_delay;
-                    let pipeline = Pipeline::new_with_capacity(
-                        queue_depth,
-                        queue_depth,
-                        queue_depth,
-                        move |spec: &[f32], scores_out: &mut Vec<f32>, emb_out: &mut Vec<f32>| {
-                            scores_out.clear();
-                            emb_out.clear();
-                            let mut has_embeddings = false;
-                            if pipeline_need_embeddings {
-                                match pipeline_model.predict_with_embeddings(spec) {
-                                    Ok(pred) => {
-                                        scores_out.extend_from_slice(pred.scores);
-                                        if let Some(emb) = pred.embeddings {
-                                            emb_out.extend_from_slice(emb);
-                                            has_embeddings = true;
-                                        }
-                                    }
-                                    Err(err) => {
-                                        if Instant::now().duration_since(last_pipeline_error_log)
-                                            >= Duration::from_secs(5)
+                    if spatial_enabled {
+                        let spectrogram_len = PATCH_FRAMES * MEL_BANDS;
+                        let mut pipeline_beam_batch_enabled = beam_batch_enabled;
+                        let pipeline = SpatialInferencePipeline::new_with_capacity(
+                            queue_depth,
+                            queue_depth,
+                            move |spec_batch: &[f32],
+                                  batch_size: usize,
+                                  steer_degs: &[Option<f32>],
+                                  out: &mut Vec<SpatialBeamPrediction>| {
+                                out.clear();
+                                let mut batch_disabled = false;
+                                if pipeline_beam_batch_enabled && batch_size > 1 {
+                                    if pipeline_need_embeddings {
+                                        match pipeline_model
+                                            .predict_batch_with_embeddings(spec_batch, batch_size)
                                         {
-                                            eprintln!("Pipeline inference error: {}", err);
-                                            last_pipeline_error_log = Instant::now();
+                                            Ok(batch_pred) => {
+                                                for beam_idx in 0..batch_pred.len() {
+                                                    out.push(SpatialBeamPrediction {
+                                                        steer_deg: steer_degs
+                                                            .get(beam_idx)
+                                                            .copied()
+                                                            .flatten(),
+                                                        scores: batch_pred
+                                                            .scores_at(beam_idx)
+                                                            .to_vec(),
+                                                        embeddings: batch_pred
+                                                            .embeddings_at(beam_idx)
+                                                            .map(|emb| emb.to_vec()),
+                                                    });
+                                                }
+                                                maybe_simulate_delay(pipeline_inference_delay);
+                                                return batch_disabled;
+                                            }
+                                            Err(err) => {
+                                                if Instant::now()
+                                                    .duration_since(last_pipeline_error_log)
+                                                    >= Duration::from_secs(5)
+                                                {
+                                                    eprintln!(
+                                                        "Spatial pipeline batch inference error: {}",
+                                                        err
+                                                    );
+                                                    last_pipeline_error_log = Instant::now();
+                                                }
+                                                pipeline_beam_batch_enabled = false;
+                                                batch_disabled = true;
+                                            }
+                                        }
+                                    } else {
+                                        match pipeline_model.predict_batch_scores(spec_batch, batch_size)
+                                        {
+                                            Ok(batch_scores) => {
+                                                for (beam_idx, scores) in batch_scores
+                                                    .chunks_exact(YAMNET_CLASS_COUNT)
+                                                    .take(batch_size)
+                                                    .enumerate()
+                                                {
+                                                    out.push(SpatialBeamPrediction {
+                                                        steer_deg: steer_degs
+                                                            .get(beam_idx)
+                                                            .copied()
+                                                            .flatten(),
+                                                        scores: scores.to_vec(),
+                                                        embeddings: None,
+                                                    });
+                                                }
+                                                maybe_simulate_delay(pipeline_inference_delay);
+                                                return batch_disabled;
+                                            }
+                                            Err(err) => {
+                                                if Instant::now()
+                                                    .duration_since(last_pipeline_error_log)
+                                                    >= Duration::from_secs(5)
+                                                {
+                                                    eprintln!(
+                                                        "Spatial pipeline batch inference error: {}",
+                                                        err
+                                                    );
+                                                    last_pipeline_error_log = Instant::now();
+                                                }
+                                                pipeline_beam_batch_enabled = false;
+                                                batch_disabled = true;
+                                            }
                                         }
                                     }
                                 }
-                            } else {
-                                match pipeline_model.predict(spec) {
-                                    Ok(scores) => {
-                                        scores_out.extend_from_slice(scores);
+
+                                for (beam_idx, spec) in spec_batch
+                                    .chunks_exact(spectrogram_len)
+                                    .take(batch_size)
+                                    .enumerate()
+                                {
+                                    if pipeline_need_embeddings {
+                                        match pipeline_model.predict_with_embeddings(spec) {
+                                            Ok(pred) => {
+                                                out.push(SpatialBeamPrediction {
+                                                    steer_deg: steer_degs
+                                                        .get(beam_idx)
+                                                        .copied()
+                                                        .flatten(),
+                                                    scores: pred.scores.to_vec(),
+                                                    embeddings: pred.embeddings.map(|emb| emb.to_vec()),
+                                                });
+                                            }
+                                            Err(err) => {
+                                                if Instant::now()
+                                                    .duration_since(last_pipeline_error_log)
+                                                    >= Duration::from_secs(5)
+                                                {
+                                                    eprintln!(
+                                                        "Spatial pipeline inference error: {}",
+                                                        err
+                                                    );
+                                                    last_pipeline_error_log = Instant::now();
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        match pipeline_model.predict(spec) {
+                                            Ok(scores) => {
+                                                out.push(SpatialBeamPrediction {
+                                                    steer_deg: steer_degs
+                                                        .get(beam_idx)
+                                                        .copied()
+                                                        .flatten(),
+                                                    scores: scores.to_vec(),
+                                                    embeddings: None,
+                                                });
+                                            }
+                                            Err(err) => {
+                                                if Instant::now()
+                                                    .duration_since(last_pipeline_error_log)
+                                                    >= Duration::from_secs(5)
+                                                {
+                                                    eprintln!(
+                                                        "Spatial pipeline inference error: {}",
+                                                        err
+                                                    );
+                                                    last_pipeline_error_log = Instant::now();
+                                                }
+                                            }
+                                        }
                                     }
-                                    Err(err) => {
-                                        if Instant::now().duration_since(last_pipeline_error_log)
-                                            >= Duration::from_secs(5)
-                                        {
-                                            eprintln!("Pipeline inference error: {}", err);
-                                            last_pipeline_error_log = Instant::now();
+                                    maybe_simulate_delay(pipeline_inference_delay);
+                                }
+                                batch_disabled
+                            },
+                        );
+                        println!(
+                            "Pipeline mode: enabled (queue depth {}, backend=onnx, spatial path)",
+                            queue_depth
+                        );
+                        spatial_pipeline = Some(pipeline);
+                    } else {
+                        let pipeline = Pipeline::new_with_capacity(
+                            queue_depth,
+                            queue_depth,
+                            queue_depth,
+                            move |spec: &[f32],
+                                  scores_out: &mut Vec<f32>,
+                                  emb_out: &mut Vec<f32>| {
+                                scores_out.clear();
+                                emb_out.clear();
+                                let mut has_embeddings = false;
+                                if pipeline_need_embeddings {
+                                    match pipeline_model.predict_with_embeddings(spec) {
+                                        Ok(pred) => {
+                                            scores_out.extend_from_slice(pred.scores);
+                                            if let Some(emb) = pred.embeddings {
+                                                emb_out.extend_from_slice(emb);
+                                                has_embeddings = true;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            if Instant::now()
+                                                .duration_since(last_pipeline_error_log)
+                                                >= Duration::from_secs(5)
+                                            {
+                                                eprintln!("Pipeline inference error: {}", err);
+                                                last_pipeline_error_log = Instant::now();
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    match pipeline_model.predict(spec) {
+                                        Ok(scores) => {
+                                            scores_out.extend_from_slice(scores);
+                                        }
+                                        Err(err) => {
+                                            if Instant::now()
+                                                .duration_since(last_pipeline_error_log)
+                                                >= Duration::from_secs(5)
+                                            {
+                                                eprintln!("Pipeline inference error: {}", err);
+                                                last_pipeline_error_log = Instant::now();
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            maybe_simulate_delay(pipeline_inference_delay);
-                            has_embeddings
-                        },
-                    );
-                    println!(
-                        "Pipeline mode: enabled (queue depth {}, backend=onnx, mono path)",
-                        queue_depth
-                    );
-                    mono_pipeline = Some(pipeline);
+                                maybe_simulate_delay(pipeline_inference_delay);
+                                has_embeddings
+                            },
+                        );
+                        println!(
+                            "Pipeline mode: enabled (queue depth {}, backend=onnx, mono path)",
+                            queue_depth
+                        );
+                        mono_pipeline = Some(pipeline);
+                    }
                 }
                 Err(err) => {
                     eprintln!(
@@ -931,9 +1091,10 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         && matches!(&model, ModelRuntime::Onnx(_))
         && adaptive_idle_config.hop_multiplier > 1;
     println!(
-        "Runtime modes: beam_batch_active={} mono_pipeline_active={} adaptive_idle_active={} sim_fft_delay_ms={:.2} sim_inference_delay_ms={:.2}",
+        "Runtime modes: beam_batch_active={} mono_pipeline_active={} spatial_pipeline_active={} adaptive_idle_active={} sim_fft_delay_ms={:.2} sim_inference_delay_ms={:.2}",
         beam_batch_enabled,
         mono_pipeline.is_some(),
+        spatial_pipeline.is_some(),
         adaptive_idle_enabled,
         args.simulate_fft_delay_ms,
         args.simulate_inference_delay_ms
@@ -947,9 +1108,9 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     let mut low_rms_streak = 0u32;
     let mut last_low_rms_warn = Instant::now();
     let mut last_runtime_stats_log = Instant::now();
-    let mut mono_pipeline_submit_drops = 0u64;
-    let mut mono_pipeline_invalid_results = 0u64;
-    let mut mono_pipeline_stale_results = 0u64;
+    let mut pipeline_submit_drops = 0u64;
+    let mut pipeline_invalid_results = 0u64;
+    let mut pipeline_stale_results = 0u64;
     let mut adaptive_idle_skips = 0u64;
     let mut last_pipeline_stale_log = Instant::now() - Duration::from_secs(60);
     let mut last_pipeline_result_frame_id: Option<u64> = None;
@@ -1066,9 +1227,9 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 || inference_runtime.onnx_failures() > 0
                 || inference_runtime.rknn_failures() > 0
                 || inference_runtime.backend_fallbacks() > 0
-                || mono_pipeline_submit_drops > 0
-                || mono_pipeline_invalid_results > 0
-                || mono_pipeline_stale_results > 0
+                || pipeline_submit_drops > 0
+                || pipeline_invalid_results > 0
+                || pipeline_stale_results > 0
                 || adaptive_idle_skips > 0
             {
                 eprintln!(
@@ -1078,9 +1239,9 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     inference_runtime.onnx_failures(),
                     inference_runtime.rknn_failures(),
                     inference_runtime.backend_fallbacks(),
-                    mono_pipeline_submit_drops,
-                    mono_pipeline_invalid_results,
-                    mono_pipeline_stale_results,
+                    pipeline_submit_drops,
+                    pipeline_invalid_results,
+                    pipeline_stale_results,
                     adaptive_idle_skips,
                     now.duration_since(inference_runtime.last_successful_inference())
                         .as_secs_f32(),
@@ -1210,8 +1371,15 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                             calibrated_planar_channels: &mut calibrated_planar_channels,
                             beam_specs_flat: &mut beam_specs_flat,
                             beam_steer_degs: &mut beam_steer_degs,
+                            frame_counter,
                             device_chunk,
                             spectrogram_len,
+                            spatial_pipeline: spatial_pipeline.as_ref(),
+                            last_pipeline_result_frame_id: &mut last_pipeline_result_frame_id,
+                            pipeline_submit_drops: &mut pipeline_submit_drops,
+                            pipeline_invalid_results: &mut pipeline_invalid_results,
+                            pipeline_stale_results: &mut pipeline_stale_results,
+                            last_pipeline_stale_log: &mut last_pipeline_stale_log,
                             beam_batch_enabled: &mut beam_batch_enabled,
                             model: &mut model,
                             need_embeddings,
@@ -1235,9 +1403,9 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                             frame_counter,
                             mono_pipeline: mono_pipeline.as_ref(),
                             last_pipeline_result_frame_id: &mut last_pipeline_result_frame_id,
-                            mono_pipeline_submit_drops: &mut mono_pipeline_submit_drops,
-                            mono_pipeline_invalid_results: &mut mono_pipeline_invalid_results,
-                            mono_pipeline_stale_results: &mut mono_pipeline_stale_results,
+                            mono_pipeline_submit_drops: &mut pipeline_submit_drops,
+                            mono_pipeline_invalid_results: &mut pipeline_invalid_results,
+                            mono_pipeline_stale_results: &mut pipeline_stale_results,
                             last_pipeline_stale_log: &mut last_pipeline_stale_log,
                             model: &mut model,
                             need_embeddings,

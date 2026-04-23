@@ -10,6 +10,9 @@ const TDOA_ROBUST_ERR_SCALE_SAMPLES: f32 = 0.85;
 const TDOA_INLIER_ERR_SAMPLES: f32 = 1.25;
 const GCC_PHAT_MIN_FREQ_HZ: f32 = 250.0;
 const GCC_PHAT_MAX_FREQ_HZ: f32 = 6000.0;
+const DOA_TRACK_MATCH_MAX_GAP_DEG: f32 = 32.0;
+const DOA_TRACK_HOLD_MAX_MISSES: u8 = 1;
+const DOA_TRACK_STABILITY_BONUS: f32 = 0.05;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TdoaLagMode {
@@ -149,6 +152,31 @@ impl DoaEstimate {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TrackedDoaCandidate {
+    angle_deg: f32,
+    geometry_deg: f32,
+    confidence: f32,
+    best_err: f32,
+    second_err: f32,
+    persistence: f32,
+    miss_frames: u8,
+}
+
+impl TrackedDoaCandidate {
+    fn from_candidate(candidate: DoaCandidate) -> Self {
+        Self {
+            angle_deg: candidate.angle_deg,
+            geometry_deg: candidate.geometry_deg,
+            confidence: candidate.confidence,
+            best_err: candidate.best_err,
+            second_err: candidate.second_err,
+            persistence: (0.35 + 0.65 * candidate.confidence).clamp(0.0, 1.0),
+            miss_frames: 0,
+        }
+    }
+}
+
 impl MicPreset {
     pub fn cli_name(self) -> &'static str {
         match self {
@@ -211,6 +239,7 @@ pub struct SpatialFilterScaffold {
     pair_meta_sorted: Vec<PairMeta>,
     pair_lags: Vec<PairLag>,
     coarse_angle_grid_deg: Vec<f32>,
+    candidate_tracks: SmallVec<[TrackedDoaCandidate; 4]>,
     gcc_phat: GccPhatWorkspace,
 }
 
@@ -332,6 +361,7 @@ impl SpatialFilterScaffold {
             pair_meta_sorted,
             pair_lags: Vec::with_capacity(pair_lag_capacity),
             coarse_angle_grid_deg: build_angle_grid_deg_for_sector(8.0, doa_sector),
+            candidate_tracks: SmallVec::new(),
             gcc_phat: GccPhatWorkspace::new(GCC_PHAT_FFT_LEN),
         }
     }
@@ -400,7 +430,7 @@ impl SpatialFilterScaffold {
             &mut self.gcc_phat,
             false, // spectra not cached yet — compute channel FFTs
         );
-        let primary_doa = estimate_doa_with_band_voting(
+        let mut primary_doa = estimate_doa_with_band_voting(
             self.sample_rate,
             self.sound_speed_mps,
             self.doa_sector,
@@ -415,6 +445,13 @@ impl SpatialFilterScaffold {
             &self.pair_lags,
             &mut self.gcc_phat,
         );
+        if primary_doa.valid_pairs > 0 && !primary_doa.candidates.is_empty() {
+            primary_doa.candidates =
+                stabilize_estimate_candidates(&primary_doa.candidates, &mut self.candidate_tracks);
+            refresh_estimate_from_candidates(&mut primary_doa);
+        } else {
+            self.candidate_tracks.clear();
+        }
 
         let beams = self.effective_beams();
         self.precompute_beam_delays(&primary_doa, beams, used_channels);
@@ -1022,7 +1059,7 @@ fn estimate_doa_with_band_voting(
             continue;
         }
         let agreement = angle_distance_deg(band_est.raw_deg, full_band.raw_deg);
-        if agreement > 55.0 {
+        if agreement > 35.0 {
             continue;
         }
         let pair_term = band_est.valid_pairs as f32 / full_band.valid_pairs.max(1) as f32;
@@ -1060,6 +1097,13 @@ fn estimate_doa_with_band_voting(
         primary.best_err = voted.best_err;
         primary.second_err = voted.second_err;
         primary.valid_pairs = voted.valid_pairs;
+    }
+    // Shift secondary candidates by the same angular delta so the candidate
+    // list stays internally consistent with the band-voted primary.
+    let vote_shift = normalize_angle_deg(voted_angle - full_band.raw_deg);
+    for candidate in voted.candidates.iter_mut().skip(1) {
+        candidate.angle_deg = normalize_angle_deg(candidate.angle_deg + vote_shift);
+        candidate.geometry_deg = normalize_angle_deg(candidate.geometry_deg + vote_shift);
     }
     voted
 }
@@ -1318,7 +1362,7 @@ fn build_ranked_doa_candidates(
             break;
         }
         if !candidates.is_empty() {
-            let min_confidence = (primary_ref.confidence * 0.35).max(0.05);
+            let min_confidence = (primary_ref.confidence * 0.20).max(0.03);
             if candidate.confidence < min_confidence {
                 continue;
             }
@@ -1336,6 +1380,195 @@ fn build_ranked_doa_candidates(
     }
 
     candidates
+}
+
+fn tracked_candidate_rank_score(candidate: &DoaCandidate) -> f32 {
+    let pair_term = (candidate.valid_pairs as f32 / 8.0).clamp(0.0, 1.0);
+    candidate.confidence + 0.04 * pair_term
+}
+
+fn rank_tracked_candidates(candidates: &mut [(DoaCandidate, TrackedDoaCandidate, bool)]) {
+    candidates.sort_by(|(candidate_a, _, fresh_a), (candidate_b, _, fresh_b)| {
+        fresh_b
+            .cmp(fresh_a)
+            .then_with(|| {
+                tracked_candidate_rank_score(candidate_b)
+                    .partial_cmp(&tracked_candidate_rank_score(candidate_a))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| {
+                candidate_a
+                    .best_err
+                    .partial_cmp(&candidate_b.best_err)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+}
+
+fn blend_tracked_angle_deg(previous_deg: f32, current_deg: f32, current_weight: f32) -> f32 {
+    let current_weight = current_weight.clamp(0.05, 0.95);
+    let previous_weight = 1.0 - current_weight;
+    let x = previous_weight * previous_deg.to_radians().cos()
+        + current_weight * current_deg.to_radians().cos();
+    let y = previous_weight * previous_deg.to_radians().sin()
+        + current_weight * current_deg.to_radians().sin();
+    normalize_angle_deg(y.atan2(x).to_degrees())
+}
+
+fn stabilize_estimate_candidates(
+    candidates: &SmallVec<[DoaCandidate; 4]>,
+    tracks: &mut SmallVec<[TrackedDoaCandidate; 4]>,
+) -> SmallVec<[DoaCandidate; 4]> {
+    if candidates.is_empty() {
+        tracks.clear();
+        return SmallVec::new();
+    }
+
+    let mut previous_tracks = std::mem::take(tracks);
+    previous_tracks.sort_by(|a, b| {
+        b.persistence
+            .partial_cmp(&a.persistence)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut matched = vec![false; candidates.len()];
+    let mut out =
+        Vec::<(DoaCandidate, TrackedDoaCandidate, bool)>::with_capacity(candidates.len() + 2);
+
+    for track in previous_tracks {
+        let best_match = candidates
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !matched[*idx])
+            .filter_map(|(idx, candidate)| {
+                let distance = angle_distance_deg(track.angle_deg, candidate.angle_deg);
+                (distance <= DOA_TRACK_MATCH_MAX_GAP_DEG).then_some((idx, distance, *candidate))
+            })
+            .min_by(|(_, dist_a, candidate_a), (_, dist_b, candidate_b)| {
+                dist_a
+                    .partial_cmp(dist_b)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| {
+                        candidate_b
+                            .confidence
+                            .partial_cmp(&candidate_a.confidence)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            });
+
+        if let Some((idx, distance, candidate)) = best_match {
+            matched[idx] = true;
+            let agreement = (1.0 - distance / DOA_TRACK_MATCH_MAX_GAP_DEG).clamp(0.0, 1.0);
+            let current_weight =
+                (0.48 + 0.28 * candidate.confidence + 0.24 * (1.0 - agreement)).clamp(0.40, 0.92);
+            let stabilized_angle =
+                blend_tracked_angle_deg(track.angle_deg, candidate.angle_deg, current_weight);
+            let stabilized_confidence = (candidate.confidence
+                + DOA_TRACK_STABILITY_BONUS * track.persistence * agreement)
+                .clamp(0.0, 1.0);
+            let stabilized_candidate = DoaCandidate {
+                angle_deg: stabilized_angle,
+                confidence: stabilized_confidence,
+                ..candidate
+            };
+            let next_track = TrackedDoaCandidate {
+                angle_deg: stabilized_angle,
+                geometry_deg: candidate.geometry_deg,
+                confidence: stabilized_confidence,
+                best_err: candidate.best_err,
+                second_err: candidate.second_err,
+                persistence: (0.58 * track.persistence
+                    + 0.42 * (0.35 + 0.65 * candidate.confidence))
+                    .clamp(0.0, 1.0),
+                miss_frames: 0,
+            };
+            out.push((stabilized_candidate, next_track, true));
+            continue;
+        }
+
+        let miss_frames = track.miss_frames.saturating_add(1);
+        if miss_frames > DOA_TRACK_HOLD_MAX_MISSES {
+            continue;
+        }
+
+        let decay = (0.70 - 0.10 * track.miss_frames as f32).clamp(0.45, 0.70);
+        let held_confidence = (track.confidence * decay).clamp(0.0, 1.0);
+        if held_confidence < 0.03 {
+            continue;
+        }
+
+        out.push((
+            DoaCandidate {
+                angle_deg: track.angle_deg,
+                geometry_deg: track.geometry_deg,
+                confidence: held_confidence,
+                beam_score: 0.0,
+                best_err: track.best_err,
+                second_err: track.second_err,
+                valid_pairs: 0,
+            },
+            TrackedDoaCandidate {
+                confidence: held_confidence,
+                persistence: (track.persistence * 0.82).clamp(0.0, 1.0),
+                miss_frames,
+                ..track
+            },
+            false,
+        ));
+    }
+
+    for (idx, candidate) in candidates.iter().copied().enumerate() {
+        if matched[idx] {
+            continue;
+        }
+        out.push((
+            candidate,
+            TrackedDoaCandidate::from_candidate(candidate),
+            true,
+        ));
+    }
+
+    rank_tracked_candidates(&mut out);
+    tracks.clear();
+
+    let mut distinct = SmallVec::<[DoaCandidate; 4]>::new();
+    for (candidate, track, _) in out {
+        if distinct
+            .iter()
+            .any(|kept| angle_distance_deg(kept.angle_deg, candidate.angle_deg) < 24.0)
+        {
+            continue;
+        }
+        distinct.push(candidate);
+        tracks.push(track);
+        if distinct.len() >= 4 {
+            break;
+        }
+    }
+    distinct
+}
+
+fn refresh_estimate_from_candidates(estimate: &mut DoaEstimate) {
+    let Some(primary) = estimate.candidates.first().copied() else {
+        return;
+    };
+
+    estimate.raw_deg = primary.angle_deg;
+    estimate.geometry_deg = primary.geometry_deg;
+    estimate.confidence = primary.confidence;
+    estimate.beam_score = primary.beam_score;
+    estimate.best_err = primary.best_err;
+    estimate.valid_pairs = primary.valid_pairs;
+    estimate.secondary_deg = estimate
+        .candidates
+        .get(1)
+        .map(|candidate| candidate.angle_deg);
+    estimate.second_err = estimate
+        .candidates
+        .get(1)
+        .map(|candidate| candidate.best_err)
+        .filter(|value| value.is_finite())
+        .unwrap_or(primary.second_err);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1859,11 +2092,12 @@ mod tests {
     use super::{
         build_angle_grid_deg, build_angle_grid_deg_for_sector, build_ranked_doa_candidates,
         default_geometry, estimate_doa_from_lags, estimate_doa_two_stage, linear2_geometry,
-        normalize_angle_deg, sample_linear, uma16_geometry, uma16_geometry_mirrored, DoaSector,
-        GccPhatWorkspace, PairLag, RefinedDoaCandidate, SpatialDoaConfig, SpatialFilterScaffold,
-        TdoaLagMode,
+        normalize_angle_deg, refresh_estimate_from_candidates, sample_linear,
+        stabilize_estimate_candidates, uma16_geometry, uma16_geometry_mirrored, DoaCandidate,
+        DoaEstimate, DoaSector, GccPhatWorkspace, PairLag, RefinedDoaCandidate, SpatialDoaConfig,
+        SpatialFilterScaffold, TdoaLagMode, TrackedDoaCandidate,
     };
-    use smallvec::smallvec;
+    use smallvec::{smallvec, SmallVec};
 
     fn angle_diff_deg(a: f32, b: f32) -> f32 {
         let mut d = normalize_angle_deg(a - b);
@@ -1909,6 +2143,23 @@ mod tests {
         observed
     }
 
+    fn test_candidate(
+        angle_deg: f32,
+        confidence: f32,
+        best_err: f32,
+        valid_pairs: usize,
+    ) -> DoaCandidate {
+        DoaCandidate {
+            angle_deg,
+            geometry_deg: angle_deg,
+            confidence,
+            beam_score: 0.0,
+            best_err,
+            second_err: best_err + 0.10,
+            valid_pairs,
+        }
+    }
+
     fn add_multitone_burst(dst: &mut [f32], start: usize, amp: f32, sample_rate: u32) {
         let burst_len = 640usize;
         let fs = sample_rate as f32;
@@ -1924,6 +2175,32 @@ mod tests {
                 + 0.8 * (2.0 * std::f32::consts::PI * 1330.0 * t).sin()
                 + 0.6 * (2.0 * std::f32::consts::PI * 2410.0 * t).sin();
             dst[idx] += amp * env * sample;
+        }
+    }
+
+    fn add_geometry_aligned_burst(
+        channels: &mut [Vec<f32>],
+        mic_positions: &[super::MicPosition],
+        sample_rate: u32,
+        sound_speed: f32,
+        angle_gt: f32,
+        start: usize,
+        amp: f32,
+    ) {
+        let rad = angle_gt.to_radians();
+        let dir_x = rad.cos();
+        let dir_y = rad.sin();
+        let fs = sample_rate as f32;
+
+        let delays = mic_positions
+            .iter()
+            .map(|pos| -(pos.x_m * dir_x + pos.y_m * dir_y) * fs / sound_speed)
+            .collect::<Vec<_>>();
+        let min_delay = delays.iter().copied().fold(f32::INFINITY, f32::min);
+
+        for (channel, delay_samples) in channels.iter_mut().zip(delays.iter()) {
+            let start_offset = (*delay_samples - min_delay).round().max(0.0) as usize;
+            add_multitone_burst(channel, start + start_offset, amp, sample_rate);
         }
     }
 
@@ -1980,6 +2257,58 @@ mod tests {
 
         assert!(doa.is_some());
         assert_eq!(seen, 3);
+    }
+
+    #[test]
+    fn process_multichannel_returns_none_for_zero_channels() {
+        let mut spatial = SpatialFilterScaffold::from_channels(3, 16_000, 4);
+        let channels: Vec<&[f32]> = Vec::new();
+        let mut seen = 0usize;
+
+        let doa = spatial.process_multichannel(&channels, |_beam_id, _doa, _beam| {
+            seen += 1;
+        });
+
+        assert!(doa.is_none());
+        assert_eq!(seen, 0);
+    }
+
+    #[test]
+    fn process_multichannel_uses_mono_fallback_for_single_channel() {
+        let mut spatial = SpatialFilterScaffold::from_channels(3, 16_000, 1);
+        let mono = vec![0.25f32; 1024];
+        let channels: Vec<&[f32]> = vec![&mono];
+        let mut seen = 0usize;
+
+        let doa = spatial.process_multichannel(&channels, |_beam_id, doa, beam| {
+            assert!(doa.is_none());
+            assert_eq!(beam, mono.as_slice());
+            seen += 1;
+        });
+
+        assert!(doa.is_none());
+        assert_eq!(
+            seen, 1,
+            "single-channel path should delegate to mono processing once"
+        );
+    }
+
+    #[test]
+    fn process_multichannel_returns_none_for_empty_frames() {
+        let mut spatial = SpatialFilterScaffold::from_channels(3, 16_000, 4);
+        let a = vec![0.0f32; 0];
+        let b = vec![0.0f32; 0];
+        let c = vec![0.0f32; 0];
+        let d = vec![0.0f32; 0];
+        let channels: Vec<&[f32]> = vec![&a, &b, &c, &d];
+        let mut seen = 0usize;
+
+        let doa = spatial.process_multichannel(&channels, |_beam_id, _doa, _beam| {
+            seen += 1;
+        });
+
+        assert!(doa.is_none());
+        assert_eq!(seen, 0);
     }
 
     #[test]
@@ -2216,6 +2545,67 @@ mod tests {
     }
 
     #[test]
+    fn xcorr_multichannel_path_estimates_doa_even_when_band_voting_is_configured() {
+        let sample_rate = 16_000u32;
+        let sound_speed = 343.0f32;
+        let angle_gt = 28.0f32;
+        let mic_positions = default_geometry(4);
+        let mut channels = vec![vec![0.0f32; 4096]; mic_positions.len()];
+
+        add_geometry_aligned_burst(
+            &mut channels,
+            &mic_positions,
+            sample_rate,
+            sound_speed,
+            angle_gt,
+            1200,
+            1.0,
+        );
+        add_geometry_aligned_burst(
+            &mut channels,
+            &mic_positions,
+            sample_rate,
+            sound_speed,
+            angle_gt,
+            2200,
+            0.55,
+        );
+
+        let views: Vec<&[f32]> = channels.iter().map(Vec::as_slice).collect();
+        let mut spatial = SpatialFilterScaffold::with_geometry_and_doa_config(
+            1,
+            sample_rate,
+            mic_positions,
+            DoaSector::Front,
+            SpatialDoaConfig {
+                lag_mode: TdoaLagMode::XCorr,
+                band_voting_enabled: true,
+                band_count: 4,
+                ..SpatialDoaConfig::default()
+            },
+        );
+
+        let est = spatial
+            .process_multichannel(&views, |_beam_id, _doa, _beam| {})
+            .expect("xcorr path should still yield an estimate");
+
+        assert!(
+            angle_diff_deg(est.raw_deg, angle_gt) <= 12.0,
+            "xcorr estimate {} too far from ground truth {angle_gt}",
+            est.raw_deg
+        );
+        assert!(
+            est.valid_pairs >= 4,
+            "xcorr path should recover usable pair support, got {}",
+            est.valid_pairs
+        );
+        assert!(
+            est.confidence > 0.0,
+            "xcorr estimate should not be fully suppressed"
+        );
+    }
+
+    #[test]
     fn synthetic_small_room_scene_keeps_direct_path_doa() {
         let sample_rate = 16_000u32;
         let sound_speed = 343.0f32;
@@ -2406,6 +2796,9 @@ mod tests {
 
     #[test]
     fn ranked_candidates_suppress_weak_later_peaks() {
+        // With primary confidence 0.80, secondary gate = max(0.80 * 0.20, 0.03) = 0.16.
+        // Candidate at 0.10 (below 0.16) should be suppressed.
+        // Candidate at 0.33 (above 0.16) should survive.
         let refined = smallvec![
             RefinedDoaCandidate {
                 angle_deg: 0.0,
@@ -2418,7 +2811,7 @@ mod tests {
             RefinedDoaCandidate {
                 angle_deg: 70.0,
                 geometry_deg: 70.0,
-                confidence: 0.22,
+                confidence: 0.10,
                 best_err: 0.14,
                 second_err: 0.25,
                 valid_pairs: 10,
@@ -2437,5 +2830,151 @@ mod tests {
         assert_eq!(candidates.len(), 2);
         assert!((candidates[0].angle_deg - 0.0).abs() < 1e-6);
         assert!((candidates[1].angle_deg + 75.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ranked_candidates_keep_secondary_at_speech_level_confidence() {
+        // Typical speech GCC-PHAT produces primary confidence ~0.10-0.15 and
+        // secondary confidence ~0.04-0.06. The secondary must survive the
+        // relaxed gate: max(0.12 * 0.20, 0.03) = 0.03.
+        let refined = smallvec![
+            RefinedDoaCandidate {
+                angle_deg: 30.0,
+                geometry_deg: 30.0,
+                confidence: 0.12,
+                best_err: 0.12,
+                second_err: 0.20,
+                valid_pairs: 8,
+            },
+            RefinedDoaCandidate {
+                angle_deg: -55.0,
+                geometry_deg: -55.0,
+                confidence: 0.05,
+                best_err: 0.15,
+                second_err: 0.22,
+                valid_pairs: 6,
+            },
+        ];
+
+        let candidates = build_ranked_doa_candidates(&refined);
+        assert_eq!(
+            candidates.len(),
+            2,
+            "secondary with speech-level confidence 0.05 should survive the gate"
+        );
+        assert!((candidates[0].angle_deg - 30.0).abs() < 1e-6);
+        assert!((candidates[1].angle_deg + 55.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tracked_candidates_hold_a_briefly_missing_secondary_source() {
+        let mut tracks = SmallVec::<[TrackedDoaCandidate; 4]>::new();
+
+        let initial = smallvec![
+            test_candidate(18.0, 0.16, 0.11, 12),
+            test_candidate(84.0, 0.05, 0.16, 7),
+        ];
+        let tracked_initial = stabilize_estimate_candidates(&initial, &mut tracks);
+        assert_eq!(tracked_initial.len(), 2);
+        assert_eq!(tracks.len(), 2);
+
+        let next = smallvec![test_candidate(21.0, 0.17, 0.10, 12)];
+        let tracked_next = stabilize_estimate_candidates(&next, &mut tracks);
+        assert_eq!(tracked_next.len(), 2);
+
+        let held_secondary = tracked_next
+            .iter()
+            .find(|candidate| angle_diff_deg(candidate.angle_deg, 84.0) <= 6.0)
+            .expect("expected prior secondary source to persist for one missing frame");
+        assert!(
+            held_secondary.confidence >= 0.03,
+            "held secondary should stay above multi-source visibility floor, got {}",
+            held_secondary.confidence
+        );
+        assert_eq!(held_secondary.valid_pairs, 0);
+    }
+
+    #[test]
+    fn held_candidate_never_promotes_above_fresh_live_primary() {
+        let mut tracks = SmallVec::<[TrackedDoaCandidate; 4]>::new();
+        let _ = stabilize_estimate_candidates(
+            &smallvec![test_candidate(92.0, 0.30, 0.09, 12)],
+            &mut tracks,
+        );
+
+        let stabilized = stabilize_estimate_candidates(
+            &smallvec![test_candidate(14.0, 0.05, 0.15, 4)],
+            &mut tracks,
+        );
+        assert!(
+            angle_diff_deg(stabilized[0].angle_deg, 14.0) <= 2.0,
+            "fresh live candidate should remain primary even when a stronger held track exists"
+        );
+        assert!(
+            stabilized
+                .iter()
+                .skip(1)
+                .any(|candidate| angle_diff_deg(candidate.angle_deg, 92.0) <= 2.0),
+            "expected previous source to remain only as a secondary held candidate"
+        );
+
+        let mut estimate = DoaEstimate {
+            raw_deg: 92.0,
+            geometry_deg: 92.0,
+            secondary_deg: None,
+            confidence: 0.30,
+            beam_score: 0.0,
+            best_err: 0.09,
+            second_err: 0.20,
+            valid_pairs: 12,
+            candidates: stabilized,
+        };
+        refresh_estimate_from_candidates(&mut estimate);
+        assert!(
+            angle_diff_deg(estimate.raw_deg, 14.0) <= 2.0,
+            "refresh_estimate_from_candidates must not promote a held source over the fresh primary"
+        );
+    }
+
+    #[test]
+    fn tracked_candidates_smooth_small_frame_to_frame_jitter() {
+        let mut tracks = SmallVec::<[TrackedDoaCandidate; 4]>::new();
+
+        let _ = stabilize_estimate_candidates(
+            &smallvec![test_candidate(44.0, 0.18, 0.10, 12)],
+            &mut tracks,
+        );
+        let tracked = stabilize_estimate_candidates(
+            &smallvec![test_candidate(52.0, 0.18, 0.09, 12)],
+            &mut tracks,
+        );
+        let smoothed = tracked[0].angle_deg;
+        assert!(
+            smoothed > 44.0 && smoothed < 52.0,
+            "expected tracked candidate to smooth a small jitter jump, got {smoothed}"
+        );
+    }
+
+    #[test]
+    fn refreshed_estimate_follows_stabilized_candidate_order() {
+        let mut estimate = DoaEstimate {
+            raw_deg: 12.0,
+            geometry_deg: 12.0,
+            secondary_deg: Some(72.0),
+            confidence: 0.18,
+            beam_score: 0.0,
+            best_err: 0.12,
+            second_err: 0.20,
+            valid_pairs: 11,
+            candidates: smallvec![
+                test_candidate(14.0, 0.19, 0.10, 12),
+                test_candidate(78.0, 0.06, 0.15, 6),
+            ],
+        };
+
+        refresh_estimate_from_candidates(&mut estimate);
+        assert!((estimate.raw_deg - 14.0).abs() < 1e-6);
+        assert_eq!(estimate.secondary_deg, Some(78.0));
+        assert_eq!(estimate.valid_pairs, 12);
     }
 }

@@ -106,10 +106,22 @@ struct rknn_output_extend {
 // compile — preventing silent memory corruption.
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(std::mem::size_of::<rknn_init_extend>() == 168, "rknn_init_extend size mismatch");
-    assert!(std::mem::size_of::<rknn_run_extend>() == 24, "rknn_run_extend size mismatch");
-    assert!(std::mem::size_of::<rknn_input>() == 32, "rknn_input size mismatch");
-    assert!(std::mem::size_of::<rknn_output>() == 32, "rknn_output size mismatch");
+    assert!(
+        std::mem::size_of::<rknn_init_extend>() == 168,
+        "rknn_init_extend size mismatch"
+    );
+    assert!(
+        std::mem::size_of::<rknn_run_extend>() == 24,
+        "rknn_run_extend size mismatch"
+    );
+    assert!(
+        std::mem::size_of::<rknn_input>() == 32,
+        "rknn_input size mismatch"
+    );
+    assert!(
+        std::mem::size_of::<rknn_output>() == 32,
+        "rknn_output size mismatch"
+    );
 };
 
 struct OutputReleaseGuard {

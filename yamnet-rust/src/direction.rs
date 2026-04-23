@@ -624,7 +624,7 @@ pub(crate) fn build_multi_source_candidates(
             continue;
         };
 
-        if candidate.confidence < 0.05 && candidate.beam_score < 0.05 {
+        if candidate.confidence < 0.03 && candidate.beam_score < 0.03 {
             continue;
         }
 
@@ -688,9 +688,10 @@ pub(crate) fn should_trigger_incident(
 mod tests {
     use super::{
         beam_direction_priority, build_multi_source_candidates, refine_doa_with_beam_evidence,
-        BeamDirectionEvidence, MultiSourceLabelType,
+        should_trigger_incident, speech_priority_from_frame, BeamDirectionEvidence,
+        MultiSourceLabelType,
     };
-    use crate::doa_tracker::angle_distance_deg;
+    use crate::doa_tracker::{angle_distance_deg, DoaDecisionStatus, DoaFrameDecision};
     use smallvec::SmallVec;
     use yamnet_rust::{
         display::CustomHeadView,
@@ -866,5 +867,130 @@ mod tests {
 
         let candidates = build_multi_source_candidates(Some(&estimate), &evidence, &[], &[], 3);
         assert!(candidates.is_empty());
+    }
+
+    #[test]
+    fn multi_source_candidates_keep_tracked_speech_level_secondary_entries() {
+        let mut estimate = estimate(16.0, 16.0, Some(82.0));
+        estimate.candidates[1].confidence = 0.034;
+        estimate.candidates[1].beam_score = 0.0;
+        let evidence = [BeamDirectionEvidence {
+            steer_deg: 80.0,
+            priority_score: 0.41,
+            best_human_label: Some("Speech".to_string()),
+            best_human_score: 0.24,
+            ..Default::default()
+        }];
+
+        let candidates = build_multi_source_candidates(Some(&estimate), &evidence, &[], &[], 3);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].label, "Speech");
+        assert_eq!(candidates[0].source_type, MultiSourceLabelType::Human);
+        assert!(
+            angle_distance_deg(candidates[0].angle_deg, 82.0) <= 4.0,
+            "expected tracked secondary angle to survive the relaxed floor"
+        );
+    }
+
+    #[test]
+    fn speech_priority_prefers_speech_weighted_custom_heads() {
+        let scores = vec![0.18f32; 521];
+        let custom_views = [
+            CustomHeadView {
+                label: "machine_alarm",
+                score: 0.92,
+                active: false,
+            },
+            CustomHeadView {
+                label: "human_voice_focus",
+                score: 0.58,
+                active: true,
+            },
+        ];
+
+        let priority = speech_priority_from_frame(&scores, &custom_views);
+        assert!(
+            (priority - 0.58).abs() < 1e-6,
+            "non-speech custom heads should be downweighted below speech-oriented custom heads"
+        );
+    }
+
+    #[test]
+    fn should_trigger_incident_prefers_speech_onset_over_other_signals() {
+        let decision = DoaFrameDecision {
+            geometry_pull_deg: Some(24.0),
+            beam_score: 0.20,
+            status: DoaDecisionStatus::Stale,
+            ..Default::default()
+        };
+
+        let incident = should_trigger_incident(decision, Some(DoaDecisionStatus::Held), 0.70, 0.20);
+        assert_eq!(incident, Some(("speech_onset", "speech_like_onset")));
+    }
+
+    #[test]
+    fn should_trigger_incident_emits_disagreement_when_pull_and_beam_cross_thresholds() {
+        let decision = DoaFrameDecision {
+            geometry_pull_deg: Some(18.0),
+            beam_score: 0.14,
+            status: DoaDecisionStatus::Accepted,
+            ..Default::default()
+        };
+
+        let incident =
+            should_trigger_incident(decision, Some(DoaDecisionStatus::Accepted), 0.40, 0.39);
+        assert_eq!(
+            incident,
+            Some(("doa_disagreement", "geometry_vs_beam_disagreement"))
+        );
+    }
+
+    #[test]
+    fn should_trigger_incident_requires_non_stale_to_stale_transition() {
+        let decision = DoaFrameDecision {
+            status: DoaDecisionStatus::Stale,
+            ..Default::default()
+        };
+
+        let fresh_to_stale =
+            should_trigger_incident(decision, Some(DoaDecisionStatus::Held), 0.20, 0.20);
+        assert_eq!(
+            fresh_to_stale,
+            Some(("doa_stale", "fresh_to_stale_transition"))
+        );
+
+        let already_stale =
+            should_trigger_incident(decision, Some(DoaDecisionStatus::Stale), 0.20, 0.20);
+        assert_eq!(already_stale, None);
+    }
+
+    #[test]
+    fn should_trigger_incident_respects_threshold_edges_and_noop_case() {
+        let below_threshold = DoaFrameDecision {
+            geometry_pull_deg: Some(17.99),
+            beam_score: 0.14,
+            status: DoaDecisionStatus::Accepted,
+            ..Default::default()
+        };
+        assert_eq!(
+            should_trigger_incident(
+                below_threshold,
+                Some(DoaDecisionStatus::Accepted),
+                0.54,
+                0.35,
+            ),
+            None
+        );
+
+        let low_beam = DoaFrameDecision {
+            geometry_pull_deg: Some(22.0),
+            beam_score: 0.139,
+            status: DoaDecisionStatus::Accepted,
+            ..Default::default()
+        };
+        assert_eq!(
+            should_trigger_incident(low_beam, Some(DoaDecisionStatus::Accepted), 0.30, 0.30),
+            None
+        );
     }
 }

@@ -38,7 +38,7 @@ impl DoaLogWriter {
         let mut writer = BufWriter::new(file);
         writeln!(
             writer,
-            "timestamp_ms,rms,raw_doa_deg,geometry_doa_deg,secondary_doa_deg,smoothed_doa_deg,confidence,beam_score,geometry_pull_deg,secondary_gap_deg,best_err,second_err,valid_pairs,status,reason,jump_deg,rms_ratio,stale_frames,room_profile,lag_mode,preset,sector"
+            "timestamp_ms,rms,raw_doa_deg,geometry_doa_deg,secondary_doa_deg,provisional_doa_deg,smoothed_doa_deg,confidence,beam_score,geometry_pull_deg,secondary_gap_deg,best_err,second_err,valid_pairs,status,reason,jump_deg,rms_ratio,stale_frames,room_profile,lag_mode,preset,sector"
         )?;
         writer.flush()?;
 
@@ -60,11 +60,12 @@ impl DoaLogWriter {
     ) -> anyhow::Result<()> {
         writeln!(
             self.writer,
-            "{timestamp_ms},{:.6},{},{},{},{},{:.6},{:.6},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{timestamp_ms},{:.6},{},{},{},{},{},{:.6},{:.6},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             rms,
             csv_opt_f32(decision.raw_deg),
             csv_opt_f32(decision.geometry_deg),
             csv_opt_f32(decision.secondary_deg),
+            csv_opt_f32(decision.provisional_output_deg),
             csv_opt_f32(decision.output_deg),
             decision.confidence,
             decision.beam_score,
@@ -400,6 +401,7 @@ mod tests {
                     raw_deg: Some(15.0),
                     geometry_deg: Some(14.0),
                     secondary_deg: Some(-32.0),
+                    provisional_output_deg: Some(16.0),
                     output_deg: Some(12.0),
                     confidence: 0.5,
                     beam_score: 0.33,
@@ -424,9 +426,9 @@ mod tests {
         let row = lines.next().expect("data row");
         assert_eq!(
             header,
-            "timestamp_ms,rms,raw_doa_deg,geometry_doa_deg,secondary_doa_deg,smoothed_doa_deg,confidence,beam_score,geometry_pull_deg,secondary_gap_deg,best_err,second_err,valid_pairs,status,reason,jump_deg,rms_ratio,stale_frames,room_profile,lag_mode,preset,sector"
+            "timestamp_ms,rms,raw_doa_deg,geometry_doa_deg,secondary_doa_deg,provisional_doa_deg,smoothed_doa_deg,confidence,beam_score,geometry_pull_deg,secondary_gap_deg,best_err,second_err,valid_pairs,status,reason,jump_deg,rms_ratio,stale_frames,room_profile,lag_mode,preset,sector"
         );
-        assert!(row.contains("123,0.250000,15.000000,14.000000,-32.000000,12.000000,0.500000,0.330000,1.000000,44.000000,0.100000,0.300000,7,accepted,accepted_onset_jump,38.000000,1.200000,0,small,gcc-phat,uma16,front"));
+        assert!(row.contains("123,0.250000,15.000000,14.000000,-32.000000,16.000000,12.000000,0.500000,0.330000,1.000000,44.000000,0.100000,0.300000,7,accepted,accepted_onset_jump,38.000000,1.200000,0,small,gcc-phat,uma16,front"));
 
         let _ = fs::remove_file(path);
     }

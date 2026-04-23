@@ -5,6 +5,9 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 VALIDATION_ROOT="${VALIDATION_ROOT:-/tmp/yamnet_orangepi_offline_validate_$(date +%Y%m%d_%H%M%S)}"
 CAPTURES_DIR="${CAPTURES_DIR:-${REPO_ROOT}/artifacts/orangepi_known_angle_roundtrip/20260410_172138/captures}"
 SPATIAL_CHANNEL_MAP="${SPATIAL_CHANNEL_MAP:-0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}"
+MAX_RAW_OUTPUT_LAG_P90_DEG="${MAX_RAW_OUTPUT_LAG_P90_DEG:-0}"
+MAX_HOLD_STREAK_P95_FRAMES="${MAX_HOLD_STREAK_P95_FRAMES:-0}"
+MAX_SETTLE_P90_FRAMES="${MAX_SETTLE_P90_FRAMES:-}"
 
 run_replay=1
 run_perf=0
@@ -27,6 +30,16 @@ Options:
                           (default: ${VALIDATION_ROOT})
   --captures DIR          Replay capture directory used for offline scoring
                           (default: ${CAPTURES_DIR})
+  --max-raw-output-lag-p90-deg DEG
+                          Fail replay validation if runtime-log-report lag p90
+                          exceeds this value (default: ${MAX_RAW_OUTPUT_LAG_P90_DEG})
+  --max-hold-streak-p95-frames N
+                          Fail replay validation if held-streak p95 exceeds
+                          this value (default: ${MAX_HOLD_STREAK_P95_FRAMES})
+  --max-settle-p90-frames N
+                          Optional replay validation gate for turn-settle p90.
+                          Unset by default because the committed replay pack is
+                          suppression-heavy.
   --skip-replay           Skip replay scoring and runtime-log report generation
   --include-perf          Run tiny perf smoke commands as part of the gate
   -h, --help              Show this help
@@ -41,6 +54,18 @@ while [[ $# -gt 0 ]]; do
       ;;
     --captures)
       CAPTURES_DIR="$2"
+      shift 2
+      ;;
+    --max-raw-output-lag-p90-deg)
+      MAX_RAW_OUTPUT_LAG_P90_DEG="$2"
+      shift 2
+      ;;
+    --max-hold-streak-p95-frames)
+      MAX_HOLD_STREAK_P95_FRAMES="$2"
+      shift 2
+      ;;
+    --max-settle-p90-frames)
+      MAX_SETTLE_P90_FRAMES="$2"
       shift 2
       ;;
     --skip-replay)
@@ -64,6 +89,24 @@ while [[ $# -gt 0 ]]; do
 done
 
 mkdir -p "${VALIDATION_ROOT}"
+
+report_threshold_args=(
+  --report-threshold-arg --max-raw-output-lag-p90-deg
+  --report-threshold-arg "${MAX_RAW_OUTPUT_LAG_P90_DEG}"
+  --report-threshold-arg --max-hold-streak-p95-frames
+  --report-threshold-arg "${MAX_HOLD_STREAK_P95_FRAMES}"
+)
+runtime_gate_args=(
+  --max-raw-output-lag-p90-deg "${MAX_RAW_OUTPUT_LAG_P90_DEG}"
+  --max-hold-streak-p95-frames "${MAX_HOLD_STREAK_P95_FRAMES}"
+)
+if [[ -n "${MAX_SETTLE_P90_FRAMES}" ]]; then
+  report_threshold_args+=(
+    --report-threshold-arg --max-settle-p90-frames
+    --report-threshold-arg "${MAX_SETTLE_P90_FRAMES}"
+  )
+  runtime_gate_args+=(--max-settle-p90-frames "${MAX_SETTLE_P90_FRAMES}")
+fi
 
 cd "${REPO_ROOT}"
 
@@ -106,12 +149,14 @@ if [[ "${run_replay}" -eq 1 ]]; then
   bash "${REPO_ROOT}/yamnet-rust/tools/score_capture_dir.sh" \
     --captures "${CAPTURES_DIR}" \
     --out-dir "${replay_dir}" \
-    --spatial-channel-map "${SPATIAL_CHANNEL_MAP}"
+    --spatial-channel-map "${SPATIAL_CHANNEL_MAP}" \
+    "${report_threshold_args[@]}"
   cargo run --manifest-path "${REPO_ROOT}/yamnet-rust/Cargo.toml" --bin runtime_log_report -- \
     --scores-dir "${replay_dir}" \
     --require-multi-source-log \
     --max-observed-sources 1 \
     --max-silence-custom-head-activations 0 \
+    "${runtime_gate_args[@]}" \
     --fail-on-thresholds \
     --report-json "${VALIDATION_ROOT}/runtime_log_report.json" \
     --report-text "${VALIDATION_ROOT}/runtime_log_report.txt"

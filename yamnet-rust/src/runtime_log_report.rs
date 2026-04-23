@@ -65,6 +65,41 @@ pub struct CustomHeadsSummary {
     pub silence_dominant_activations: usize,
 }
 
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct DistributionSummary {
+    pub samples: usize,
+    pub mean: Option<f64>,
+    pub p50: Option<f64>,
+    pub p90: Option<f64>,
+    pub p95: Option<f64>,
+    pub max: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct TurnSettleSummary {
+    pub raw_turn_threshold_deg: f64,
+    pub settle_tolerance_deg: f64,
+    pub turn_events: usize,
+    pub settled_turns: usize,
+    pub unresolved_turns: usize,
+    pub settled_rate: f64,
+    pub settle_frames: DistributionSummary,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct DoaTuningSummary {
+    pub sticky_status_frames: usize,
+    pub sticky_status_rate: f64,
+    pub lag_threshold_deg: f64,
+    pub lagged_output_frames: usize,
+    pub lagged_output_rate: f64,
+    pub raw_output_lag_deg: DistributionSummary,
+    pub output_step_deg: DistributionSummary,
+    pub held_streak_frames: DistributionSummary,
+    pub stale_streak_frames: DistributionSummary,
+    pub turn_settle: TurnSettleSummary,
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct RunSummary {
     pub name: String,
@@ -75,6 +110,7 @@ pub struct RunSummary {
     pub doa: DoaSummary,
     pub sources: SourcesSummary,
     pub custom_heads: CustomHeadsSummary,
+    pub tuning: DoaTuningSummary,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -82,15 +118,23 @@ pub struct ReportThresholds {
     pub require_multi_source_log: bool,
     pub max_observed_sources: Option<usize>,
     pub max_silence_custom_head_activations: Option<usize>,
+    pub max_raw_output_lag_p90_deg: Option<f64>,
+    pub max_hold_streak_p95_frames: Option<f64>,
+    pub max_settle_p90_frames: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct ReportTotals {
     pub runs: usize,
     pub merged_frames: usize,
+    pub sticky_status_frames: usize,
+    pub lagged_output_frames: usize,
     pub blank_source_frames: usize,
     pub multi_source_frames: usize,
     pub silence_dominant_custom_head_activations: usize,
+    pub turn_events: usize,
+    pub settled_turns: usize,
+    pub unresolved_turns: usize,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -101,6 +145,10 @@ pub struct RuntimeLogReport {
     pub runs: Vec<RunSummary>,
     pub failures: Vec<String>,
 }
+
+const LAGGED_OUTPUT_THRESHOLD_DEG: f32 = 20.0;
+const RAW_TURN_EVENT_THRESHOLD_DEG: f32 = 30.0;
+const TURN_SETTLE_TOLERANCE_DEG: f32 = 12.0;
 
 pub fn summarize_run(
     name: &str,
@@ -141,6 +189,21 @@ pub fn summarize_run(
     let mut silence_custom_head_activations = 0usize;
     let mut custom_head_frames = 0usize;
     let mut last_signature: Option<Vec<String>> = None;
+    let mut sticky_status_frames = 0usize;
+    let mut lagged_output_frames = 0usize;
+    let mut raw_output_lag_values = Vec::new();
+    let mut output_step_values = Vec::new();
+    let mut held_streaks = Vec::new();
+    let mut stale_streaks = Vec::new();
+    let mut held_streak_len = 0usize;
+    let mut stale_streak_len = 0usize;
+    let mut prev_output_deg: Option<f32> = None;
+    let mut prev_raw_deg: Option<f32> = None;
+    let mut pending_turn: Option<PendingTurn> = None;
+    let mut turn_events = 0usize;
+    let mut settled_turns = 0usize;
+    let mut unresolved_turns = 0usize;
+    let mut settle_frames = Vec::new();
 
     for frame in &merged {
         let rec = &frame.recognition;
@@ -157,7 +220,19 @@ pub fn summarize_run(
         } else {
             doa_status
         };
+        if matches!(doa_status, "held" | "stale") {
+            sticky_status_frames += 1;
+        }
         bump(&mut status_counts, doa_status.to_string());
+
+        match doa_status {
+            "held" => held_streak_len += 1,
+            _ => flush_streak(&mut held_streaks, &mut held_streak_len),
+        }
+        match doa_status {
+            "stale" => stale_streak_len += 1,
+            _ => flush_streak(&mut stale_streaks, &mut stale_streak_len),
+        }
 
         let doa_reason = doa
             .get("reason")
@@ -218,6 +293,60 @@ pub fn summarize_run(
         {
             silence_custom_head_activations += 1;
         }
+
+        let raw_deg = parse_csv_f32(doa, "raw_doa_deg");
+        let output_deg = parse_output_deg(doa);
+
+        if let (Some(raw_deg), Some(output_deg)) = (raw_deg, output_deg) {
+            let lag_deg = angle_distance_deg(raw_deg, output_deg) as f64;
+            raw_output_lag_values.push(lag_deg);
+            if lag_deg >= LAGGED_OUTPUT_THRESHOLD_DEG as f64 {
+                lagged_output_frames += 1;
+            }
+        }
+
+        if let Some(output_deg) = output_deg {
+            if let Some(prev_output_deg) = prev_output_deg {
+                output_step_values.push(angle_distance_deg(prev_output_deg, output_deg) as f64);
+            }
+            prev_output_deg = Some(output_deg);
+        }
+
+        if let Some(raw_deg) = raw_deg {
+            if let Some(prev_raw_deg) = prev_raw_deg {
+                if angle_distance_deg(prev_raw_deg, raw_deg) >= RAW_TURN_EVENT_THRESHOLD_DEG {
+                    if pending_turn.is_some() {
+                        unresolved_turns += 1;
+                    }
+                    turn_events += 1;
+                    pending_turn = Some(PendingTurn {
+                        target_raw_deg: raw_deg,
+                        age_frames: 0,
+                    });
+                }
+            }
+            prev_raw_deg = Some(raw_deg);
+        }
+
+        if let Some(turn) = pending_turn.as_mut() {
+            if output_deg
+                .map(|output_deg| {
+                    angle_distance_deg(output_deg, turn.target_raw_deg) <= TURN_SETTLE_TOLERANCE_DEG
+                })
+                .unwrap_or(false)
+            {
+                settled_turns += 1;
+                settle_frames.push(turn.age_frames as f64);
+                pending_turn = None;
+            } else {
+                turn.age_frames += 1;
+            }
+        }
+    }
+    flush_streak(&mut held_streaks, &mut held_streak_len);
+    flush_streak(&mut stale_streaks, &mut stale_streak_len);
+    if pending_turn.is_some() {
+        unresolved_turns += 1;
     }
 
     let merged_frames = merged.len();
@@ -284,6 +413,26 @@ pub fn summarize_run(
         custom_heads: CustomHeadsSummary {
             frames_with_custom_heads: custom_head_frames,
             silence_dominant_activations: silence_custom_head_activations,
+        },
+        tuning: DoaTuningSummary {
+            sticky_status_frames,
+            sticky_status_rate: ratio(sticky_status_frames, merged_frames),
+            lag_threshold_deg: LAGGED_OUTPUT_THRESHOLD_DEG as f64,
+            lagged_output_frames,
+            lagged_output_rate: ratio(lagged_output_frames, raw_output_lag_values.len()),
+            raw_output_lag_deg: summarize_distribution(raw_output_lag_values),
+            output_step_deg: summarize_distribution(output_step_values),
+            held_streak_frames: summarize_distribution_usize(held_streaks),
+            stale_streak_frames: summarize_distribution_usize(stale_streaks),
+            turn_settle: TurnSettleSummary {
+                raw_turn_threshold_deg: RAW_TURN_EVENT_THRESHOLD_DEG as f64,
+                settle_tolerance_deg: TURN_SETTLE_TOLERANCE_DEG as f64,
+                turn_events,
+                settled_turns,
+                unresolved_turns,
+                settled_rate: ratio(settled_turns, turn_events),
+                settle_frames: summarize_distribution(settle_frames),
+            },
         },
     })
 }
@@ -372,6 +521,36 @@ pub fn evaluate_failures(summaries: &[RunSummary], thresholds: &ReportThresholds
                 ));
             }
         }
+        if let Some(limit) = thresholds.max_raw_output_lag_p90_deg {
+            if let Some(observed) = summary.tuning.raw_output_lag_deg.p90 {
+                if observed > limit {
+                    failures.push(format!(
+                        "{name}: raw/output lag p90 {:.2} deg exceeds limit {:.2} deg",
+                        observed, limit
+                    ));
+                }
+            }
+        }
+        if let Some(limit) = thresholds.max_hold_streak_p95_frames {
+            if let Some(observed) = summary.tuning.held_streak_frames.p95 {
+                if observed > limit {
+                    failures.push(format!(
+                        "{name}: held-streak p95 {:.2} frames exceeds limit {:.2}",
+                        observed, limit
+                    ));
+                }
+            }
+        }
+        if let Some(limit) = thresholds.max_settle_p90_frames {
+            if let Some(observed) = summary.tuning.turn_settle.settle_frames.p90 {
+                if observed > limit {
+                    failures.push(format!(
+                        "{name}: settle p90 {:.2} frames exceeds limit {:.2}",
+                        observed, limit
+                    ));
+                }
+            }
+        }
     }
     failures
 }
@@ -381,6 +560,14 @@ pub fn build_report(summaries: Vec<RunSummary>, thresholds: ReportThresholds) ->
     let totals = ReportTotals {
         runs: summaries.len(),
         merged_frames: summaries.iter().map(|item| item.row_counts.merged).sum(),
+        sticky_status_frames: summaries
+            .iter()
+            .map(|item| item.tuning.sticky_status_frames)
+            .sum(),
+        lagged_output_frames: summaries
+            .iter()
+            .map(|item| item.tuning.lagged_output_frames)
+            .sum(),
         blank_source_frames: summaries
             .iter()
             .map(|item| item.sources.blank_source_frames)
@@ -392,6 +579,18 @@ pub fn build_report(summaries: Vec<RunSummary>, thresholds: ReportThresholds) ->
         silence_dominant_custom_head_activations: summaries
             .iter()
             .map(|item| item.custom_heads.silence_dominant_activations)
+            .sum(),
+        turn_events: summaries
+            .iter()
+            .map(|item| item.tuning.turn_settle.turn_events)
+            .sum(),
+        settled_turns: summaries
+            .iter()
+            .map(|item| item.tuning.turn_settle.settled_turns)
+            .sum(),
+        unresolved_turns: summaries
+            .iter()
+            .map(|item| item.tuning.turn_settle.unresolved_turns)
             .sum(),
     };
 
@@ -409,8 +608,20 @@ pub fn build_text_report(report: &RuntimeLogReport) -> String {
         format!("runtime_log_report ok={}", report.ok),
         format!("runs={}", report.totals.runs),
         format!("merged_frames={}", report.totals.merged_frames),
+        format!(
+            "sticky_status_frames={}",
+            report.totals.sticky_status_frames
+        ),
+        format!(
+            "lagged_output_frames={}",
+            report.totals.lagged_output_frames
+        ),
         format!("blank_source_frames={}", report.totals.blank_source_frames),
         format!("multi_source_frames={}", report.totals.multi_source_frames),
+        format!(
+            "turn_events={} settled_turns={} unresolved_turns={}",
+            report.totals.turn_events, report.totals.settled_turns, report.totals.unresolved_turns
+        ),
         format!(
             "thresholds={}",
             serde_json::to_string(&report.thresholds).expect("serialize thresholds")
@@ -418,6 +629,14 @@ pub fn build_text_report(report: &RuntimeLogReport) -> String {
     ];
 
     for run in &report.runs {
+        let settle_summary = format!(
+            "turns={} settled={} unresolved={} settled_rate={:.3} frames={}",
+            run.tuning.turn_settle.turn_events,
+            run.tuning.turn_settle.settled_turns,
+            run.tuning.turn_settle.unresolved_turns,
+            run.tuning.turn_settle.settled_rate,
+            format_distribution(&run.tuning.turn_settle.settle_frames)
+        );
         lines.push(format!("[{}]", run.name));
         lines.push(format!(
             "  rows recognition={} doa={} multi={} merged={}",
@@ -444,6 +663,16 @@ pub fn build_text_report(report: &RuntimeLogReport) -> String {
             "  custom_heads frames={} silence_dominant={}",
             run.custom_heads.frames_with_custom_heads,
             run.custom_heads.silence_dominant_activations
+        ));
+        lines.push(format!(
+            "  tuning sticky_rate={:.3} lagged_rate={:.3} lag_deg={} held_streak={} stale_streak={} settle={} output_step_deg={}",
+            run.tuning.sticky_status_rate,
+            run.tuning.lagged_output_rate,
+            format_distribution(&run.tuning.raw_output_lag_deg),
+            format_distribution(&run.tuning.held_streak_frames),
+            format_distribution(&run.tuning.stale_streak_frames),
+            settle_summary,
+            format_distribution(&run.tuning.output_step_deg),
         ));
     }
     for failure in &report.failures {
@@ -475,6 +704,80 @@ fn sorted_counts(counts: HashMap<String, usize>) -> BTreeMap<String, usize> {
     counts.into_iter().collect()
 }
 
+fn angle_distance_deg(a: f32, b: f32) -> f32 {
+    let wrapped = (a - b + 180.0).rem_euclid(360.0) - 180.0;
+    wrapped.abs()
+}
+
+fn flush_streak(streaks: &mut Vec<usize>, current: &mut usize) {
+    if *current > 0 {
+        streaks.push(*current);
+        *current = 0;
+    }
+}
+
+fn parse_csv_f32(row: &BTreeMap<String, String>, key: &str) -> Option<f32> {
+    row.get(key).and_then(|value| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            trimmed.parse::<f32>().ok()
+        }
+    })
+}
+
+fn parse_output_deg(row: &BTreeMap<String, String>) -> Option<f32> {
+    parse_csv_f32(row, "smoothed_doa_deg").or_else(|| parse_csv_f32(row, "raw_doa_deg"))
+}
+
+fn summarize_distribution_usize(values: Vec<usize>) -> DistributionSummary {
+    summarize_distribution(values.into_iter().map(|value| value as f64).collect())
+}
+
+fn summarize_distribution(mut values: Vec<f64>) -> DistributionSummary {
+    if values.is_empty() {
+        return DistributionSummary::default();
+    }
+
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    DistributionSummary {
+        samples: values.len(),
+        mean: Some(values.iter().sum::<f64>() / values.len() as f64),
+        p50: percentile_sorted(&values, 0.50),
+        p90: percentile_sorted(&values, 0.90),
+        p95: percentile_sorted(&values, 0.95),
+        max: values.last().copied(),
+    }
+}
+
+fn percentile_sorted(values: &[f64], q: f64) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let q = q.clamp(0.0, 1.0);
+    let idx = ((values.len() - 1) as f64 * q).round() as usize;
+    values.get(idx).copied()
+}
+
+fn format_distribution(summary: &DistributionSummary) -> String {
+    format!(
+        "samples={} mean={} p50={} p90={} p95={} max={}",
+        summary.samples,
+        format_opt(summary.mean),
+        format_opt(summary.p50),
+        format_opt(summary.p90),
+        format_opt(summary.p95),
+        format_opt(summary.max),
+    )
+}
+
+fn format_opt(value: Option<f64>) -> String {
+    value
+        .map(|value| format!("{value:.2}"))
+        .unwrap_or_else(|| "n/a".to_string())
+}
+
 fn value_to_string(value: &Value) -> Option<String> {
     match value {
         Value::String(text) if !text.trim().is_empty() => Some(text.clone()),
@@ -489,4 +792,94 @@ pub fn default_paths() -> (PathBuf, PathBuf, PathBuf) {
         PathBuf::from(DEFAULT_DOA),
         PathBuf::from(DEFAULT_MULTI),
     )
+}
+
+struct PendingTurn {
+    target_raw_deg: f32,
+    age_frames: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_report, build_text_report, summarize_run, ReportThresholds};
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    const RECOGNITION_HEADER: &str = "timestamp_ms,rms,status,reason,detection_profile,top1_label,top1_score,shown_labels,suppressed_labels,targets,custom_heads\n";
+    const DOA_HEADER: &str = "timestamp_ms,rms,raw_doa_deg,geometry_doa_deg,secondary_doa_deg,provisional_doa_deg,smoothed_doa_deg,confidence,beam_score,geometry_pull_deg,secondary_gap_deg,best_err,second_err,valid_pairs,status,reason,jump_deg,rms_ratio,stale_frames,room_profile,lag_mode,preset,sector\n";
+
+    #[test]
+    fn summarize_run_tracks_stickiness_metrics() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let run_dir = temp.path();
+        std::fs::write(
+            run_dir.join("recognition.csv"),
+            format!(
+                "{}{}{}{}{}",
+                RECOGNITION_HEADER,
+                "100,0.0005,monitoring,custom_head_latched,balanced,Silence,0.9999,\"Silence:1.0\",,,\"rescue_combined:0.51\"\n",
+                "200,0.0042,active,targets_latched,balanced,Speech,0.83,\"Speech:0.83\",,Speech,\n",
+                "300,0.0041,active,targets_latched,balanced,Speech,0.82,\"Speech:0.82\",,Speech,\n",
+                "400,0.0040,active,targets_latched,balanced,Speech,0.84,\"Speech:0.84\",,Speech,\n",
+            ),
+        )?;
+        std::fs::write(
+            run_dir.join("doa.csv"),
+            format!(
+                "{}{}{}{}{}",
+                DOA_HEADER,
+                "100,0.0005,0.0,0.0,,0.0,0.0,0.200000,0.02,,,,,8,accepted,accepted,,,0,default,gcc-phat,uma16-mirrored,full\n",
+                "200,0.0042,60.0,60.0,,62.0,0.0,0.250000,0.31,0.0,,0.1,,8,held,jump_guard_pending,60.0,,0,default,gcc-phat,uma16-mirrored,full\n",
+                "300,0.0041,60.0,60.0,,60.0,58.0,0.280000,0.33,0.0,,0.1,,8,accepted,accepted,2.0,,0,default,gcc-phat,uma16-mirrored,full\n",
+                "400,0.0040,120.0,120.0,,118.0,58.0,0.180000,0.27,0.0,,0.1,,8,stale,weak_confidence,62.0,,1,default,gcc-phat,uma16-mirrored,full\n",
+            ),
+        )?;
+        std::fs::write(
+            run_dir.join("multi_source.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "timestamp_ms": 300,
+                    "rms": 0.0041,
+                    "primary": {"rank": 1, "angle_deg": 58.0, "label": "Speech"},
+                    "candidates": [{"rank": 1, "angle_deg": 58.0, "label": "Speech", "source_type": "human_vocalization"}],
+                })
+            ),
+        )?;
+
+        let summary = summarize_run(
+            "sample",
+            &run_dir.join("recognition.csv"),
+            &run_dir.join("doa.csv"),
+            &run_dir.join("multi_source.jsonl"),
+        )?;
+
+        assert_eq!(summary.row_counts.merged, 4);
+        assert_eq!(summary.custom_heads.silence_dominant_activations, 1);
+        assert_eq!(summary.tuning.sticky_status_frames, 2);
+        assert_eq!(summary.tuning.lagged_output_frames, 2);
+        assert_eq!(summary.tuning.held_streak_frames.max, Some(1.0));
+        assert_eq!(summary.tuning.stale_streak_frames.max, Some(1.0));
+        assert_eq!(summary.tuning.turn_settle.turn_events, 2);
+        assert_eq!(summary.tuning.turn_settle.settled_turns, 1);
+        assert_eq!(summary.tuning.turn_settle.unresolved_turns, 1);
+        assert_eq!(summary.tuning.turn_settle.settle_frames.p50, Some(1.0));
+
+        let report = build_report(
+            vec![summary],
+            ReportThresholds {
+                require_multi_source_log: false,
+                max_observed_sources: None,
+                max_silence_custom_head_activations: None,
+                max_raw_output_lag_p90_deg: None,
+                max_hold_streak_p95_frames: None,
+                max_settle_p90_frames: None,
+            },
+        );
+        assert!(report.ok);
+        let text = build_text_report(&report);
+        assert!(text.contains("lag_deg=samples="));
+        assert!(text.contains("settled_rate="));
+        Ok(())
+    }
 }

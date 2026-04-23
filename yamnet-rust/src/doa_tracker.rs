@@ -5,6 +5,7 @@ pub(crate) struct DoaFrameDecision {
     pub(crate) raw_deg: Option<f32>,
     pub(crate) geometry_deg: Option<f32>,
     pub(crate) secondary_deg: Option<f32>,
+    pub(crate) provisional_output_deg: Option<f32>,
     pub(crate) output_deg: Option<f32>,
     pub(crate) confidence: f32,
     pub(crate) beam_score: f32,
@@ -18,6 +19,24 @@ pub(crate) struct DoaFrameDecision {
     pub(crate) jump_deg: Option<f32>,
     pub(crate) rms_ratio: Option<f32>,
     pub(crate) stale_frames: usize,
+}
+
+impl DoaFrameDecision {
+    pub(crate) fn display_output_deg(self) -> Option<f32> {
+        self.provisional_output_deg.or(self.output_deg)
+    }
+
+    pub(crate) fn display_status_name(self) -> &'static str {
+        if self.provisional_output_deg.is_some() {
+            "pending"
+        } else {
+            self.status.display_name()
+        }
+    }
+
+    pub(crate) fn has_provisional_override(self) -> bool {
+        self.provisional_output_deg.is_some()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -185,6 +204,7 @@ impl DoaTracker {
             raw_deg: estimate.as_ref().map(|est| est.raw_deg),
             geometry_deg: estimate.as_ref().map(|est| est.geometry_deg),
             secondary_deg: estimate.as_ref().and_then(|est| est.secondary_deg),
+            provisional_output_deg: None,
             output_deg: None,
             confidence: estimate.as_ref().map(|est| est.confidence).unwrap_or(0.0),
             beam_score: estimate.as_ref().map(|est| est.beam_score).unwrap_or(0.0),
@@ -243,6 +263,7 @@ impl DoaTracker {
             let candidate_output = normalize_angle_deg(raw + offset_deg);
             match self.jump_action(candidate_output, est.confidence, min_confidence, rms) {
                 DoaJumpAction::Delay => {
+                    decision.provisional_output_deg = Some(candidate_output);
                     decision.reason = DoaDecisionReason::JumpGuardPending;
                     let delayed = self.reject(decision);
                     self.prev_rms = Some(rms);
@@ -536,6 +557,7 @@ mod tests {
             0.0,
         );
         assert_eq!(accepted.output_deg, Some(12.0));
+        assert_eq!(accepted.provisional_output_deg, None);
         assert_eq!(accepted.status, DoaDecisionStatus::Accepted);
         assert_eq!(accepted.reason, DoaDecisionReason::Accepted);
 
@@ -575,8 +597,11 @@ mod tests {
             0.0,
         );
         assert_eq!(first_jump.output_deg, Some(12.0));
+        assert_eq!(first_jump.provisional_output_deg, Some(150.0));
+        assert_eq!(first_jump.display_output_deg(), Some(150.0));
         assert_eq!(first_jump.status, DoaDecisionStatus::Held);
         assert_eq!(first_jump.reason, DoaDecisionReason::JumpGuardPending);
+        assert_eq!(first_jump.display_status_name(), "pending");
 
         let confirmed_jump = tracker.update(
             Some(estimate(148.0, 148.0, Some(-44.0), 0.28, 0.0, 0.1, 0.5, 8)),
@@ -587,6 +612,7 @@ mod tests {
             0.0,
         );
         assert_eq!(confirmed_jump.output_deg, Some(148.0));
+        assert_eq!(confirmed_jump.provisional_output_deg, None);
         assert_eq!(confirmed_jump.status, DoaDecisionStatus::Accepted);
         assert_eq!(confirmed_jump.reason, DoaDecisionReason::Accepted);
     }
@@ -762,6 +788,7 @@ mod tests {
         assert_eq!(decision.status, DoaDecisionStatus::Suppressed);
         assert_eq!(decision.reason, DoaDecisionReason::LowConfidence);
         assert_eq!(decision.output_deg, None);
+        assert_eq!(decision.provisional_output_deg, None);
     }
 
     #[test]

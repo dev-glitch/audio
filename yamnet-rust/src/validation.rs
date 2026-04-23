@@ -355,7 +355,7 @@ mod orangepi_defaults_tests {
                 "launcher spatial channels",
             ),
             ("NUM_BEAMS=\"${YAMNET_NUM_BEAMS:-3}\"", "launcher num beams"),
-            ("HOP_SEC=\"${YAMNET_HOP_SEC:-0.96}\"", "launcher hop sec"),
+            ("HOP_SEC=\"${YAMNET_HOP_SEC:-0.48}\"", "launcher hop sec"),
             (
                 "STARTUP_SILENCE_SEC=\"${YAMNET_STARTUP_SILENCE_SEC:-0}\"",
                 "launcher startup silence sec",
@@ -400,7 +400,7 @@ mod orangepi_defaults_tests {
             ("YAMNET_MIC_PRESET=uma16-mirrored", "env mic preset"),
             ("YAMNET_SPATIAL_CHANNELS=16", "env spatial channels"),
             ("YAMNET_NUM_BEAMS=3", "env num beams"),
-            ("YAMNET_HOP_SEC=0.96", "env hop sec"),
+            ("YAMNET_HOP_SEC=0.48", "env hop sec"),
             ("YAMNET_STARTUP_SILENCE_SEC=0", "env startup silence sec"),
             (
                 "YAMNET_STARTUP_SILENCE_RMS=0.0015",

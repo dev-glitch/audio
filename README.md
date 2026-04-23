@@ -5,7 +5,7 @@ Real-time YAMNet inference in Rust with a low-latency audio pipeline, temporal s
 This repo includes:
 - A Rust runtime (`yamnet-rust/`) for live microphone inference.
 - Base YAMNet models (`yamnet.onnx`, `yamnet_with_embeddings.onnx`).
-- Python tooling to export embeddings-capable ONNX and train/merge custom heads.
+- Python tooling to export embeddings-capable ONNX and train heavier custom-head workflows.
 - A TensorFlow reference model definition (`yamnet.py`) kept only as a non-runtime reference.
 
 ## Documentation Map
@@ -71,7 +71,8 @@ This repo includes:
 - optional ensemble artifact export (`binary_logreg_ensemble`)
 - optional label-pack overrides via `yamnet-rust/configs/accuracy_pack_labels.yaml`
 - `yamnet-rust/tools/eval_custom_heads.py`: deterministic validation evaluation + threshold sweep export.
-- `yamnet-rust/tools/merge_custom_heads.py`: merges multiple binary heads by averaging raw logits.
+- `yamnet-rust/src/bin/merge_custom_heads.rs`: Rust-owned merge utility for averaging raw logits across multiple binary heads.
+- `yamnet-rust/tools/merge_custom_heads.py`: compatibility wrapper that forwards to the Rust merge utility.
 
 ## Pipeline (Runtime)
 
@@ -172,12 +173,13 @@ Set `--max7219-bridge-physical-order` in daisy order from controller `DIN` side 
 
 External bridge-side remap utility is still available if you want a separate process:
 ```bash
-cd yamnet-rust && python3 tools/max7219_bridge_permute.py \
+cd yamnet-rust && cargo run --release --bin max7219_bridge_permute -- \
   --bridge-in /tmp/max7219_bridge.in \
   --bridge-out /tmp/max7219_bridge.out \
   --physical-order TL,BL,TR,BR \
   --health-file /tmp/max7219_health.txt
 ```
+The legacy `python3 tools/max7219_bridge_permute.py ...` command is still supported through a thin compatibility wrapper.
 
 ### Run from anywhere (no `cd` required)
 ```bash
@@ -544,8 +546,9 @@ cd yamnet-rust
 ### 4) Merge multiple existing heads (optional)
 ```bash
 cd yamnet-rust
-../yamnet-env/bin/python tools/merge_custom_heads.py --inputs models/human_vocalization_strict_head.json models/knock_tap_door_head.json models/distress_proxy_head.json --output models/rescue_combined_head.json --head-name rescue_combined --add-labels speech,mantra,chant,clapping,footsteps
+cargo run --release --bin merge_custom_heads -- --inputs models/human_vocalization_strict_head.json models/knock_tap_door_head.json models/distress_proxy_head.json --output models/rescue_combined_head.json --head-name rescue_combined --add-labels speech,mantra,chant,clapping,footsteps
 ```
+The legacy `python3 tools/merge_custom_heads.py ...` entrypoint remains as a wrapper for existing scripts/operators.
 
 For deployment, prefer the retrained `rescue_combined_head.json` from step 3.
 The merge recipe is only a quick composition baseline and can broaden behavior.
@@ -621,7 +624,16 @@ bash tools/orangepi/run_known_angle_capture_roundtrip.sh \
 ```bash
 bash tools/orangepi/validate_orangepi_offline.sh
 ```
-  - This runs the non-hardware gate end-to-end, including replay scoring against the committed known-angle captures and a retained-source quality report.
+  - This runs the non-hardware gate end-to-end, including replay scoring against the committed known-angle captures and a retained-source / DoA-stickiness quality report.
+  - The replay/report phase now gates on `raw_output_lag_p90_deg <= 0` and `held_streak_p95_frames <= 0` for the committed artifact pack by default.
+  - Latest successful baseline artifact: `/tmp/yamnet_orangepi_offline_validate_20260422_164518`
+  - Override those when working with richer or noisier replay packs, for example:
+```bash
+bash tools/orangepi/validate_orangepi_offline.sh \
+  --max-raw-output-lag-p90-deg 5 \
+  --max-hold-streak-p95-frames 1 \
+  --max-settle-p90-frames 2
+```
 
 - Build on-device when possible:
 ```bash

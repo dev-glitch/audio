@@ -2,6 +2,9 @@
 
 This checklist is for on-device validation of capture, spatial processing, and backend performance.
 
+Latest successful non-hardware validation artifact before the next board session:
+- `/tmp/yamnet_orangepi_offline_validate_20260422_164518`
+
 ## 0) Offline Speed-Pass (No Hardware Dependency)
 
 Run:
@@ -85,12 +88,13 @@ Optional external bridge-side remap process:
 (`--physical-order` is daisy-chain order from controller `DIN` side through the `DOUT -> DIN` jumper)
 ```bash
 cd yamnet-rust
-python3 tools/max7219_bridge_permute.py \
+cargo run --release --bin max7219_bridge_permute -- \
   --bridge-in /tmp/max7219_bridge.in \
   --bridge-out /tmp/max7219_bridge.out \
   --physical-order TL,BL,TR,BR \
   --health-file /tmp/max7219_health.txt
 ```
+The legacy `python3 tools/max7219_bridge_permute.py ...` entrypoint still forwards to the same Rust implementation.
 
 Verify:
 - transition log prints bucket changes with `status=healthy`

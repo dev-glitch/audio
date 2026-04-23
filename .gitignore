@@ -39,3 +39,6 @@ yamnet_deploy_key.pub
 
 # TI-Nspire transfer workspace
 ti-nspire-transfer/work/
+
+# Local Orange Pi recovery captures kept as operator evidence, not repo state
+artifacts/orangepi_recovery_*/

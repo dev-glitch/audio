@@ -144,7 +144,18 @@ This command:
 - runs the Orange Pi defaults and preflight checks
 - runs the host-side Rust tooling tests/help checks and shell-syntax surfaces
 - replays the committed known-angle captures with the current release binary
-- writes a runtime-log report summarizing retained source counts and silence-dominant custom-head activations
+- writes a runtime-log report summarizing retained source counts, silence-dominant custom-head activations, and the new DoA stickiness metrics
+- now fails the replay/report phase if `raw_output_lag_p90_deg` or `held_streak_p95_frames` exceed `0` on the committed replay pack
+- latest successful baseline artifact: `/tmp/yamnet_orangepi_offline_validate_20260422_164518`
+
+Useful overrides:
+
+```bash
+bash tools/orangepi/validate_orangepi_offline.sh \
+  --max-raw-output-lag-p90-deg 5 \
+  --max-hold-streak-p95-frames 1 \
+  --max-settle-p90-frames 2
+```
 
 For UMA-16 replay scoring, keep the resolved `--spatial-channel-map` from the helper artifact in the loop. The roundtrip script threads it into local scoring automatically after channel-map preflight.
 
@@ -190,7 +201,7 @@ The official Orange Pi Ubuntu `25.02` image boots and reaches the direct link, b
   - `--spatial-channel-map 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15`
   - `--multi-source on`
   - `--max-sources 3`
-  - `--hop-sec 0.96`
+  - `--hop-sec 0.48`
   - `--startup-silence-sec 0`
   - `--min-rms 0.0001`
   - `--doa-min-rms 0.0002`

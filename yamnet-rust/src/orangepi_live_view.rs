@@ -26,7 +26,7 @@ pub fn run_live_view(options: &LiveViewOptions<'_>) -> anyhow::Result<()> {
 
     if options.show_deg {
         println!(
-            "ts | label | score | dir | angle_deg(final) | raw_deg | sources | conf | rec_status/reason | doa_status/reason"
+            "ts | label | score | dir | angle_deg(fast) | angle_deg(confirmed) | raw_deg | sources | conf | rec_status/reason | doa_status/reason"
         );
     } else {
         println!(
@@ -95,6 +95,10 @@ pub fn render_frame(frame: &MergedRuntimeRow, options: &LiveViewOptions<'_>) -> 
         .map(String::as_str)
         .filter(|value| !value.is_empty())
         .unwrap_or("-");
+    let provisional = doa
+        .get("provisional_doa_deg")
+        .map(String::as_str)
+        .filter(|value| !value.is_empty());
     let smooth = doa
         .get("smoothed_doa_deg")
         .map(String::as_str)
@@ -104,42 +108,62 @@ pub fn render_frame(frame: &MergedRuntimeRow, options: &LiveViewOptions<'_>) -> 
     let doa_status = doa.get("status").map(String::as_str).unwrap_or("-");
     let doa_reason = doa.get("reason").map(String::as_str).unwrap_or("-");
     let sources = format_sources(frame.multi_source.as_ref());
+    let doa_status_display = if provisional.is_some() {
+        format!("pending->{doa_status}")
+    } else {
+        doa_status.to_string()
+    };
 
-    let mut final_angle = if smooth.is_empty() {
+    let mut fast_angle = if let Some(provisional) = provisional {
+        provisional.to_string()
+    } else if smooth.is_empty() {
         raw.to_string()
     } else {
         smooth.to_string()
     };
-    let arrow = if final_angle == "-" {
+    let mut confirmed_angle = if smooth.is_empty() {
+        "-".to_string()
+    } else {
+        smooth.to_string()
+    };
+    let arrow = if fast_angle == "-" {
         "?".to_string()
     } else {
-        final_angle
+        fast_angle
             .parse::<f64>()
             .ok()
             .map(|angle| angle_to_arrow(angle).to_string())
             .unwrap_or_else(|| "?".to_string())
     };
 
-    if options.show_deg && options.deg_360 && final_angle != "-" {
-        if let Ok(angle) = final_angle.parse::<f64>() {
-            final_angle = format!("{:.6}", normalize_360(angle));
+    if options.show_deg && options.deg_360 {
+        if fast_angle != "-" {
+            if let Ok(angle) = fast_angle.parse::<f64>() {
+                fast_angle = format!("{:.6}", normalize_360(angle));
+            }
+        }
+        if confirmed_angle != "-" {
+            if let Ok(angle) = confirmed_angle.parse::<f64>() {
+                confirmed_angle = format!("{:.6}", normalize_360(angle));
+            }
         }
     }
 
     Some(if options.show_deg {
         format!(
-            "{} | {} | {} | {} | {} | {} | {} | {} | {}/{} | {}/{}",
+            "{} | {} | {} | {} | {} | {} | {} | {} | {} | {}/{} | {}/{}",
             frame.timestamp_ms,
             label,
             score,
             arrow,
-            final_angle,
+            fast_angle,
+            confirmed_angle,
             raw,
             sources,
             conf,
             rec_status,
             rec_reason,
-            doa_status,
+            doa_status_display,
             doa_reason
         )
     } else {
@@ -153,7 +177,7 @@ pub fn render_frame(frame: &MergedRuntimeRow, options: &LiveViewOptions<'_>) -> 
             conf,
             rec_status,
             rec_reason,
-            doa_status,
+            doa_status_display,
             doa_reason
         )
     })

@@ -26,7 +26,7 @@ LIVE_ARGS_DEFAULT=(
   --spatial-channels 16
   --spatial-channel-map "${SPATIAL_CHANNEL_MAP}"
   --num-beams 3
-  --hop-sec 0.96
+  --hop-sec 0.48
   --startup-silence-sec 0
   --startup-silence-rms "${STARTUP_SILENCE_RMS}"
   --min-rms 0.0001

@@ -70,7 +70,7 @@ const FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         key: "hop_sec",
-        runtime_default: "0.96",
+        runtime_default: "0.48",
         cli_default: None,
         sources: DEFAULT_SOURCES,
         require_cli: true,

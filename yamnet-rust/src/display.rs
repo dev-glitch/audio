@@ -16,6 +16,8 @@ pub struct DoaView<'a> {
     pub confidence: f32,
     pub secondary_deg: Option<f32>,
     pub beam_score: Option<f32>,
+    pub confirmed_output_deg: Option<f32>,
+    pub confirmed_status: Option<&'a str>,
 }
 
 pub struct SourceView<'a> {
@@ -178,6 +180,15 @@ impl Display {
                 }
                 if let Some(beam_score) = doa.beam_score {
                     let _ = write!(self.full_buf, ", beam: {:.2}", beam_score);
+                }
+                if let (Some(confirmed_output_deg), Some(confirmed_status)) =
+                    (doa.confirmed_output_deg, doa.confirmed_status)
+                {
+                    let _ = write!(
+                        self.full_buf,
+                        ", confirmed: {:.1}deg {}",
+                        confirmed_output_deg, confirmed_status
+                    );
                 }
                 self.full_buf.push_str(")\n");
             } else {

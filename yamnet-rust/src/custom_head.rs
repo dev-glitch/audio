@@ -163,13 +163,12 @@ impl CustomHead {
             );
         }
 
-        let dim = self.feature_dim;
         let score_single = |linear: &RawLinearModel| -> f32 {
             let mut z = linear.raw_bias;
-            // Safe indexing: bounds are validated above (features.len() == dim)
-            // and raw_weights is built with exactly feature_dim elements.
-            for i in 0..dim {
-                z = features[i].mul_add(linear.raw_weights[i], z);
+            // The feature length was validated above, and build_raw_linear keeps
+            // raw_weights aligned to feature_dim for every loaded artifact.
+            for (&feature, &raw_weight) in features.iter().zip(linear.raw_weights.iter()) {
+                z = feature.mul_add(raw_weight, z);
             }
             z
         };
