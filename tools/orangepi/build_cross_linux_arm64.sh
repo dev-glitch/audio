@@ -46,8 +46,38 @@ extract_file() {
   local source="$1"
   local dest="$2"
 
+  image_entry_exists "${source}" || {
+    echo "missing image file: ${source}" >&2
+    exit 1
+  }
   mkdir -p "$(dirname "$dest")"
   "$DEBUGFS_BIN" -R "dump ${source} ${dest}" "$IMAGE_PARTITION" >/dev/null
+}
+
+image_entry_exists() {
+  "$DEBUGFS_BIN" -R "stat $1" "$IMAGE_PARTITION" 2>&1 | grep -q '^Inode:'
+}
+
+extract_optional_file() {
+  local source="$1"
+  local dest="$2"
+
+  if image_entry_exists "${source}"; then
+    extract_file "${source}" "${dest}"
+    return 0
+  fi
+  return 1
+}
+
+write_libc_linker_script() {
+  local dest="$1"
+
+  rm -f "${dest}"
+  cat > "${dest}" <<'EOF'
+/* GNU ld script for runtime-only board images. */
+OUTPUT_FORMAT(elf64-littleaarch64)
+GROUP ( /lib/aarch64-linux-gnu/libc.so.6 /usr/lib/aarch64-linux-gnu/libc_nonshared.a AS_NEEDED ( /lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 ) )
+EOF
 }
 
 find_image_entry() {
@@ -81,10 +111,11 @@ write_sysroot() {
     "${SYSROOT_DIR}/usr/lib/aarch64-linux-gnu" \
     "${SYSROOT_DIR}/usr/lib/aarch64-linux-gnu/pkgconfig"
 
-  extract_file /lib/aarch64-linux-gnu/libc.so "${SYSROOT_DIR}/lib/aarch64-linux-gnu/libc.so"
   extract_file /lib/aarch64-linux-gnu/libc.so.6 "${SYSROOT_DIR}/lib/aarch64-linux-gnu/libc.so.6"
-  extract_file /lib/aarch64-linux-gnu/libm.so "${SYSROOT_DIR}/lib/aarch64-linux-gnu/libm.so"
   extract_file /lib/aarch64-linux-gnu/libm.so.6 "${SYSROOT_DIR}/lib/aarch64-linux-gnu/libm.so.6"
+  extract_optional_file /lib/aarch64-linux-gnu/libc.so "${SYSROOT_DIR}/lib/aarch64-linux-gnu/libc.so" || \
+    write_libc_linker_script "${SYSROOT_DIR}/lib/aarch64-linux-gnu/libc.so"
+  extract_optional_file /lib/aarch64-linux-gnu/libm.so "${SYSROOT_DIR}/lib/aarch64-linux-gnu/libm.so" || true
   extract_file /lib/aarch64-linux-gnu/libmvec.so.1 "${SYSROOT_DIR}/lib/aarch64-linux-gnu/libmvec.so.1"
   extract_file /lib/aarch64-linux-gnu/libdl.so.2 "${SYSROOT_DIR}/lib/aarch64-linux-gnu/libdl.so.2"
   extract_file /lib/aarch64-linux-gnu/libpthread.so.0 "${SYSROOT_DIR}/lib/aarch64-linux-gnu/libpthread.so.0"
@@ -99,6 +130,8 @@ write_sysroot() {
   extract_file "${libudev_real}" "${SYSROOT_DIR}/usr/lib/aarch64-linux-gnu/$(basename "${libudev_real}")"
   extract_file "${libasound_real}" "${SYSROOT_DIR}/usr/lib/aarch64-linux-gnu/$(basename "${libasound_real}")"
 
+  [[ -e "${SYSROOT_DIR}/lib/aarch64-linux-gnu/libm.so" ]] || \
+    ln -sfn libm.so.6 "${SYSROOT_DIR}/lib/aarch64-linux-gnu/libm.so"
   ln -sfn libmvec.so.1 "${SYSROOT_DIR}/lib/aarch64-linux-gnu/libmvec.so"
   ln -sfn libdl.so.2 "${SYSROOT_DIR}/lib/aarch64-linux-gnu/libdl.so"
   ln -sfn libpthread.so.0 "${SYSROOT_DIR}/lib/aarch64-linux-gnu/libpthread.so"

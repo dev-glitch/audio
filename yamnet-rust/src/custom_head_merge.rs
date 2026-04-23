@@ -76,6 +76,14 @@ pub fn merge_heads(
                 head.feature_dim
             );
         }
+        if head.feature_output != feature_output {
+            bail!(
+                "head {} feature_output mismatch: expected {}, got {}",
+                index,
+                feature_output,
+                head.feature_output
+            );
+        }
     }
 
     let mut positive_labels = BTreeSet::new();
@@ -281,6 +289,42 @@ mod tests {
 
         let err = merge_heads(&[head_a, head_b], "rescue_combined", &[]).expect_err("must fail");
         assert!(err.to_string().contains("feature_dim mismatch"), "{err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn merge_heads_rejects_feature_output_mismatch() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let head_a = temp.path().join("head_a.json");
+        let head_b = temp.path().join("head_b.json");
+        std::fs::write(
+            &head_a,
+            serde_json::to_vec(&json!({
+                "feature_dim": 2,
+                "feature_output": "embeddings",
+                "scaler_mean": [0.0, 0.0],
+                "scaler_std": [1.0, 1.0],
+                "weights": [1.0, 1.0],
+                "bias": 0.0,
+            }))?,
+        )?;
+        std::fs::write(
+            &head_b,
+            serde_json::to_vec(&json!({
+                "feature_dim": 2,
+                "feature_output": "logits",
+                "scaler_mean": [0.0, 0.0],
+                "scaler_std": [1.0, 1.0],
+                "weights": [1.0, 1.0],
+                "bias": 0.0,
+            }))?,
+        )?;
+
+        let err = merge_heads(&[head_a, head_b], "rescue_combined", &[]).expect_err("must fail");
+        assert!(
+            err.to_string().contains("feature_output mismatch"),
+            "{err:#}"
+        );
         Ok(())
     }
 }

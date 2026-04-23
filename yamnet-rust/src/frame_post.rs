@@ -117,15 +117,17 @@ pub(crate) fn handle_active_frame_post(ctx: ActiveFramePostCtx<'_>) -> ActiveFra
         }
 
         let dampen_custom_heads = should_dampen_custom_heads(smoothed, rms);
-        let custom_thresholds: Vec<(String, f32)> = custom_heads
-            .iter()
-            .map(|runtime| {
-                (
-                    runtime.head.positive_label().to_string(),
-                    runtime.monitor_threshold,
-                )
-            })
-            .collect();
+        let custom_thresholds = multi_source_enabled.then(|| {
+            custom_heads
+                .iter()
+                .map(|runtime| {
+                    (
+                        runtime.head.positive_label().to_string(),
+                        runtime.monitor_threshold,
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
         let mut custom_views: SmallVec<[CustomHeadView<'_>; 4]> = SmallVec::new();
         for (idx, runtime) in custom_heads.iter_mut().enumerate() {
             if !runtime.enabled {
@@ -187,11 +189,11 @@ pub(crate) fn handle_active_frame_post(ctx: ActiveFramePostCtx<'_>) -> ActiveFra
             &target_labels,
             &custom_head_labels,
         );
-        let multi_source_candidates = if multi_source_enabled {
+        let multi_source_candidates = if let Some(custom_thresholds) = custom_thresholds.as_ref() {
             build_multi_source_candidates(
                 doa_estimate,
                 prediction_fusion.direction_evidence(),
-                &custom_thresholds,
+                custom_thresholds,
                 &custom_views,
                 max_sources,
             )

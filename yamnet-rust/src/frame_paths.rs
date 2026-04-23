@@ -98,6 +98,113 @@ fn apply_spatial_predictions(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn run_sync_mono_inference(
+    model: &mut ModelRuntime,
+    feature_extractor: &mut FeatureExtractor,
+    need_embeddings: bool,
+    backend_auto: bool,
+    backend_fallback_threshold: u32,
+    audio_16k: &[f32],
+    latency_enabled: bool,
+    total_fft_time: &mut Duration,
+    total_inference_time: &mut Duration,
+    simulate_fft_delay: Option<Duration>,
+    simulate_inference_delay: Option<Duration>,
+    inference_runtime: &mut InferenceRuntimeState,
+    prediction_fusion: &mut PredictionFusionState,
+    fusion_context: &mut PredictionFusionContext<'_>,
+) -> bool {
+    let spec = compute_spec_with_optional_delay(
+        feature_extractor,
+        audio_16k,
+        latency_enabled,
+        total_fft_time,
+        simulate_fft_delay,
+    );
+
+    let t_inf_start = latency_enabled.then(Instant::now);
+    #[allow(unused_mut)]
+    let mut fallback_requested = false;
+    #[cfg(not(feature = "rknn"))]
+    let _ = (backend_auto, backend_fallback_threshold);
+
+    match model {
+        ModelRuntime::Onnx(onnx_model) => {
+            if need_embeddings {
+                match onnx_model.predict_with_embeddings(spec) {
+                    Ok(pred_view) => {
+                        if pred_view.scores.len() == YAMNET_CLASS_COUNT {
+                            record_prediction(
+                                inference_runtime,
+                                prediction_fusion,
+                                fusion_context,
+                                None,
+                                pred_view.scores,
+                                pred_view.embeddings,
+                            );
+                        } else {
+                            inference_runtime.note_onnx_output_mismatch();
+                        }
+                    }
+                    Err(err) => {
+                        inference_runtime.onnx_error("ONNX inference error", &err);
+                    }
+                }
+            } else {
+                match onnx_model.predict(spec) {
+                    Ok(scores) => {
+                        if scores.len() == YAMNET_CLASS_COUNT {
+                            record_prediction(
+                                inference_runtime,
+                                prediction_fusion,
+                                fusion_context,
+                                None,
+                                scores,
+                                None,
+                            );
+                        } else {
+                            inference_runtime.note_onnx_output_mismatch();
+                        }
+                    }
+                    Err(err) => {
+                        inference_runtime.onnx_error("ONNX inference error", &err);
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "rknn")]
+        ModelRuntime::Rknn(rknn_model) => match rknn_model.predict(spec) {
+            Ok(scores) => {
+                if scores.len() == YAMNET_CLASS_COUNT {
+                    inference_runtime.rknn_success();
+                    record_prediction(
+                        inference_runtime,
+                        prediction_fusion,
+                        fusion_context,
+                        None,
+                        scores,
+                        None,
+                    );
+                } else {
+                    inference_runtime.rknn_bad_output_len();
+                }
+            }
+            Err(err) => {
+                fallback_requested |=
+                    inference_runtime.rknn_error(&err, backend_auto, backend_fallback_threshold);
+            }
+        },
+    }
+
+    maybe_simulate_delay(simulate_inference_delay);
+    if let Some(t0) = t_inf_start {
+        *total_inference_time += t0.elapsed();
+    }
+
+    fallback_requested
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_sync_spatial_inference(
     model: &mut ModelRuntime,
     beam_batch_enabled: &mut bool,
@@ -572,131 +679,86 @@ pub(crate) fn run_mono_path(ctx: MonoPathCtx<'_>) -> PathRunResult {
 
     if let Some(pipeline) = mono_pipeline {
         used_pipeline_mono = true;
-        if !pipeline.submit_slice(audio_16k, frame_counter) {
+        let submit_failed = !pipeline.submit_slice(audio_16k, frame_counter);
+        if submit_failed {
             *mono_pipeline_submit_drops = mono_pipeline_submit_drops.saturating_add(1);
-        }
-
-        let mut newest = None;
-        while let Some(result) = pipeline.try_recv() {
-            newest = Some(result);
-        }
-        if let Some(result) = newest {
-            let stale_pipeline_result = last_pipeline_result_frame_id
-                .is_some_and(|last| result.frame_id <= last)
-                || frame_counter.saturating_sub(result.frame_id) > 1;
-            if stale_pipeline_result {
-                *mono_pipeline_stale_results = mono_pipeline_stale_results.saturating_add(1);
-                if Instant::now().duration_since(*last_pipeline_stale_log) >= Duration::from_secs(5)
-                {
-                    eprintln!(
-                        "Pipeline lag warning: dropping stale result frame_id={} current_frame_id={}",
-                        result.frame_id, frame_counter
-                    );
-                    *last_pipeline_stale_log = Instant::now();
-                }
-            } else {
-                *last_pipeline_result_frame_id = Some(result.frame_id);
-                *total_fft_time += result.fft_time;
-                *total_inference_time += result.inference_time;
-                if result.scores.len() == YAMNET_CLASS_COUNT {
-                    record_prediction(
-                        inference_runtime,
-                        prediction_fusion,
-                        fusion_context,
-                        None,
-                        &result.scores,
-                        result.embeddings.as_deref(),
-                    );
-                } else {
-                    *mono_pipeline_invalid_results =
-                        mono_pipeline_invalid_results.saturating_add(1);
-                }
+            while let Some(_superseded_result) = pipeline.try_recv() {
+                // The current frame is being recovered synchronously, so older
+                // async output is drained instead of fused into this frame.
             }
-        }
-    } else {
-        let spec = compute_spec_with_optional_delay(
-            feature_extractor,
-            audio_16k,
-            latency_enabled,
-            total_fft_time,
-            simulate_fft_delay,
-        );
-
-        let t_inf_start = latency_enabled.then(Instant::now);
-        match model {
-            ModelRuntime::Onnx(onnx_model) => {
-                if need_embeddings {
-                    match onnx_model.predict_with_embeddings(spec) {
-                        Ok(pred_view) => {
-                            if pred_view.scores.len() == YAMNET_CLASS_COUNT {
-                                record_prediction(
-                                    inference_runtime,
-                                    prediction_fusion,
-                                    fusion_context,
-                                    None,
-                                    pred_view.scores,
-                                    pred_view.embeddings,
-                                );
-                            } else {
-                                inference_runtime.note_onnx_output_mismatch();
-                            }
-                        }
-                        Err(err) => {
-                            inference_runtime.onnx_error("ONNX inference error", &err);
-                        }
+            fallback_requested |= run_sync_mono_inference(
+                model,
+                feature_extractor,
+                need_embeddings,
+                backend_auto,
+                backend_fallback_threshold,
+                audio_16k,
+                latency_enabled,
+                total_fft_time,
+                total_inference_time,
+                simulate_fft_delay,
+                simulate_inference_delay,
+                inference_runtime,
+                prediction_fusion,
+                fusion_context,
+            );
+        } else {
+            let mut newest = None;
+            while let Some(result) = pipeline.try_recv() {
+                newest = Some(result);
+            }
+            if let Some(result) = newest {
+                let stale_pipeline_result = last_pipeline_result_frame_id
+                    .is_some_and(|last| result.frame_id <= last)
+                    || frame_counter.saturating_sub(result.frame_id) > 1;
+                if stale_pipeline_result {
+                    *mono_pipeline_stale_results = mono_pipeline_stale_results.saturating_add(1);
+                    if Instant::now().duration_since(*last_pipeline_stale_log)
+                        >= Duration::from_secs(5)
+                    {
+                        eprintln!(
+                            "Pipeline lag warning: dropping stale result frame_id={} current_frame_id={}",
+                            result.frame_id, frame_counter
+                        );
+                        *last_pipeline_stale_log = Instant::now();
                     }
                 } else {
-                    match onnx_model.predict(spec) {
-                        Ok(scores) => {
-                            if scores.len() == YAMNET_CLASS_COUNT {
-                                record_prediction(
-                                    inference_runtime,
-                                    prediction_fusion,
-                                    fusion_context,
-                                    None,
-                                    scores,
-                                    None,
-                                );
-                            } else {
-                                inference_runtime.note_onnx_output_mismatch();
-                            }
-                        }
-                        Err(err) => {
-                            inference_runtime.onnx_error("ONNX inference error", &err);
-                        }
-                    }
-                }
-            }
-            #[cfg(feature = "rknn")]
-            ModelRuntime::Rknn(rknn_model) => match rknn_model.predict(spec) {
-                Ok(scores) => {
-                    if scores.len() == YAMNET_CLASS_COUNT {
-                        inference_runtime.rknn_success();
+                    *last_pipeline_result_frame_id = Some(result.frame_id);
+                    *total_fft_time += result.fft_time;
+                    *total_inference_time += result.inference_time;
+                    if result.scores.len() == YAMNET_CLASS_COUNT {
                         record_prediction(
                             inference_runtime,
                             prediction_fusion,
                             fusion_context,
                             None,
-                            scores,
-                            None,
+                            &result.scores,
+                            result.embeddings.as_deref(),
                         );
                     } else {
-                        inference_runtime.rknn_bad_output_len();
+                        *mono_pipeline_invalid_results =
+                            mono_pipeline_invalid_results.saturating_add(1);
                     }
                 }
-                Err(err) => {
-                    fallback_requested |= inference_runtime.rknn_error(
-                        &err,
-                        backend_auto,
-                        backend_fallback_threshold,
-                    );
-                }
-            },
+            }
         }
-        maybe_simulate_delay(simulate_inference_delay);
-        if let Some(t0) = t_inf_start {
-            *total_inference_time += t0.elapsed();
-        }
+    } else {
+        fallback_requested |= run_sync_mono_inference(
+            model,
+            feature_extractor,
+            need_embeddings,
+            backend_auto,
+            backend_fallback_threshold,
+            audio_16k,
+            latency_enabled,
+            total_fft_time,
+            total_inference_time,
+            simulate_fft_delay,
+            simulate_inference_delay,
+            inference_runtime,
+            prediction_fusion,
+            fusion_context,
+        );
     }
 
     PathRunResult {

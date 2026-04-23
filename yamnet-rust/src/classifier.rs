@@ -243,14 +243,21 @@ mod tests {
     use super::{is_human_vocalization_name, Classifier};
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    static TEMP_CLASS_MAP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
     fn write_temp_class_map(contents: &str) -> PathBuf {
-        let unique = SystemTime::now()
+        let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system time should be after epoch")
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("yamnet-class-map-{unique}.csv"));
+        let counter = TEMP_CLASS_MAP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "yamnet-class-map-{}-{timestamp}-{counter}.csv",
+            std::process::id()
+        ));
         fs::write(&path, contents).expect("should write temp class map");
         path
     }

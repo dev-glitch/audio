@@ -323,6 +323,13 @@ def load_json(path):
         return {}
 
 
+def remove_if_exists(path):
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
 def nested(mapping, *keys):
     current = mapping
     for key in keys:
@@ -427,6 +434,10 @@ for run_idx, combo_values in enumerate(
     report_json = run_dir / "runtime_log_report.json"
     report_text = run_dir / "runtime_log_report.txt"
 
+    # A reused run directory must not leak stale outputs into the current sweep.
+    for path in (score_file, recognition_file, doa_file, multi_source_file, runtime_log, report_json, report_text):
+        remove_if_exists(path)
+
     runtime_cmd = [
         runtime_bin,
         "--model",
@@ -519,7 +530,7 @@ for run_idx, combo_values in enumerate(
         report_error = exc.stderr.decode("utf-8", errors="replace")
 
     score = load_json(score_file)
-    report = load_json(report_json)
+    report = load_json(report_json) if report_exit_code == 0 else {}
     run_report = report.get("runs", [{}])[0] if isinstance(report.get("runs"), list) and report.get("runs") else {}
 
     row = {

@@ -1,5 +1,5 @@
 use serde_json::json;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use yamnet_rust::orangepi_defaults;
 use yamnet_rust::orangepi_live_view::{anchor_last_seen_ts, render_frame, LiveViewOptions};
@@ -223,6 +223,30 @@ fn orangepi_preflight_rejects_unknown_mode() {
 }
 
 #[test]
+fn orangepi_preflight_deploy_bundle_tracks_cross_build_outputs() {
+    let paths = orangepi_preflight::required_paths_for_mode(
+        "deploy-bundle",
+        orangepi_preflight::DEFAULT_TARGET_TRIPLE,
+    );
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crate dir has repo parent")
+        .to_path_buf();
+
+    for expected in [
+        repo_root.join("tools/orangepi/deploy_direct_link_bundle.sh"),
+        repo_root.join("yamnet-rust/target/aarch64-unknown-linux-gnu/release/yamnet-rust"),
+        repo_root.join("yamnet-rust/target/aarch64-unknown-linux-gnu/release/speed_pass"),
+        repo_root.join("yamnet-rust/target/aarch64-unknown-linux-gnu/release/orangepi_live_view"),
+    ] {
+        assert!(
+            paths.contains(&expected),
+            "missing required path: {expected:?}"
+        );
+    }
+}
+
+#[test]
 fn parse_service_execs_extracts_start_and_prestart() {
     let parsed = orangepi_preflight::parse_service_execs(
         "ExecStartPre=/home/orangepi/yamnet/tools/orangepi/verify_runtime_bundle_remote.sh\n\
@@ -235,6 +259,27 @@ fn parse_service_execs_extracts_start_and_prestart() {
     assert_eq!(
         parsed.get("ExecStart").map(String::as_str),
         Some("/home/orangepi/yamnet/tools/orangepi/run_uma16_runtime.sh")
+    );
+}
+
+#[test]
+fn parse_live_view_wrapper_defaults_extracts_all_log_paths() {
+    let parsed = orangepi_preflight::parse_live_view_wrapper_defaults(
+        "RECOGNITION_LOG_FILE=\"${RECOGNITION_LOG_FILE:-/tmp/yamnet-orangepi-recognition.csv}\"\n\
+         DOA_LOG_FILE=\"${DOA_LOG_FILE:-/tmp/yamnet-orangepi-doa.csv}\"\n\
+         MULTI_SOURCE_LOG_FILE=\"${MULTI_SOURCE_LOG_FILE:-/tmp/yamnet-orangepi-multi-source.jsonl}\"\n",
+    );
+    assert_eq!(
+        parsed.get("recognition_log_file").map(String::as_str),
+        Some("/tmp/yamnet-orangepi-recognition.csv")
+    );
+    assert_eq!(
+        parsed.get("doa_log_file").map(String::as_str),
+        Some("/tmp/yamnet-orangepi-doa.csv")
+    );
+    assert_eq!(
+        parsed.get("multi_source_log_file").map(String::as_str),
+        Some("/tmp/yamnet-orangepi-multi-source.jsonl")
     );
 }
 

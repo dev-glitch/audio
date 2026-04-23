@@ -14,7 +14,9 @@ show_deg="off"
 poll_sec="0.02"
 top_sources="3"
 window_rows="600"
-multi_source_jsonl="/tmp/yamnet-orangepi-multi-source.jsonl"
+RECOGNITION_LOG_FILE="${RECOGNITION_LOG_FILE:-/tmp/yamnet-orangepi-recognition.csv}"
+DOA_LOG_FILE="${DOA_LOG_FILE:-/tmp/yamnet-orangepi-doa.csv}"
+MULTI_SOURCE_LOG_FILE="${MULTI_SOURCE_LOG_FILE:-/tmp/yamnet-orangepi-multi-source.jsonl}"
 
 usage() {
   cat <<EOF
@@ -37,7 +39,7 @@ Options:
   --top-sources N     Number of source slots/cards to render (default: ${top_sources})
   --window-rows N     In-memory timestamp cache size (default: ${window_rows})
   --multi-source-jsonl PATH
-                      Path to multi-source JSONL log (default: ${multi_source_jsonl})
+                      Path to multi-source JSONL log (default: ${MULTI_SOURCE_LOG_FILE})
   -h, --help          Show this help
 EOF
 }
@@ -97,7 +99,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --multi-source-jsonl)
-      multi_source_jsonl="$2"
+      MULTI_SOURCE_LOG_FILE="$2"
       shift 2
       ;;
     -h|--help)
@@ -128,9 +130,9 @@ fi
 
 exec "${ssh_cmd[@]}" \
   python3 -u - \
-  --recognition-csv /tmp/yamnet-orangepi-recognition.csv \
-  --doa-csv /tmp/yamnet-orangepi-doa.csv \
-  --multi-source-jsonl "${multi_source_jsonl}" \
+  --recognition-csv "${RECOGNITION_LOG_FILE}" \
+  --doa-csv "${DOA_LOG_FILE}" \
+  --multi-source-jsonl "${MULTI_SOURCE_LOG_FILE}" \
   --mode "${mode}" \
   --speech-only "${speech_only}" \
   --from-beginning "${from_beginning}" \

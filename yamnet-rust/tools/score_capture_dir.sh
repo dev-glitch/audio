@@ -200,6 +200,13 @@ def load_json(path):
         return {}
 
 
+def remove_if_exists(path):
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
 def nested(mapping, *keys):
     current = mapping
     for key in keys:
@@ -252,6 +259,11 @@ for manifest in manifests:
     runtime_log = run_dir / "runtime.log"
     report_json = run_dir / "runtime_log_report.json"
     report_text = run_dir / "runtime_log_report.txt"
+
+    # Re-running the same manifest into the same output directory should not
+    # inherit stale artifacts from a previous attempt.
+    for path in (score_file, doa_file, recognition_file, multi_source_file, runtime_log, report_json, report_text):
+        remove_if_exists(path)
 
     known_angle = safe_float(known_angle_override) if known_angle_override else None
     spatial_channels = read_spatial_channels(manifest)
@@ -373,7 +385,7 @@ for manifest in manifests:
             report_error = exc.stderr.decode("utf-8", errors="replace")
 
     score = load_json(score_file)
-    report = load_json(report_json) if runtime_log_report_enabled else {}
+    report = load_json(report_json) if runtime_log_report_enabled and report_exit_code == 0 else {}
     run_report = report.get("runs", [{}])[0] if isinstance(report.get("runs"), list) and report.get("runs") else {}
     rows.append(
         {

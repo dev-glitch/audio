@@ -2,7 +2,6 @@ use crate::orangepi_defaults::{
     check_defaults, env_path, parse_env_defaults, parse_run_script_defaults, repo_root,
     run_script_path,
 };
-use crate::runtime_log_report::{DEFAULT_DOA, DEFAULT_MULTI, DEFAULT_RECOGNITION};
 use anyhow::Context;
 use regex::Regex;
 use std::collections::BTreeMap;
@@ -117,39 +116,19 @@ pub fn check_preflight(mode: &str, target_triple: &str) -> anyhow::Result<Vec<St
         }
     }
 
-    let expected_live_view = [
-        ("recognition_csv", Some(DEFAULT_RECOGNITION)),
-        ("doa_csv", Some(DEFAULT_DOA)),
-        ("multi_source_jsonl", Some(DEFAULT_MULTI)),
-    ];
-    for (key, actual) in expected_live_view {
-        let expected = match key {
-            "recognition_csv" => env_defaults.get("recognition_log_file").map(String::as_str),
-            "doa_csv" => env_defaults.get("doa_log_file").map(String::as_str),
-            "multi_source_jsonl" => env_defaults
-                .get("multi_source_log_file")
-                .map(String::as_str),
-            _ => None,
-        };
+    for field in [
+        "recognition_log_file",
+        "doa_log_file",
+        "multi_source_log_file",
+    ] {
+        let expected = env_defaults.get(field).map(String::as_str);
+        let actual = wrapper_defaults.get(field).map(String::as_str);
         if actual != expected {
             issues.push(format!(
-                "orangepi_live_view default for {:?} expected {:?}, got {:?}",
-                key, expected, actual
+                "live_recognition_doa_view.sh default for {:?} expected {:?}, got {:?}",
+                field, expected, actual
             ));
         }
-    }
-
-    let wrapper_multi = wrapper_defaults
-        .get("multi_source_jsonl")
-        .map(String::as_str);
-    let expected_multi = env_defaults
-        .get("multi_source_log_file")
-        .map(String::as_str);
-    if wrapper_multi != expected_multi {
-        issues.push(format!(
-            "live_recognition_doa_view.sh default multi_source_jsonl expected {:?}, got {:?}",
-            expected_multi, wrapper_multi
-        ));
     }
 
     if service_execs.get("ExecStart").map(String::as_str) != Some(EXPECTED_EXEC_START) {
@@ -182,21 +161,27 @@ pub fn validate_mode(mode: &str) -> anyhow::Result<()> {
 }
 
 pub fn parse_live_view_wrapper_defaults(text: &str) -> BTreeMap<String, String> {
-    let multi_pattern =
-        Regex::new(r#"^multi_source_jsonl="(?P<value>[^"]*)"$"#).expect("valid multi-source regex");
+    let pattern = Regex::new(
+        r#"^(?P<name>RECOGNITION_LOG_FILE|DOA_LOG_FILE|MULTI_SOURCE_LOG_FILE)="\$\{(?P<var>[A-Z0-9_]+):-?(?P<value>[^"]*)\}"$"#,
+    )
+    .expect("valid live-view wrapper regex");
 
     let mut defaults = BTreeMap::new();
     for raw_line in text.lines() {
         let line = raw_line.trim();
-        if let Some(caps) = multi_pattern.captures(line) {
-            defaults
-                .entry("multi_source_jsonl".to_string())
-                .or_insert_with(|| {
-                    caps.name("value")
-                        .expect("multi capture")
-                        .as_str()
-                        .to_string()
-                });
+        if let Some(caps) = pattern.captures(line) {
+            let key = match caps.name("name").expect("name capture").as_str() {
+                "RECOGNITION_LOG_FILE" => "recognition_log_file",
+                "DOA_LOG_FILE" => "doa_log_file",
+                "MULTI_SOURCE_LOG_FILE" => "multi_source_log_file",
+                _ => continue,
+            };
+            defaults.entry(key.to_string()).or_insert_with(|| {
+                caps.name("value")
+                    .expect("value capture")
+                    .as_str()
+                    .to_string()
+            });
         }
     }
     defaults
