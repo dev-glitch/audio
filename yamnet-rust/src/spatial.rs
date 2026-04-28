@@ -13,6 +13,8 @@ const GCC_PHAT_MAX_FREQ_HZ: f32 = 6000.0;
 const DOA_TRACK_MATCH_MAX_GAP_DEG: f32 = 32.0;
 const DOA_TRACK_HOLD_MAX_MISSES: u8 = 1;
 const DOA_TRACK_STABILITY_BONUS: f32 = 0.05;
+const SECONDARY_CANDIDATE_REL_CONFIDENCE_FLOOR: f32 = 0.15;
+const SECONDARY_CANDIDATE_ABS_CONFIDENCE_FLOOR: f32 = 0.00005;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TdoaLagMode {
@@ -1362,7 +1364,9 @@ fn build_ranked_doa_candidates(
             break;
         }
         if !candidates.is_empty() {
-            let min_confidence = (primary_ref.confidence * 0.20).max(0.03);
+            let min_confidence = (primary_ref.confidence
+                * SECONDARY_CANDIDATE_REL_CONFIDENCE_FLOOR)
+                .max(SECONDARY_CANDIDATE_ABS_CONFIDENCE_FLOOR);
             if candidate.confidence < min_confidence {
                 continue;
             }
@@ -2796,9 +2800,9 @@ mod tests {
 
     #[test]
     fn ranked_candidates_suppress_weak_later_peaks() {
-        // With primary confidence 0.80, secondary gate = max(0.80 * 0.20, 0.03) = 0.16.
-        // Candidate at 0.10 (below 0.16) should be suppressed.
-        // Candidate at 0.33 (above 0.16) should survive.
+        // With primary confidence 0.80, secondary gate = max(0.80 * 0.15, 0.00005) = 0.12.
+        // Candidate at 0.10 (below 0.12) should be suppressed.
+        // Candidate at 0.33 (above 0.12) should survive.
         let refined = smallvec![
             RefinedDoaCandidate {
                 angle_deg: 0.0,
@@ -2834,9 +2838,9 @@ mod tests {
 
     #[test]
     fn ranked_candidates_keep_secondary_at_speech_level_confidence() {
-        // Typical speech GCC-PHAT produces primary confidence ~0.10-0.15 and
-        // secondary confidence ~0.04-0.06. The secondary must survive the
-        // relaxed gate: max(0.12 * 0.20, 0.03) = 0.03.
+        // Typical speech GCC-PHAT in synthetic tests produces primary confidence
+        // ~0.10-0.15 and secondary confidence ~0.04-0.06. The secondary must
+        // survive the relative gate.
         let refined = smallvec![
             RefinedDoaCandidate {
                 angle_deg: 30.0,
@@ -2864,6 +2868,49 @@ mod tests {
         );
         assert!((candidates[0].angle_deg - 30.0).abs() < 1e-6);
         assert!((candidates[1].angle_deg + 55.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ranked_candidates_keep_secondary_at_orangepi_live_confidence_scale() {
+        // Live UMA-16 / Orange Pi frames commonly produce accepted primary
+        // confidence below 0.02, so the secondary gate must stay relative to
+        // the primary instead of using the old synthetic-only 0.03 floor.
+        let refined = smallvec![
+            RefinedDoaCandidate {
+                angle_deg: -174.0,
+                geometry_deg: -174.0,
+                confidence: 0.0040,
+                best_err: 1.74,
+                second_err: 2.30,
+                valid_pairs: 40,
+            },
+            RefinedDoaCandidate {
+                angle_deg: 66.0,
+                geometry_deg: 66.0,
+                confidence: 0.0010,
+                best_err: 2.10,
+                second_err: 2.80,
+                valid_pairs: 22,
+            },
+            RefinedDoaCandidate {
+                angle_deg: -18.0,
+                geometry_deg: -18.0,
+                confidence: 0.0007,
+                best_err: 2.20,
+                second_err: 2.90,
+                valid_pairs: 18,
+            },
+        ];
+
+        let candidates = build_ranked_doa_candidates(&refined);
+        assert_eq!(
+            candidates.len(),
+            3,
+            "low-confidence live-scale secondaries should remain available for multi-source beam steering"
+        );
+        assert!((candidates[0].angle_deg + 174.0).abs() < 1e-6);
+        assert!((candidates[1].angle_deg - 66.0).abs() < 1e-6);
+        assert!((candidates[2].angle_deg + 18.0).abs() < 1e-6);
     }
 
     #[test]

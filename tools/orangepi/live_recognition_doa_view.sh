@@ -118,10 +118,19 @@ ssh_cmd=(
   ssh
   -i "${SSH_KEY_PATH}"
   -p "${TARGET_PORT}"
+  -o BatchMode=yes
   -o ConnectTimeout=10
   -o StrictHostKeyChecking=accept-new
   "${TARGET_USER}@${TARGET_HOST}"
 )
+
+if ! "${ssh_cmd[@]}" "true" >/dev/null 2>&1; then
+  cat >&2 <<EOF
+remote live view unavailable: ssh to ${TARGET_USER}@${TARGET_HOST}:${TARGET_PORT} failed
+check the direct ethernet link, board power, and that the Mac/Pi still own 192.168.77.1/24 and 192.168.77.2/24
+EOF
+  exit 1
+fi
 
 if ! "${ssh_cmd[@]}" "command -v python3 >/dev/null 2>&1"; then
   echo "remote live view unavailable: python3 is required on ${TARGET_USER}@${TARGET_HOST}" >&2

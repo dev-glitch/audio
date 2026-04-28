@@ -893,6 +893,31 @@ mod tests {
     }
 
     #[test]
+    fn multi_source_candidates_keep_live_scale_secondary_with_beam_evidence() {
+        let mut estimate = estimate(16.0, 16.0, Some(82.0));
+        estimate.candidates[1].confidence = 0.001;
+        estimate.candidates[1].beam_score = 0.04;
+        let evidence = [BeamDirectionEvidence {
+            steer_deg: 80.0,
+            priority_score: 0.41,
+            best_human_label: Some("Speech".to_string()),
+            best_human_score: 0.24,
+            ..Default::default()
+        }];
+
+        let candidates = build_multi_source_candidates(Some(&estimate), &evidence, &[], &[], 3);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].label, "Speech");
+        assert_eq!(candidates[0].source_type, MultiSourceLabelType::Human);
+        assert!((candidates[0].confidence - 0.001).abs() < f32::EPSILON);
+        assert!((candidates[0].beam_score - 0.04).abs() < f32::EPSILON);
+        assert!(
+            angle_distance_deg(candidates[0].angle_deg, 82.0) <= 4.0,
+            "expected live-scale secondary to reach multi-source output when beam evidence is present"
+        );
+    }
+
+    #[test]
     fn speech_priority_prefers_speech_weighted_custom_heads() {
         let scores = vec![0.18f32; 521];
         let custom_views = [

@@ -1,5 +1,6 @@
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use tempfile::TempDir;
 use yamnet_rust::orangepi_defaults;
 use yamnet_rust::orangepi_live_view::{anchor_last_seen_ts, render_frame, LiveViewOptions};
@@ -281,6 +282,31 @@ fn parse_live_view_wrapper_defaults_extracts_all_log_paths() {
         parsed.get("multi_source_log_file").map(String::as_str),
         Some("/tmp/yamnet-orangepi-multi-source.jsonl")
     );
+}
+
+#[test]
+fn live_view_wrapper_reports_ssh_reachability_failure_before_python_probe() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crate dir has repo parent")
+        .to_path_buf();
+    let output = Command::new("bash")
+        .arg(repo_root.join("tools/orangepi/live_recognition_doa_view.sh"))
+        .args(["--host", "127.0.0.1", "--port", "9", "--key", "/dev/null"])
+        .output()
+        .expect("run live view wrapper");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("remote live view unavailable: ssh to orangepi@127.0.0.1:9 failed"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("check the direct ethernet link"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("python3 is required"), "{stderr}");
 }
 
 #[test]
