@@ -23,6 +23,8 @@ from tf_keras import Model, layers
 
 import features as features_lib
 
+__all__ = ['yamnet', 'yamnet_frames_model', 'class_names']
+
 
 def _batch_norm(name, params):
   def _bn_layer(layer_input):
