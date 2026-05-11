@@ -86,6 +86,7 @@ pub struct SpatialInferencePipeline {
     infer_tx: Option<Sender<SpatialInferenceRequest>>,
     pub result_rx: Receiver<SpatialInferenceResult>,
     infer_handle: Option<thread::JoinHandle<()>>,
+    spectrogram_pool: Arc<ArrayQueue<Vec<f32>>>,
 }
 
 impl Pipeline {
@@ -269,26 +270,37 @@ impl SpatialInferencePipeline {
             channel::bounded::<SpatialInferenceRequest>(infer_queue_depth.max(1));
         let (result_tx, result_rx) =
             channel::bounded::<SpatialInferenceResult>(result_queue_depth.max(1));
+        let pool_depth = infer_queue_depth
+            .max(result_queue_depth)
+            .max(2)
+            .saturating_mul(4);
+        let spectrogram_pool = Arc::new(ArrayQueue::new(pool_depth));
 
+        let spectrogram_pool_infer = spectrogram_pool.clone();
         let infer_handle = thread::Builder::new()
             .name("spatial-inference-worker".into())
             .spawn(move || {
                 while let Ok(req) = infer_rx.recv() {
-                    let mut beams = Vec::with_capacity(req.batch_size);
+                    let SpatialInferenceRequest {
+                        spectrogram_batch,
+                        batch_size,
+                        steer_degs,
+                        doa_estimate,
+                        frame_id,
+                        fft_time,
+                    } = req;
+                    let mut beams = Vec::with_capacity(batch_size);
                     let infer_start = Instant::now();
-                    let batch_disabled = run_inference(
-                        &req.spectrogram_batch,
-                        req.batch_size,
-                        &req.steer_degs,
-                        &mut beams,
-                    );
+                    let batch_disabled =
+                        run_inference(&spectrogram_batch, batch_size, &steer_degs, &mut beams);
                     let inference_time = infer_start.elapsed();
+                    recycle_vec(spectrogram_pool_infer.as_ref(), spectrogram_batch);
                     let result = SpatialInferenceResult {
                         beams,
                         batch_disabled,
-                        doa_estimate: req.doa_estimate,
-                        fft_time: req.fft_time,
-                        frame_id: req.frame_id,
+                        doa_estimate,
+                        fft_time,
+                        frame_id,
                         inference_time,
                     };
                     if result_tx.send(result).is_err() {
@@ -302,7 +314,21 @@ impl SpatialInferencePipeline {
             infer_tx: Some(infer_tx),
             result_rx,
             infer_handle: Some(infer_handle),
+            spectrogram_pool,
         }
+    }
+
+    /// Take a reusable spectrogram batch buffer for caller-side batch preparation.
+    pub fn take_spectrogram_batch(&self, min_capacity: usize) -> Vec<f32> {
+        let mut out = self
+            .spectrogram_pool
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(min_capacity));
+        out.clear();
+        if out.capacity() < min_capacity {
+            out.reserve(min_capacity - out.capacity());
+        }
+        out
     }
 
     /// Submit a prepared batch. Non-blocking; returns the request back on queue-full/closed.

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-IMAGE_PATH="${IMAGE_PATH:-/tmp/ubuntu-noble-minimal-opi5pro-arm64-25.02.img}"
+IMAGE_PATH="${IMAGE_PATH:-/tmp/armbian-opi5pro/orangepi5pro_armbian_vendor_minimal.img}"
 SYSROOT_DIR="${SYSROOT_DIR:-/tmp/orangepi-sysroot}"
 LINKER_WRAPPER="${LINKER_WRAPPER:-/tmp/aarch64-opi-gpp}"
 TARGET="${TARGET:-aarch64-unknown-linux-gnu}"

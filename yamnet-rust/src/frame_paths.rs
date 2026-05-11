@@ -484,6 +484,11 @@ pub(crate) fn run_spatial_path(ctx: SpatialPathCtx<'_>) -> PathRunResult {
         channel_views.push(&planar_source[audio_ch * device_chunk..(audio_ch + 1) * device_chunk]);
     }
 
+    if let Some(pipeline) = spatial_pipeline {
+        if beam_specs_flat.capacity() < spectrogram_len {
+            *beam_specs_flat = pipeline.take_spectrogram_batch(spectrogram_len);
+        }
+    }
     beam_specs_flat.clear();
     beam_steer_degs.clear();
     let mut staged_fft_time = Duration::default();

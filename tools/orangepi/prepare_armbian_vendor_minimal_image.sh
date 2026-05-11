@@ -15,6 +15,10 @@ ROOT_PASSWORD="${ROOT_PASSWORD:-orangepi}"
 BOARD_REALNAME="${BOARD_REALNAME:-Orange Pi}"
 BOARD_LOCALE="${BOARD_LOCALE:-en_US.UTF-8}"
 BOARD_TIMEZONE="${BOARD_TIMEZONE:-America/New_York}"
+WIFI_ENABLED="${WIFI_ENABLED:-0}"
+WIFI_SSID="${WIFI_SSID:-}"
+WIFI_KEY="${WIFI_KEY:-}"
+WIFI_COUNTRY_CODE="${WIFI_COUNTRY_CODE:-}"
 PUBKEY_PATH="${PUBKEY_PATH:-$HOME/.ssh/id_ed25519_orangepi.pub}"
 
 DEBUGFS_BIN=""
@@ -27,7 +31,8 @@ Usage: $(basename "$0")
 
 Downloads the current Armbian Orange Pi 5 Pro vendor-minimal image, verifies that
 USB audio support is present in the bundled kernel, and injects a first-boot
-configuration for the isolated direct-Ethernet setup.
+configuration for the isolated direct-Ethernet setup. Set WIFI_ENABLED=1 plus
+WIFI_SSID/WIFI_KEY/WIFI_COUNTRY_CODE to prepare first-boot Wi-Fi.
 
 Defaults:
   image url:   ${IMAGE_URL}
@@ -36,6 +41,7 @@ Defaults:
   board ip:    ${BOARD_IP}
   board user:  ${BOARD_USER}
   pubkey path: ${PUBKEY_PATH}
+  wifi:        ${WIFI_ENABLED}
 
 Output:
   ${IMAGE_PATH}
@@ -81,11 +87,6 @@ write_first_run_file() {
   cat >"${first_run}" <<EOF
 PRESET_NET_CHANGE_DEFAULTS="1"
 PRESET_NET_ETHERNET_ENABLED="1"
-PRESET_NET_USE_STATIC="1"
-PRESET_NET_STATIC_IP="${BOARD_IP}"
-PRESET_NET_STATIC_MASK="${BOARD_MASK}"
-PRESET_NET_STATIC_GATEWAY="${BOARD_GATEWAY}"
-PRESET_NET_STATIC_DNS="${BOARD_DNS}"
 SET_LANG_BASED_ON_LOCATION="n"
 PRESET_LOCALE="${BOARD_LOCALE}"
 PRESET_TIMEZONE="${BOARD_TIMEZONE}"
@@ -95,6 +96,23 @@ PRESET_USER_PASSWORD="${BOARD_PASSWORD}"
 PRESET_DEFAULT_REALNAME="${BOARD_REALNAME}"
 PRESET_USER_SHELL="bash"
 EOF
+  if [[ "${WIFI_ENABLED}" == "1" ]]; then
+    cat >>"${first_run}" <<EOF
+PRESET_NET_WIFI_ENABLED="1"
+PRESET_NET_WIFI_SSID="${WIFI_SSID}"
+PRESET_NET_WIFI_KEY="${WIFI_KEY}"
+PRESET_NET_WIFI_COUNTRYCODE="${WIFI_COUNTRY_CODE}"
+PRESET_CONNECT_WIRELESS="n"
+EOF
+  else
+    cat >>"${first_run}" <<EOF
+PRESET_NET_USE_STATIC="1"
+PRESET_NET_STATIC_IP="${BOARD_IP}"
+PRESET_NET_STATIC_MASK="${BOARD_MASK}"
+PRESET_NET_STATIC_GATEWAY="${BOARD_GATEWAY}"
+PRESET_NET_STATIC_DNS="${BOARD_DNS}"
+EOF
+  fi
   printf '%s\n' "${first_run}"
 }
 
@@ -162,7 +180,11 @@ patch_image() {
 
 show_summary() {
   echo "prepared image: ${IMAGE_PATH}"
-  echo "board target: ${BOARD_USER}@${BOARD_IP}"
+  if [[ "${WIFI_ENABLED}" == "1" ]]; then
+    echo "board target: ${BOARD_USER} via Wi-Fi SSID ${WIFI_SSID}"
+  else
+    echo "board target: ${BOARD_USER}@${BOARD_IP}"
+  fi
   echo "pubkey: ${PUBKEY_PATH}"
   echo
   echo "first-boot settings:"
@@ -189,6 +211,17 @@ main() {
     echo "missing public key: ${PUBKEY_PATH}" >&2
     exit 1
   }
+
+  if [[ "${WIFI_ENABLED}" == "1" ]]; then
+    [[ -n "${WIFI_SSID}" ]] || {
+      echo "WIFI_ENABLED=1 requires WIFI_SSID" >&2
+      exit 1
+    }
+    [[ -n "${WIFI_COUNTRY_CODE}" ]] || {
+      echo "WIFI_ENABLED=1 requires WIFI_COUNTRY_CODE" >&2
+      exit 1
+    }
+  fi
 
   DEBUGFS_BIN="$(brew --prefix e2fsprogs)/sbin/debugfs"
   [[ -x "${DEBUGFS_BIN}" ]] || {

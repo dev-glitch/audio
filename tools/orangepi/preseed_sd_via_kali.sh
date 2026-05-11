@@ -7,6 +7,10 @@ VM_PASS="${VM_PASS:-kali}"
 TARGET_PI_IP="${TARGET_PI_IP:-192.168.77.2/24}"
 USB_PRODUCT_MATCH="${USB_PRODUCT_MATCH:-UDisk}"
 USB_SERIAL_MATCH="${USB_SERIAL_MATCH:-2310281741561763693727}"
+WIFI_ENABLED="${WIFI_ENABLED:-0}"
+WIFI_SSID="${WIFI_SSID:-}"
+WIFI_KEY="${WIFI_KEY:-}"
+WIFI_COUNTRY_CODE="${WIFI_COUNTRY_CODE:-}"
 GUEST_PRESEED_SCRIPT="/tmp/preseed-orangepi-direct-ethernet.sh"
 
 usage() {
@@ -15,17 +19,21 @@ Usage: $(basename "$0")
 
 Starts the Kali VirtualBox VM if needed, attaches the inserted microSD reader,
 mounts the flashed Orange Pi root filesystem inside the guest, writes a direct-
-Ethernet fallback netplan, and makes sure ssh.service is enabled for first boot.
+Ethernet fallback netplan, optionally writes a Wi-Fi netplan, and makes sure
+ssh.service is enabled for first boot.
 
 Defaults:
   vm name:      ${VM_NAME}
   vm user/pass: ${VM_USER}/${VM_PASS}
   board IP:     ${TARGET_PI_IP}
+  wifi:         ${WIFI_ENABLED}
 
 Expected flow:
   1. Insert the flashed Orange Pi microSD into the USB reader on this Mac.
   2. Run this script from the host.
   3. Remove the card from the reader and boot the Orange Pi headlessly.
+
+If WIFI_ENABLED=1, also set WIFI_SSID, WIFI_KEY, and WIFI_COUNTRY_CODE.
 EOF
 }
 
@@ -137,6 +145,10 @@ set -euo pipefail
 
 TARGET_PI_IP="$1"
 SUDO_PASS="$2"
+WIFI_ENABLED="$3"
+WIFI_SSID="$4"
+WIFI_KEY="$5"
+WIFI_COUNTRY_CODE="$6"
 MOUNT_ROOT="/mnt/orangepi-root"
 
 sudo_run() {
@@ -150,6 +162,10 @@ cleanup() {
 }
 
 trap cleanup EXIT
+
+yaml_escape() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
 
 disk="$(lsblk -pnro NAME,TYPE | awk '$2 == "disk" && $1 != "/dev/sda" {print $1; exit}')"
 if [[ -z "$disk" ]]; then
@@ -214,6 +230,28 @@ if [[ -e "$MOUNT_ROOT/lib/systemd/system/ssh.service" ]]; then
   sudo_run ln -sf /lib/systemd/system/ssh.service "$MOUNT_ROOT/etc/systemd/system/multi-user.target.wants/ssh.service"
 fi
 
+if [[ "$WIFI_ENABLED" == "1" ]]; then
+  wifi_ssid_escaped="$(yaml_escape "$WIFI_SSID")"
+  wifi_key_escaped="$(yaml_escape "$WIFI_KEY")"
+  wifi_country_escaped="$(yaml_escape "$WIFI_COUNTRY_CODE")"
+
+  cat <<NETPLAN | sudo_run tee "$MOUNT_ROOT/etc/netplan/70-wifi.yaml" >/dev/null
+network:
+  version: 2
+  renderer: networkd
+  wifis:
+    onboard-wifi:
+      match:
+        name: "wl*"
+      dhcp4: true
+      optional: true
+      regulatory-domain: "${wifi_country_escaped}"
+      access-points:
+        "${wifi_ssid_escaped}":
+          password: "${wifi_key_escaped}"
+NETPLAN
+fi
+
 echo "root partition: ${root_part}"
 if [[ -n "$iface" ]]; then
   echo "netplan interface: ${iface}"
@@ -222,6 +260,10 @@ else
 fi
 echo "written: $MOUNT_ROOT/etc/netplan/60-direct-ethernet.yaml"
 sed -n '1,40p' "$MOUNT_ROOT/etc/netplan/60-direct-ethernet.yaml"
+if [[ "$WIFI_ENABLED" == "1" ]]; then
+  echo "written: $MOUNT_ROOT/etc/netplan/70-wifi.yaml"
+  sed -n '1,40p' "$MOUNT_ROOT/etc/netplan/70-wifi.yaml"
+fi
 
 sudo_run sync
 EOF
@@ -237,7 +279,16 @@ EOF
 }
 
 run_preseed() {
-  guest_run "'$GUEST_PRESEED_SCRIPT' '$TARGET_PI_IP' '$VM_PASS'"
+  local cmd
+  printf -v cmd "%q " \
+    "$GUEST_PRESEED_SCRIPT" \
+    "$TARGET_PI_IP" \
+    "$VM_PASS" \
+    "$WIFI_ENABLED" \
+    "$WIFI_SSID" \
+    "$WIFI_KEY" \
+    "$WIFI_COUNTRY_CODE"
+  guest_run "$cmd"
 }
 
 detach_reader() {
@@ -256,6 +307,17 @@ main() {
   fi
 
   need VBoxManage
+
+  if [[ "${WIFI_ENABLED}" == "1" ]]; then
+    [[ -n "${WIFI_SSID}" ]] || {
+      echo "WIFI_ENABLED=1 requires WIFI_SSID" >&2
+      exit 1
+    }
+    [[ -n "${WIFI_COUNTRY_CODE}" ]] || {
+      echo "WIFI_ENABLED=1 requires WIFI_COUNTRY_CODE" >&2
+      exit 1
+    }
+  fi
 
   start_vm_if_needed
   attached_usb_uuid="$(attach_reader_if_needed || true)"

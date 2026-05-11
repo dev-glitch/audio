@@ -26,11 +26,13 @@ current board state, active warnings, and field-validation notes.
   - downloads the current Armbian Orange Pi 5 Pro vendor-minimal image
   - verifies that the bundled kernel enables `CONFIG_SND_USB_AUDIO=y`
   - injects first-boot networking, the `orangepi` user, and SSH keys offline
+  - set `WIFI_ENABLED=1 WIFI_SSID=... WIFI_KEY=... WIFI_COUNTRY_CODE=US` to make first boot join Wi-Fi instead of the static direct-link profile
 - `preseed_sd_via_kali.sh`
   - starts the Kali VirtualBox VM if needed
   - attaches the inserted microSD reader to the VM
   - mounts the Orange Pi root filesystem inside Kali
   - writes `/etc/netplan/60-direct-ethernet.yaml` for DHCP + `192.168.77.2/24`
+  - optionally writes `/etc/netplan/70-wifi.yaml` for onboard Wi-Fi when `WIFI_ENABLED=1`
   - enables `ssh.service` offline so first boot can stay headless
 - `setup_mac_direct_eth.sh`
   - auto-detects the active USB Ethernet adapter when possible
@@ -111,6 +113,28 @@ current board state, active warnings, and field-validation notes.
 11. Run the live UMA-16 command over SSH after the board is reachable at `192.168.77.2`.
 
 This workflow keeps the Mac on its normal Wi-Fi path and uses the USB Ethernet adapter only for the local `192.168.77.0/24` link.
+
+## Rescue Wi-Fi Bring-Up
+
+If the Orange Pi Ethernet port is unusable, prepare the image for first-boot Wi-Fi:
+
+```bash
+WIFI_ENABLED=1 \
+WIFI_SSID=OrangePi-Rescue \
+WIFI_KEY=REMOVED \
+WIFI_COUNTRY_CODE=US \
+./tools/orangepi/prepare_armbian_vendor_minimal_image.sh
+```
+
+This makes the board join a hotspot or router with matching credentials on first boot. If the board is already flashed and the Kali VM can see the inserted card, apply the same credentials in place:
+
+```bash
+WIFI_ENABLED=1 \
+WIFI_SSID=OrangePi-Rescue \
+WIFI_KEY=REMOVED \
+WIFI_COUNTRY_CODE=US \
+./tools/orangepi/preseed_sd_via_kali.sh
+```
 
 ## Known-Angle Roundtrip
 
@@ -209,7 +233,7 @@ The official Orange Pi Ubuntu `25.02` image boots and reaches the direct link, b
   - `--doa-smooth-alpha 0.70`
   - `--doa-hold-frames 2`
 - These base UMA settings are encoded in `run_uma16_runtime.sh` and `yamnet-orangepi.env`; the launcher now probes `yamnet-rust --help` and only passes the multi-source flags when the deployed binary actually supports them.
-- The current connected board is still running an older ARM `yamnet-rust` binary that does not accept `--multi-source`, so the service stays up but does not yet emit `/tmp/yamnet-orangepi-multi-source.jsonl`.
+- The 2026-04-23 connected board was rebuilt from this worktree and accepts `--multi-source`; `/tmp/yamnet-orangepi-multi-source.jsonl` is present on that deployed service.
 - Recognition diagnostics still write to `/tmp/yamnet-orangepi-recognition.csv` and DoA diagnostics to `/tmp/yamnet-orangepi-doa.csv` on the board.
 
 ## Current Constraint

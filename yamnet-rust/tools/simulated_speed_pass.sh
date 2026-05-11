@@ -7,13 +7,44 @@ repo_root="$(cd "${project_dir}/.." && pwd)"
 
 model="${MODEL:-${repo_root}/yamnet_with_embeddings.onnx}"
 hop_sec="${HOP_SEC:-0.48}"
-seconds="${SECONDS:-20}"
-seconds="${SPEED_PASS_SECONDS:-${seconds}}"
+seconds="${SPEED_PASS_SECONDS:-20}"
 batch_size="${BATCH_SIZE:-1}"
 warmup_frames="${WARMUP_FRAMES:-12}"
 ort_threads="${ORT_THREADS:-}"
 log_dir="${LOG_DIR:-/tmp/yamnet_speed_pass}"
 summary_dir="${SUMMARY_DIR:-${log_dir}}"
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0")
+
+Runs three synthetic speed_pass cases and writes logs plus summary JSON files.
+
+Environment overrides:
+  MODEL=${model}
+  HOP_SEC=${hop_sec}
+  SPEED_PASS_SECONDS=${seconds}
+  BATCH_SIZE=${batch_size}
+  WARMUP_FRAMES=${warmup_frames}
+  ORT_THREADS=${ORT_THREADS:-}
+  LOG_DIR=${log_dir}
+  SUMMARY_DIR=${summary_dir}
+EOF
+}
+
+case "${1:-}" in
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  "")
+    ;;
+  *)
+    echo "unknown argument: $1" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
 
 mkdir -p "${log_dir}"
 mkdir -p "${summary_dir}"
