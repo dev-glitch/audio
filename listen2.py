@@ -77,12 +77,14 @@ def audio_to_spectrogram(waveform, mel_filterbank, n_fft, hop_length, window):
     waveform_padded = np.pad(waveform, (pad_length, pad_length), mode='reflect')
     
     num_frames = PATCH_FRAMES
-    spectrogram = np.zeros((num_frames, n_fft // 2 + 1), dtype=np.float32)
     
-    for i in range(num_frames):
-        start = i * hop_length
-        frame = waveform_padded[start:start + n_fft] * window
-        spectrogram[i] = np.abs(np.fft.rfft(frame))
+    itemsize = waveform_padded.itemsize
+    strides = (hop_length * itemsize, itemsize)
+    shape = (num_frames, n_fft)
+
+    frames = np.lib.stride_tricks.as_strided(waveform_padded, shape=shape, strides=strides)
+    windowed_frames = frames * window
+    spectrogram = np.abs(np.fft.rfft(windowed_frames, axis=1)).astype(np.float32)
     
     # Apply mel filterbank and log
     mel_spec = np.dot(spectrogram, mel_filterbank.T)
