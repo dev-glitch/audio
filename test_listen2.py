@@ -40,5 +40,40 @@ class TestMelConversion(unittest.TestCase):
         calculated_hz = listen2.mel_to_hz(mel)
         self.assertAlmostEqual(calculated_hz, hz, places=5)
 
+import tempfile
+import os
+import csv
+from unittest.mock import patch
+
+class TestLoadClassNames(unittest.TestCase):
+    def test_load_valid_file(self):
+        with tempfile.NamedTemporaryFile(mode='w', delete=False, newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['index', 'mid', 'display_name'])
+            writer.writerow(['0', '/m/09x0r', 'Speech'])
+            writer.writerow(['418', '/m/04qvw', 'Scream'])
+            temp_path = f.name
+
+        try:
+            class_names = listen2.load_class_names(temp_path)
+            self.assertEqual(class_names, {0: 'Speech', 418: 'Scream'})
+        finally:
+            os.remove(temp_path)
+
+    def test_load_missing_file(self):
+        class_names = listen2.load_class_names('non_existent_file.csv')
+        self.assertEqual(class_names, {})
+
+    def test_load_malformed_file(self):
+        with tempfile.NamedTemporaryFile(mode='w', delete=False) as f:
+            f.write("not a csv\njust some random text\n")
+            temp_path = f.name
+
+        try:
+            class_names = listen2.load_class_names(temp_path)
+            self.assertEqual(class_names, {})
+        finally:
+            os.remove(temp_path)
+
 if __name__ == '__main__':
     unittest.main()
