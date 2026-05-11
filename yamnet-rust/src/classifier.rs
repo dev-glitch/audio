@@ -138,3 +138,59 @@ impl Ord for TopKMinItem {
             .then_with(|| other.idx.cmp(&self.idx))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_get_top_k_basic() {
+        let classifier = Classifier { class_names: vec![] };
+        let predictions = vec![0.1, 0.5, 0.2, 0.9, 0.4];
+        let top_2 = classifier.get_top_k(&predictions, 2);
+        assert_eq!(top_2, vec![(3, 0.9), (1, 0.5)]);
+    }
+
+    #[test]
+    fn test_get_top_k_empty() {
+        let classifier = Classifier { class_names: vec![] };
+        let predictions: Vec<f32> = vec![];
+        let top_3 = classifier.get_top_k(&predictions, 3);
+        assert_eq!(top_3, vec![]);
+    }
+
+    #[test]
+    fn test_get_top_k_zero() {
+        let classifier = Classifier { class_names: vec![] };
+        let predictions = vec![0.1, 0.5, 0.2, 0.9, 0.4];
+        let top_0 = classifier.get_top_k(&predictions, 0);
+        assert_eq!(top_0, vec![]);
+    }
+
+    #[test]
+    fn test_get_top_k_greater_than_len() {
+        let classifier = Classifier { class_names: vec![] };
+        let predictions = vec![0.5, 0.2];
+        let top_5 = classifier.get_top_k(&predictions, 5);
+        assert_eq!(top_5, vec![(0, 0.5), (1, 0.2)]);
+    }
+
+    #[test]
+    fn test_get_top_k_non_finite() {
+        let classifier = Classifier { class_names: vec![] };
+        let predictions = vec![0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.2];
+        let top_3 = classifier.get_top_k(&predictions, 3);
+        // The implementation skips all non-finite values.
+        assert_eq!(top_3, vec![(0, 0.5), (4, 0.2)]);
+    }
+
+    #[test]
+    fn test_get_top_k_equal_scores() {
+        let classifier = Classifier { class_names: vec![] };
+        let predictions = vec![0.5, 0.5, 0.5];
+        let top_2 = classifier.get_top_k(&predictions, 2);
+        assert_eq!(top_2.len(), 2);
+        assert_eq!(top_2[0].1, 0.5);
+        assert_eq!(top_2[1].1, 0.5);
+    }
+}
