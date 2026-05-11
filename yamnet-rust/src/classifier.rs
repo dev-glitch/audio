@@ -332,3 +332,80 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get_dummy_classifier() -> Classifier {
+        Classifier {
+            class_names: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_get_top_k_normal() {
+        let classifier = get_dummy_classifier();
+        let predictions = vec![0.1, 0.5, 0.2, 0.9, 0.4];
+        let top_k = classifier.get_top_k(&predictions, 3);
+
+        assert_eq!(top_k.len(), 3);
+        assert_eq!(top_k[0], (3, 0.9));
+        assert_eq!(top_k[1], (1, 0.5));
+        assert_eq!(top_k[2], (4, 0.4));
+    }
+
+    #[test]
+    fn test_get_top_k_more_than_available() {
+        let classifier = get_dummy_classifier();
+        let predictions = vec![0.1, 0.8];
+        let top_k = classifier.get_top_k(&predictions, 5);
+
+        assert_eq!(top_k.len(), 2);
+        assert_eq!(top_k[0], (1, 0.8));
+        assert_eq!(top_k[1], (0, 0.1));
+    }
+
+    #[test]
+    fn test_get_top_k_zero() {
+        let classifier = get_dummy_classifier();
+        let predictions = vec![0.1, 0.5, 0.2];
+        let top_k = classifier.get_top_k(&predictions, 0);
+
+        assert_eq!(top_k.len(), 0);
+    }
+
+    #[test]
+    fn test_get_top_k_empty_predictions() {
+        let classifier = get_dummy_classifier();
+        let predictions: Vec<f32> = vec![];
+        let top_k = classifier.get_top_k(&predictions, 3);
+
+        assert_eq!(top_k.len(), 0);
+    }
+
+    #[test]
+    fn test_get_top_k_non_finite() {
+        let classifier = get_dummy_classifier();
+        let predictions = vec![0.1, f32::NAN, 0.5, f32::INFINITY, 0.2, f32::NEG_INFINITY];
+        let top_k = classifier.get_top_k(&predictions, 3);
+
+        assert_eq!(top_k.len(), 3);
+        assert_eq!(top_k[0], (2, 0.5));
+        assert_eq!(top_k[1], (4, 0.2));
+        assert_eq!(top_k[2], (0, 0.1));
+    }
+
+    #[test]
+    fn test_get_top_k_equal_scores() {
+        let classifier = get_dummy_classifier();
+        let predictions = vec![0.5, 0.5, 0.5];
+        let top_k = classifier.get_top_k(&predictions, 2);
+
+        assert_eq!(top_k.len(), 2);
+        assert_eq!(top_k[0].1, 0.5);
+        assert_eq!(top_k[1].1, 0.5);
+        // It could be either indices, but given how the sorting behaves...
+        // Let's just check the length and values to avoid strict index matching since we're using a BinaryHeap
+    }
+}
