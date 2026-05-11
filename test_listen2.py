@@ -40,5 +40,19 @@ class TestMelConversion(unittest.TestCase):
         calculated_hz = listen2.mel_to_hz(mel)
         self.assertAlmostEqual(calculated_hz, hz, places=5)
 
+    def test_mel_to_hz_known_values(self):
+        # Specific point checks
+        # For mel=2595.0, 10^(2595/2595) = 10^1 = 10.
+        # hz = 700.0 * (10 - 1) = 700.0 * 9 = 6300.0
+        self.assertAlmostEqual(listen2.mel_to_hz(2595.0), 6300.0, places=5)
+
+        # For mel=-2595.0, 10^(-2595/2595) = 10^-1 = 0.1
+        # hz = 700.0 * (0.1 - 1) = 700.0 * (-0.9) = -630.0
+        self.assertAlmostEqual(listen2.mel_to_hz(-2595.0), -630.0, places=5)
+
+    def test_mel_to_hz_invalid_input(self):
+        with self.assertRaises(TypeError):
+            listen2.mel_to_hz("not a number")
+
 if __name__ == '__main__':
     unittest.main()
