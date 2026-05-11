@@ -187,14 +187,6 @@ def discover_model_outputs(sess: ort.InferenceSession) -> Tuple[str, str, int]:
     return in_name, score_name, score_dim
 
 
-def extract_feature(
-    sess: ort.InferenceSession, in_name: str, out_name: str, mel: np.ndarray
-) -> np.ndarray:
-    inp = mel[np.newaxis, :, :].astype(np.float32)
-    out = sess.run([out_name], {in_name: inp})[0]
-    return out[0].astype(np.float32)
-
-
 def extract_features_batch(
     sess: ort.InferenceSession, in_name: str, out_name: str, mels: np.ndarray
 ) -> np.ndarray:
