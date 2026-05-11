@@ -17,6 +17,13 @@ class TestMelConversion(unittest.TestCase):
     def test_hz_to_mel_zero(self):
         self.assertEqual(listen2.hz_to_mel(0.0), 0.0)
 
+    def test_hz_to_mel_known_values(self):
+        # Expected values calculated using the standard formula:
+        # mel = 2595.0 * log10(1.0 + hz / 700.0)
+        self.assertAlmostEqual(listen2.hz_to_mel(700.0), 781.17, places=2)
+        self.assertAlmostEqual(listen2.hz_to_mel(1000.0), 999.99, places=2)
+        self.assertAlmostEqual(listen2.hz_to_mel(7500.0), 2773.32, places=2)
+
     def test_mel_to_hz_zero(self):
         self.assertEqual(listen2.mel_to_hz(0.0), 0.0)
 
