@@ -117,6 +117,8 @@ fn room_profile_defaults(profile: DoaRoomProfileArg) -> (SpatialDoaConfig, DoaTr
                 pair_inlier_threshold_samples: 0.90,
                 band_voting_enabled: true,
                 band_count: 3,
+                beam_scan_enabled: false,
+                beam_scan_step_deg: 5.0,
             },
             DoaTrackerConfig {
                 jump_guard_deg: 55.0,
@@ -135,6 +137,8 @@ fn room_profile_defaults(profile: DoaRoomProfileArg) -> (SpatialDoaConfig, DoaTr
                 pair_inlier_threshold_samples: 1.60,
                 band_voting_enabled: true,
                 band_count: 3,
+                beam_scan_enabled: false,
+                beam_scan_step_deg: 5.0,
             },
             DoaTrackerConfig {
                 jump_guard_deg: 100.0,
@@ -248,6 +252,8 @@ pub(crate) fn resolve_spatial_doa_config(
     pair_inlier_threshold_samples: Option<f32>,
     band_voting: Option<ToggleArg>,
     band_count: Option<usize>,
+    beam_scan: Option<ToggleArg>,
+    beam_scan_step_deg: Option<f32>,
 ) -> SpatialDoaConfig {
     let (mut spatial, _) = room_profile_defaults(profile);
     if let Some(mode) = lag_mode {
@@ -273,6 +279,12 @@ pub(crate) fn resolve_spatial_doa_config(
     }
     if let Some(value) = band_count {
         spatial.band_count = value;
+    }
+    if let Some(value) = beam_scan {
+        spatial.beam_scan_enabled = matches!(value, ToggleArg::On);
+    }
+    if let Some(value) = beam_scan_step_deg {
+        spatial.beam_scan_step_deg = value;
     }
     spatial
 }
@@ -445,7 +457,7 @@ mod tests {
     };
     use crate::cli::{
         AudioProfileArg, CustomHeadThresholdSourceArg, DetectionProfileArg, DoaLagModeArg,
-        DoaRoomProfileArg,
+        DoaRoomProfileArg, ToggleArg,
     };
     use yamnet_rust::spatial::TdoaLagMode;
 
@@ -592,6 +604,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
         );
         let tracker = resolve_doa_tracker_config(DoaRoomProfileArg::Small, None, None, None);
         assert_eq!(spatial.lag_mode, TdoaLagMode::GccPhat);
@@ -613,6 +627,8 @@ mod tests {
             Some(2.2),
             None,
             None,
+            Some(ToggleArg::On),
+            Some(4.0),
         );
         let tracker =
             resolve_doa_tracker_config(DoaRoomProfileArg::Small, Some(88.0), Some(4), Some(1.5));
@@ -621,6 +637,8 @@ mod tests {
         assert_eq!(spatial.gcc_phat_max_hz, 4567.0);
         assert_eq!(spatial.robust_err_scale_samples, 1.4);
         assert_eq!(spatial.pair_inlier_threshold_samples, 2.2);
+        assert!(spatial.beam_scan_enabled);
+        assert_eq!(spatial.beam_scan_step_deg, 4.0);
         assert_eq!(tracker.jump_guard_deg, 88.0);
         assert_eq!(tracker.jump_confirm_frames, 4);
         assert_eq!(tracker.onset_rms_ratio, 1.5);

@@ -316,6 +316,16 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) doa_band_count: Option<usize>,
 
+    /// Enable an opt-in delay-and-sum angular power scan to refine weak TDOA estimates.
+    ///
+    /// This is off by default and should be treated as an A/B diagnostic until validated on UMA-16 hardware.
+    #[arg(long, value_enum)]
+    pub(crate) doa_beam_scan: Option<ToggleArg>,
+
+    /// Angular step in degrees for --doa-beam-scan.
+    #[arg(long)]
+    pub(crate) doa_beam_scan_step_deg: Option<f32>,
+
     /// Lower band edge for GCC-PHAT lag estimation in Hz.
     #[arg(long)]
     pub(crate) doa_gcc_min_hz: Option<f32>,

@@ -49,7 +49,7 @@ Bootstraps an Orange Pi 5 Pro over SSH:
   3. installs build dependencies and Rust
   4. rsyncs this repo to the board
   5. builds yamnet-rust on-device
-  6. writes a DHCP + 192.168.77.2 fallback netplan on the board
+  6. writes a static 192.168.77.2 fallback netplan on the board
   7. validates inspect-model, speed_pass, and input-device listing
   8. optionally starts the live UMA-16 runtime command
 
@@ -238,11 +238,10 @@ network:
   renderer: networkd
   ethernets:
     ${iface}:
-      dhcp4: true
-      addresses:
-        - 192.168.77.2/24
+      addresses: [192.168.77.2/24]
       optional: true
 EOF
+sudo systemctl enable systemd-networkd.service systemd-resolved.service >/dev/null 2>&1 || true
 sudo netplan apply'
 
 echo "validating runtime"

@@ -182,6 +182,14 @@ pub(crate) fn validate_cli_args(args: &Args) -> anyhow::Result<()> {
             anyhow::bail!("--doa-band-count must be >= 1");
         }
     }
+    if let Some(value) = args.doa_beam_scan_step_deg {
+        if !value.is_finite() || value <= 0.0 {
+            anyhow::bail!(
+                "--doa-beam-scan-step-deg must be finite and > 0.0, got {}",
+                value
+            );
+        }
+    }
     if let Some(value) = args.doa_jump_guard_deg {
         if !value.is_finite() || value <= 0.0 {
             anyhow::bail!(

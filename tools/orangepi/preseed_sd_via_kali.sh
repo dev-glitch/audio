@@ -167,6 +167,270 @@ yaml_escape() {
   printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
+install_recovery_logging_files() {
+  sudo_run mkdir -p \
+    "$MOUNT_ROOT/etc/systemd/system/multi-user.target.wants" \
+    "$MOUNT_ROOT/etc/systemd/system" \
+    "$MOUNT_ROOT/usr/local/sbin" \
+    "$MOUNT_ROOT/var/lib/orangepi-recovery"
+
+  cat <<'USBPROBE' | sudo_run tee "$MOUNT_ROOT/usr/local/sbin/usb-ethernet-probe.sh" >/dev/null
+#!/bin/sh
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+logdir=/var/lib/orangepi-recovery
+persist_log="$logdir/usb-ethernet-boot.log"
+compat_log=/tmp/usb-ethernet-boot.log
+
+mkdir -p "$logdir" 2>/dev/null || true
+ln -sf "$persist_log" "$compat_log" 2>/dev/null || true
+exec >>"$persist_log" 2>&1
+
+log_section() {
+  echo
+  echo "== $1 =="
+}
+
+log_run() {
+  echo "+ $*"
+  "$@"
+}
+
+echo "=== $(date -Is) stage=usb-ethernet-probe pid=$$ ==="
+log_section "system"
+log_run uname -a || true
+log_run cat /proc/cmdline || true
+log_section "boot services"
+log_run systemctl --failed --no-pager || true
+log_section "usb"
+log_run lsusb || true
+log_section "links-before-modprobe"
+log_run ip -brief link || true
+log_run ip -brief addr || true
+log_run ip route || true
+log_section "kernel-tail"
+dmesg 2>/dev/null | tail -n 200 || true
+
+for mod in r8152 ax88179_178a asix cdc_ether lan78xx smsc95xx; do
+  echo "modprobe $mod"
+  /sbin/modprobe "$mod" 2>/dev/null || /usr/sbin/modprobe "$mod" 2>/dev/null || true
+done
+
+log_section "links-after-modprobe"
+log_run ip -brief link || true
+log_run ip -brief addr || true
+
+for devpath in /sys/class/net/*; do
+  [ -e "$devpath" ] || continue
+  dev=${devpath##*/}
+  case "$dev" in
+    lo|br*|docker*|veth*|virbr*|wlan*|wl*) continue ;;
+  esac
+  driver="unknown"
+  carrier="unknown"
+  operstate="unknown"
+  if [ -e "$devpath/device/driver/module" ]; then
+    driver=$(basename "$(readlink -f "$devpath/device/driver/module" 2>/dev/null || true)" 2>/dev/null || true)
+  fi
+  [ -r "$devpath/carrier" ] && carrier=$(cat "$devpath/carrier" 2>/dev/null || true)
+  [ -r "$devpath/operstate" ] && operstate=$(cat "$devpath/operstate" 2>/dev/null || true)
+  echo "iface=$dev driver=$driver carrier=$carrier operstate=$operstate"
+done
+
+echo "boot probe complete"
+USBPROBE
+  sudo_run chmod 0755 "$MOUNT_ROOT/usr/local/sbin/usb-ethernet-probe.sh"
+
+  cat <<'USBPROBE_SERVICE' | sudo_run tee "$MOUNT_ROOT/etc/systemd/system/usb-ethernet-probe.service" >/dev/null
+[Unit]
+Description=Log USB Ethernet boot probe
+DefaultDependencies=no
+After=systemd-modules-load.service systemd-udev-settle.service local-fs.target
+Before=network-pre.target systemd-networkd.service ssh.service
+Wants=systemd-modules-load.service systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/usb-ethernet-probe.sh
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target
+USBPROBE_SERVICE
+  sudo_run ln -sf /etc/systemd/system/usb-ethernet-probe.service "$MOUNT_ROOT/etc/systemd/system/multi-user.target.wants/usb-ethernet-probe.service"
+
+  cat <<'RECOVER' | sudo_run tee "$MOUNT_ROOT/usr/local/sbin/direct-link-recover.sh" >/dev/null
+#!/bin/sh
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+logdir=/var/lib/orangepi-recovery
+persist_log="$logdir/direct-link-recover.log"
+compat_log=/tmp/direct-link-recover.log
+
+mkdir -p "$logdir" 2>/dev/null || true
+ln -sf "$persist_log" "$compat_log" 2>/dev/null || true
+exec >>"$persist_log" 2>&1
+
+log_section() {
+  echo
+  echo "== $1 =="
+}
+
+log_run() {
+  echo "+ $*"
+  "$@"
+}
+
+describe_iface() {
+  dev="$1"
+  devpath="/sys/class/net/$dev"
+  driver="unknown"
+  carrier="unknown"
+  operstate="unknown"
+  addr="unknown"
+  if [ -e "$devpath/device/driver/module" ]; then
+    driver=$(basename "$(readlink -f "$devpath/device/driver/module" 2>/dev/null || true)" 2>/dev/null || true)
+  fi
+  [ -r "$devpath/carrier" ] && carrier=$(cat "$devpath/carrier" 2>/dev/null || true)
+  [ -r "$devpath/operstate" ] && operstate=$(cat "$devpath/operstate" 2>/dev/null || true)
+  addr=$(ip -brief addr show "$dev" 2>/dev/null || true)
+  echo "candidate iface=$dev driver=$driver carrier=$carrier operstate=$operstate addr=${addr:-unknown}"
+}
+
+echo "=== $(date -Is) stage=direct-link-recover pid=$$ ==="
+log_section "system"
+log_run uname -a || true
+log_run cat /proc/cmdline || true
+log_section "boot services"
+log_run systemctl --failed --no-pager || true
+log_section "links-before-modprobe"
+log_run ip -brief link || true
+log_run ip -brief addr || true
+log_run ip route || true
+
+for mod in r8152 ax88179_178a asix cdc_ether lan78xx smsc95xx; do
+  echo "modprobe $mod"
+  /sbin/modprobe "$mod" 2>/dev/null || /usr/sbin/modprobe "$mod" 2>/dev/null || true
+done
+
+choose_iface() {
+  for devpath in /sys/class/net/*; do
+    dev=${devpath##*/}
+    case "$dev" in
+      lo|br*|docker*|veth*|virbr*|wlan*|wl*) continue ;;
+    esac
+    [ -e "$devpath" ] || continue
+    if [ -e "$devpath/device/driver/module" ]; then
+      mod=$(basename "$(readlink -f "$devpath/device/driver/module" 2>/dev/null || true)" 2>/dev/null || true)
+      case "$mod" in
+        r8152|ax88179_178a|asix|cdc_ether|lan78xx|smsc95xx)
+          echo "$dev"
+          return 0
+          ;;
+      esac
+    fi
+  done
+  for devpath in /sys/class/net/*; do
+    dev=${devpath##*/}
+    case "$dev" in
+      lo|br*|docker*|veth*|virbr*|wlan*|wl*) continue ;;
+    esac
+    [ -e "$devpath" ] || continue
+    echo "$dev"
+    return 0
+  done
+  return 1
+}
+
+for attempt in $(seq 1 30); do
+  ifdev=$(choose_iface || true)
+  echo "attempt=$attempt iface=${ifdev:-none}"
+  for devpath in /sys/class/net/*; do
+    [ -e "$devpath" ] || continue
+    dev=${devpath##*/}
+    case "$dev" in
+      lo|br*|docker*|veth*|virbr*|wlan*|wl*) continue ;;
+    esac
+    describe_iface "$dev" || true
+  done
+  if [ -n "${ifdev:-}" ]; then
+    ip link set "$ifdev" up 2>/dev/null || true
+    ip addr flush dev "$ifdev" 2>/dev/null || true
+    ip addr add 192.168.77.2/24 dev "$ifdev" 2>/dev/null || true
+    echo "configured $ifdev for 192.168.77.2/24"
+    log_run ip -brief addr show "$ifdev" || true
+    log_run ip route || true
+    exit 0
+  fi
+  sleep 2
+done
+
+echo "no ethernet interface found"
+exit 1
+RECOVER
+  sudo_run chmod 0755 "$MOUNT_ROOT/usr/local/sbin/direct-link-recover.sh"
+
+  cat <<'RECOVER_SERVICE' | sudo_run tee "$MOUNT_ROOT/etc/systemd/system/direct-link-recover.service" >/dev/null
+[Unit]
+Description=Force direct-link IP on any Ethernet interface
+DefaultDependencies=no
+After=local-fs.target systemd-modules-load.service systemd-udev-settle.service usb-ethernet-probe.service
+Before=ssh.service
+Wants=usb-ethernet-probe.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/direct-link-recover.sh
+StandardOutput=journal+console
+StandardError=journal+console
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+RECOVER_SERVICE
+  sudo_run ln -sf /etc/systemd/system/direct-link-recover.service "$MOUNT_ROOT/etc/systemd/system/multi-user.target.wants/direct-link-recover.service"
+
+  sudo_run mkdir -p "$MOUNT_ROOT/etc/systemd/system-generators"
+  cat <<'RECOVERYGEN' | sudo_run tee "$MOUNT_ROOT/etc/systemd/system-generators/99-orangepi-recovery-generator" >/dev/null
+#!/bin/sh
+set -eu
+
+logdir=/var/lib/orangepi-recovery
+log="$logdir/systemd-generator.log"
+mkdir -p "$logdir" 2>/dev/null || true
+exec >>"$log" 2>&1
+
+echo "=== $(date -Is) stage=orangepi-recovery-generator pid=$$ args=$* ==="
+
+link_service() {
+  outdir="$1"
+  service_name="$2"
+  target="/etc/systemd/system/${service_name}"
+  wants_dir="$outdir/multi-user.target.wants"
+  mkdir -p "$wants_dir"
+  ln -sf "$target" "$wants_dir/$service_name"
+  echo "linked $service_name into $wants_dir"
+}
+
+for outdir in "$@"; do
+  case "$outdir" in
+    "")
+      continue
+      ;;
+  esac
+  [ -d "$outdir" ] || continue
+  link_service "$outdir" usb-ethernet-probe.service
+  link_service "$outdir" direct-link-recover.service
+done
+
+echo "generator complete"
+RECOVERYGEN
+  sudo_run chmod 0755 "$MOUNT_ROOT/etc/systemd/system-generators/99-orangepi-recovery-generator"
+}
+
 disk="$(lsblk -pnro NAME,TYPE | awk '$2 == "disk" && $1 != "/dev/sda" {print $1; exit}')"
 if [[ -z "$disk" ]]; then
   echo "no removable Orange Pi card found in the guest" >&2
@@ -215,12 +479,25 @@ network:
   version: 2
   renderer: networkd
   ethernets:
-    direct-link:
+    direct-link-e:
       match:
         name: "e*"
-      dhcp4: true
-      addresses:
-        - ${TARGET_PI_IP}
+      addresses: [${TARGET_PI_IP}]
+      optional: true
+    direct-link-eth:
+      match:
+        name: "eth*"
+      addresses: [${TARGET_PI_IP}]
+      optional: true
+    direct-link-lan:
+      match:
+        name: "lan[0-9]*"
+      addresses: [${TARGET_PI_IP}]
+      optional: true
+    direct-link-wan:
+      match:
+        name: "wan[0-9]*"
+      addresses: [${TARGET_PI_IP}]
       optional: true
 NETPLAN
 fi
@@ -229,6 +506,18 @@ if [[ -e "$MOUNT_ROOT/lib/systemd/system/ssh.service" ]]; then
   sudo_run mkdir -p "$MOUNT_ROOT/etc/systemd/system/multi-user.target.wants"
   sudo_run ln -sf /lib/systemd/system/ssh.service "$MOUNT_ROOT/etc/systemd/system/multi-user.target.wants/ssh.service"
 fi
+
+if [[ -e "$MOUNT_ROOT/lib/systemd/system/systemd-networkd.service" ]]; then
+  sudo_run mkdir -p "$MOUNT_ROOT/etc/systemd/system/multi-user.target.wants"
+  sudo_run ln -sf /lib/systemd/system/systemd-networkd.service "$MOUNT_ROOT/etc/systemd/system/multi-user.target.wants/systemd-networkd.service"
+fi
+
+if [[ -e "$MOUNT_ROOT/lib/systemd/system/systemd-resolved.service" ]]; then
+  sudo_run mkdir -p "$MOUNT_ROOT/etc/systemd/system/multi-user.target.wants"
+  sudo_run ln -sf /lib/systemd/system/systemd-resolved.service "$MOUNT_ROOT/etc/systemd/system/multi-user.target.wants/systemd-resolved.service"
+fi
+
+install_recovery_logging_files
 
 if [[ "$WIFI_ENABLED" == "1" ]]; then
   wifi_ssid_escaped="$(yaml_escape "$WIFI_SSID")"
@@ -260,6 +549,10 @@ else
 fi
 echo "written: $MOUNT_ROOT/etc/netplan/60-direct-ethernet.yaml"
 sed -n '1,40p' "$MOUNT_ROOT/etc/netplan/60-direct-ethernet.yaml"
+echo "written: $MOUNT_ROOT/usr/local/sbin/usb-ethernet-probe.sh"
+sed -n '1,120p' "$MOUNT_ROOT/usr/local/sbin/usb-ethernet-probe.sh"
+echo "written: $MOUNT_ROOT/usr/local/sbin/direct-link-recover.sh"
+sed -n '1,160p' "$MOUNT_ROOT/usr/local/sbin/direct-link-recover.sh"
 if [[ "$WIFI_ENABLED" == "1" ]]; then
   echo "written: $MOUNT_ROOT/etc/netplan/70-wifi.yaml"
   sed -n '1,40p' "$MOUNT_ROOT/etc/netplan/70-wifi.yaml"

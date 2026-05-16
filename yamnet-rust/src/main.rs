@@ -395,6 +395,8 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         args.doa_inlier_threshold_samples,
         args.doa_band_voting,
         args.doa_band_count,
+        args.doa_beam_scan,
+        args.doa_beam_scan_step_deg,
     );
     let doa_tracker_config = resolve_doa_tracker_config(
         args.doa_room_profile,
@@ -507,7 +509,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
             );
         }
         println!(
-            "DoA backend: {} | gcc_band={:.0}-{:.0}Hz | inlier_thr={:.2} samples | robust_scale={:.2} | band_voting={}x",
+            "DoA backend: {} | gcc_band={:.0}-{:.0}Hz | inlier_thr={:.2} samples | robust_scale={:.2} | band_voting={}x | beam_scan={} step={:.1}deg",
             resolved_doa_lag_mode.cli_name(),
             spatial_doa_config.gcc_phat_min_hz,
             spatial_doa_config.gcc_phat_max_hz,
@@ -517,7 +519,13 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                 spatial_doa_config.band_count
             } else {
                 1
-            }
+            },
+            if spatial_doa_config.beam_scan_enabled {
+                "on"
+            } else {
+                "off"
+            },
+            spatial_doa_config.beam_scan_step_deg
         );
         SpatialFilterScaffold::from_preset_with_doa_config(
             args.num_beams,
@@ -731,7 +739,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     }
 
     println!(
-        "Startup summary: backend={} profile={:?} device='{}' capture={}ch@{}Hz spatial(requested/resolved)={}/{} strict_startup={} input_gain={:.2} queue_cap={} pool_cap={} fallback_threshold={} beam_fusion={:?} beam_batch={:?} pipeline={} detection_profile={} audio_profile={} hop_sec={:.2} smooth_window={} idle_hop_multiplier={} custom_head_threshold_source={:?} custom_head_calibration={:?} doa_sector={} doa_room_profile={} doa_lag_mode={} doa_min_rms={:.4} doa_min_confidence={:.2e} doa_hold_frames={} doa_min_pairs={} sim_fft_delay_ms={:.2} sim_inference_delay_ms={:.2}",
+        "Startup summary: backend={} profile={:?} device='{}' capture={}ch@{}Hz spatial(requested/resolved)={}/{} strict_startup={} input_gain={:.2} queue_cap={} pool_cap={} fallback_threshold={} beam_fusion={:?} beam_batch={:?} pipeline={} detection_profile={} audio_profile={} hop_sec={:.2} smooth_window={} idle_hop_multiplier={} custom_head_threshold_source={:?} custom_head_calibration={:?} doa_sector={} doa_room_profile={} doa_lag_mode={} doa_beam_scan={} doa_min_rms={:.4} doa_min_confidence={:.2e} doa_hold_frames={} doa_min_pairs={} sim_fft_delay_ms={:.2} sim_inference_delay_ms={:.2}",
         model.backend_name(),
         runtime_profile,
         device_name,
@@ -757,6 +765,11 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         resolved_doa_sector.cli_name(),
         args.doa_room_profile.cli_name(),
         resolved_doa_lag_mode.cli_name(),
+        if spatial_doa_config.beam_scan_enabled {
+            "on"
+        } else {
+            "off"
+        },
         doa_min_rms,
         args.doa_min_confidence,
         args.doa_hold_frames,

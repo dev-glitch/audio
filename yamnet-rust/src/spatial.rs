@@ -15,6 +15,10 @@ const DOA_TRACK_HOLD_MAX_MISSES: u8 = 1;
 const DOA_TRACK_STABILITY_BONUS: f32 = 0.05;
 const SECONDARY_CANDIDATE_REL_CONFIDENCE_FLOOR: f32 = 0.15;
 const SECONDARY_CANDIDATE_ABS_CONFIDENCE_FLOOR: f32 = 0.00005;
+const DOA_BEAM_SCAN_STEP_DEG: f32 = 5.0;
+const DOA_BEAM_SCAN_MIN_CONFIDENCE: f32 = 0.08;
+const DOA_BEAM_SCAN_AGREE_DEG: f32 = 28.0;
+const DOA_BEAM_SCAN_REPLACE_CONFIDENCE: f32 = 0.18;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TdoaLagMode {
@@ -31,6 +35,8 @@ pub struct SpatialDoaConfig {
     pub pair_inlier_threshold_samples: f32,
     pub band_voting_enabled: bool,
     pub band_count: usize,
+    pub beam_scan_enabled: bool,
+    pub beam_scan_step_deg: f32,
 }
 
 impl Default for SpatialDoaConfig {
@@ -43,6 +49,8 @@ impl Default for SpatialDoaConfig {
             pair_inlier_threshold_samples: TDOA_INLIER_ERR_SAMPLES,
             band_voting_enabled: true,
             band_count: 3,
+            beam_scan_enabled: false,
+            beam_scan_step_deg: DOA_BEAM_SCAN_STEP_DEG,
         }
     }
 }
@@ -82,6 +90,12 @@ impl SpatialDoaConfig {
             },
             band_voting_enabled: self.band_voting_enabled,
             band_count: self.band_count.clamp(1, 4),
+            beam_scan_enabled: self.beam_scan_enabled,
+            beam_scan_step_deg: if self.beam_scan_step_deg.is_finite() {
+                self.beam_scan_step_deg.clamp(1.0, 30.0)
+            } else {
+                DOA_BEAM_SCAN_STEP_DEG
+            },
         }
     }
 }
@@ -447,6 +461,19 @@ impl SpatialFilterScaffold {
             &self.pair_lags,
             &mut self.gcc_phat,
         );
+        if self.doa_config.beam_scan_enabled {
+            let scan = estimate_doa_from_beam_scan(
+                self.sample_rate,
+                self.sound_speed_mps,
+                self.doa_sector,
+                &self.mic_positions,
+                channels,
+                used_channels,
+                frame_len,
+                self.doa_config.beam_scan_step_deg,
+            );
+            refine_estimate_with_beam_scan(&mut primary_doa, scan);
+        }
         if primary_doa.valid_pairs > 0 && !primary_doa.candidates.is_empty() {
             primary_doa.candidates =
                 stabilize_estimate_candidates(&primary_doa.candidates, &mut self.candidate_tracks);
@@ -1230,6 +1257,14 @@ struct RefinedDoaCandidate {
     valid_pairs: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BeamScanCandidate {
+    angle_deg: f32,
+    confidence: f32,
+    power: f32,
+    second_power: f32,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn refine_doa_candidate(
     sample_rate: u32,
@@ -1384,6 +1419,142 @@ fn build_ranked_doa_candidates(
     }
 
     candidates
+}
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_doa_from_beam_scan(
+    sample_rate: u32,
+    sound_speed_mps: f32,
+    doa_sector: DoaSector,
+    mic_positions: &[MicPosition],
+    channels: &[&[f32]],
+    used_channels: usize,
+    frame_len: usize,
+    step_deg: f32,
+) -> Option<BeamScanCandidate> {
+    if used_channels < 2 || frame_len == 0 || mic_positions.len() < used_channels {
+        return None;
+    }
+
+    let grid = build_angle_grid_deg_for_sector(step_deg.clamp(1.0, 30.0), doa_sector);
+    if grid.is_empty() {
+        return None;
+    }
+
+    let fs = sample_rate.max(1) as f32;
+    let mut delays = vec![0.0f32; used_channels];
+    let mut best = BeamScanCandidate {
+        angle_deg: 0.0,
+        confidence: 0.0,
+        power: f32::NEG_INFINITY,
+        second_power: f32::NEG_INFINITY,
+    };
+
+    for &angle_deg in &grid {
+        let rad = angle_deg.to_radians();
+        let dir_x = rad.cos();
+        let dir_y = rad.sin();
+        for (ch_idx, delay) in delays.iter_mut().enumerate().take(used_channels) {
+            let pos = mic_positions[ch_idx];
+            let tau = -(pos.x_m * dir_x + pos.y_m * dir_y) / sound_speed_mps;
+            *delay = tau * fs;
+        }
+
+        let power = delay_and_sum_power(channels, used_channels, frame_len, &delays);
+        if power > best.power {
+            best.second_power = best.power;
+            best.power = power;
+            best.angle_deg = angle_deg;
+        } else if power > best.second_power {
+            best.second_power = power;
+        }
+    }
+
+    if !best.power.is_finite() || best.power <= 0.0 {
+        return None;
+    }
+
+    let contrast = if best.second_power.is_finite() && best.second_power > 0.0 {
+        (best.power - best.second_power) / best.power.max(1e-9)
+    } else {
+        1.0
+    };
+    best.confidence = contrast.clamp(0.0, 1.0);
+    Some(best)
+}
+
+fn delay_and_sum_power(
+    channels: &[&[f32]],
+    used_channels: usize,
+    frame_len: usize,
+    delay_samples: &[f32],
+) -> f32 {
+    let mut power = 0.0f32;
+    let inv_ch = 1.0 / used_channels as f32;
+    for n in 0..frame_len {
+        let mut sum = 0.0f32;
+        for (ch_idx, ch) in channels.iter().take(used_channels).enumerate() {
+            sum += sample_linear(ch, n as f32 + delay_samples[ch_idx]);
+        }
+        let beam = sum * inv_ch;
+        power = beam.mul_add(beam, power);
+    }
+    power / frame_len.max(1) as f32
+}
+
+fn refine_estimate_with_beam_scan(estimate: &mut DoaEstimate, scan: Option<BeamScanCandidate>) {
+    let Some(scan) = scan else {
+        return;
+    };
+    let confidence = if estimate.candidates.is_empty() || estimate.valid_pairs == 0 {
+        scan.confidence.max(DOA_BEAM_SCAN_MIN_CONFIDENCE)
+    } else {
+        scan.confidence
+    };
+    if confidence < DOA_BEAM_SCAN_MIN_CONFIDENCE {
+        return;
+    }
+
+    let scan_candidate = DoaCandidate {
+        angle_deg: scan.angle_deg,
+        geometry_deg: scan.angle_deg,
+        confidence,
+        beam_score: confidence,
+        best_err: (1.0 - confidence).max(0.0),
+        second_err: (1.0 - confidence + (scan.power - scan.second_power).abs()).max(0.0),
+        valid_pairs: estimate.valid_pairs,
+    };
+
+    if estimate.candidates.is_empty() || estimate.valid_pairs == 0 {
+        estimate.raw_deg = scan.angle_deg;
+        estimate.geometry_deg = scan.angle_deg;
+        estimate.confidence = confidence;
+        estimate.beam_score = confidence;
+        estimate.best_err = scan_candidate.best_err;
+        estimate.second_err = scan_candidate.second_err;
+        estimate.valid_pairs = estimate.valid_pairs.max(1);
+        estimate.candidates.push(scan_candidate);
+        return;
+    }
+
+    let primary_angle = estimate.raw_deg;
+    let agreement = angle_distance_deg(primary_angle, scan.angle_deg);
+    if agreement <= DOA_BEAM_SCAN_AGREE_DEG {
+        let support = scan.confidence * (1.0 - agreement / DOA_BEAM_SCAN_AGREE_DEG).clamp(0.0, 1.0);
+        if let Some(primary) = estimate.candidates.first_mut() {
+            primary.beam_score = primary.beam_score.max(support);
+            primary.confidence = (primary.confidence * (0.92 + 0.12 * support)).clamp(0.0, 1.0);
+            estimate.confidence = primary.confidence;
+            estimate.beam_score = primary.beam_score;
+        }
+        return;
+    }
+
+    if confidence >= DOA_BEAM_SCAN_REPLACE_CONFIDENCE && confidence > estimate.confidence * 1.8 {
+        estimate.candidates.insert(0, scan_candidate);
+        estimate.candidates.truncate(4);
+        refresh_estimate_from_candidates(estimate);
+    }
 }
 
 fn tracked_candidate_rank_score(candidate: &DoaCandidate) -> f32 {
@@ -2663,6 +2834,7 @@ mod tests {
                 pair_inlier_threshold_samples: 0.90,
                 band_voting_enabled: true,
                 band_count: 3,
+                ..SpatialDoaConfig::default()
             },
         );
 
@@ -2724,6 +2896,90 @@ mod tests {
             est.confidence > 0.15,
             "expected inlier refinement to preserve a usable confidence, got {}",
             est.confidence
+        );
+    }
+
+    #[test]
+    fn beam_scan_refines_empty_estimate_from_delay_and_sum_power() {
+        let sample_rate = 16_000u32;
+        let sound_speed = 343.0f32;
+        let angle_gt = 10.0f32;
+        let mic_positions = default_geometry(4);
+        let mut channels = vec![vec![0.0f32; 4096]; mic_positions.len()];
+
+        add_geometry_aligned_burst(
+            &mut channels,
+            &mic_positions,
+            sample_rate,
+            sound_speed,
+            angle_gt,
+            1200,
+            1.0,
+        );
+
+        let views: Vec<&[f32]> = channels.iter().map(Vec::as_slice).collect();
+        let scan = super::estimate_doa_from_beam_scan(
+            sample_rate,
+            sound_speed,
+            DoaSector::Front,
+            &mic_positions,
+            &views,
+            views.len(),
+            4096,
+            5.0,
+        )
+        .expect("beam scan should find a candidate");
+        let mut estimate = DoaEstimate::invalid(0.0);
+        super::refine_estimate_with_beam_scan(&mut estimate, Some(scan));
+
+        assert!(
+            angle_diff_deg(estimate.raw_deg, angle_gt) <= 15.0,
+            "beam scan estimate {} too far from ground truth {angle_gt}",
+            estimate.raw_deg
+        );
+        assert!(estimate.confidence > 0.0);
+        assert_eq!(estimate.candidates.len(), 1);
+    }
+
+    #[test]
+    fn beam_scan_is_opt_in_for_multichannel_path() {
+        let sample_rate = 16_000u32;
+        let sound_speed = 343.0f32;
+        let angle_gt = 28.0f32;
+        let mic_positions = default_geometry(4);
+        let mut channels = vec![vec![0.0f32; 4096]; mic_positions.len()];
+
+        add_geometry_aligned_burst(
+            &mut channels,
+            &mic_positions,
+            sample_rate,
+            sound_speed,
+            angle_gt,
+            1200,
+            1.0,
+        );
+
+        let views: Vec<&[f32]> = channels.iter().map(Vec::as_slice).collect();
+        let mut spatial = SpatialFilterScaffold::with_geometry_and_doa_config(
+            1,
+            sample_rate,
+            mic_positions,
+            DoaSector::Front,
+            SpatialDoaConfig {
+                beam_scan_enabled: true,
+                beam_scan_step_deg: 5.0,
+                ..SpatialDoaConfig::default()
+            },
+        );
+
+        let est = spatial
+            .process_multichannel(&views, |_beam_id, _doa, _beam| {})
+            .expect("beam-scan path should yield an estimate");
+
+        assert!(
+            angle_diff_deg(est.raw_deg, angle_gt) <= 18.0,
+            "beam-scan-enabled estimate {} too far from ground truth {angle_gt}",
+            est.raw_deg
         );
     }
 

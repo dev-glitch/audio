@@ -142,7 +142,7 @@ verify_kernel_usb_audio() {
 }
 
 patch_image() {
-  local first_run key_file batch
+  local first_run key_file batch force_ssh_unit
 
   first_run="$(write_first_run_file)"
   key_file="$(mktemp)"
@@ -171,11 +171,44 @@ patch_image() {
     echo "write ${key_file} /etc/skel/.ssh/authorized_keys"
     echo "sif /root/.ssh mode 040700"
     echo "sif /etc/skel/.ssh mode 040700"
+    force_ssh_unit="/etc/systemd/system/orangepi-force-ssh.service"
+    if debugfs_exists /etc/systemd/system/ssh.service; then
+      echo "rm /etc/systemd/system/ssh.service"
+    fi
+    if debugfs_exists /etc/systemd/system/ssh.socket; then
+      echo "rm /etc/systemd/system/ssh.socket"
+    fi
+    if ! debugfs_exists /etc/systemd/system; then
+      echo "mkdir /etc/systemd/system"
+    fi
+    cat >"${batch}.ssh" <<'EOF'
+[Unit]
+Description=Orange Pi forced SSH bootstrap
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/usr/sbin/sshd
+
+[Service]
+Type=simple
+ExecStartPre=/bin/mkdir -p /run/sshd
+ExecStartPre=/usr/sbin/sshd -t
+ExecStart=/usr/sbin/sshd -D -e
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    echo "write ${batch}.ssh ${force_ssh_unit}"
+    if ! debugfs_exists /etc/systemd/system/multi-user.target.wants; then
+      echo "mkdir /etc/systemd/system/multi-user.target.wants"
+    fi
+    echo "symlink /etc/systemd/system/multi-user.target.wants/$(basename "${force_ssh_unit}") ${force_ssh_unit}"
   } >"${batch}"
 
   "${DEBUGFS_BIN}" -w -f "${batch}" "${IMAGE_PARTITION}" >/dev/null
 
-  rm -f "${first_run}" "${key_file}" "${batch}"
+  rm -f "${first_run}" "${key_file}" "${batch}" "${batch}.ssh"
 }
 
 show_summary() {

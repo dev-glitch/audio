@@ -5,10 +5,12 @@ These scripts capture the machine-specific defaults discovered on this Mac while
 - preferred image URL for UMA-16: `https://dl.armbian.com/orangepi5pro/Trixie_vendor_minimal`
 - known-bad image for UMA-16: `https://os.orangepi.dev/ubuntu/25.02/ubuntu-noble-minimal-opi5pro-arm64-25.02.img.xz`
 - direct-link Ethernet service: `USB 10/100/1000 LAN`
-- direct-link Ethernet device: dynamic, most recently `en7`
+- direct-link Ethernet device: `en5` on this Mac, auto-detected by `setup_mac_direct_eth.sh`
 - desired direct-link fallback IPs:
   - Mac: `192.168.77.1/24`
   - Orange Pi: `192.168.77.2/24`
+- current board-side wired interface: `uplink0`
+- current board-side MAC match: `c0:74:2b:f9:1a:33`
 - stable login:
   - `ssh -i ~/.ssh/id_ed25519_orangepi orangepi@192.168.77.2`
 - service logs:
@@ -31,9 +33,9 @@ current board state, active warnings, and field-validation notes.
   - starts the Kali VirtualBox VM if needed
   - attaches the inserted microSD reader to the VM
   - mounts the Orange Pi root filesystem inside Kali
-  - writes `/etc/netplan/60-direct-ethernet.yaml` for DHCP + `192.168.77.2/24`
+  - writes `/etc/netplan/60-direct-ethernet.yaml` for static `192.168.77.2/24`
   - optionally writes `/etc/netplan/70-wifi.yaml` for onboard Wi-Fi when `WIFI_ENABLED=1`
-  - enables `ssh.service` offline so first boot can stay headless
+  - installs a forced SSH bootstrap service offline so first boot can stay headless even if Armbian’s stock SSH activation is flaky
 - `setup_mac_direct_eth.sh`
   - auto-detects the active USB Ethernet adapter when possible
   - adds/removes the `192.168.77.1` alias for an isolated direct link
@@ -135,6 +137,25 @@ WIFI_KEY=REMOVED \
 WIFI_COUNTRY_CODE=US \
 ./tools/orangepi/preseed_sd_via_kali.sh
 ```
+
+## USB Ethernet Recovery
+
+The SD card also now preloads common USB Ethernet drivers at boot and logs the result:
+
+- `r8152`
+- `ax88179_178a`
+- `asix`
+- `cdc_ether`
+- `lan78xx`
+- `smsc95xx`
+
+The currently working board image pins the wired NIC by MAC and names it `uplink0` on boot, so the direct-link survives reboot without depending on the kernel's interface name. The live board config is `/etc/netplan/30-ethernets-static.yaml` with MAC `c0:74:2b:f9:1a:33`, `uplink0`, and `192.168.77.2/24`.
+
+The earlier broad-interface recovery path still exists for field rescue: the direct-link netplan assigns `192.168.77.2/24` to common wired interface names (`e*`, `eth*`, `lan[0-9]*`, and `wan[0-9]*`), and `direct-link-recover.service` can still force `192.168.77.2/24` onto a supported USB NIC driver or the first non-loopback wired interface it sees if netplan misses the adapter name on boot. It writes a persistent transcript to `/var/lib/orangepi-recovery/direct-link-recover.log` and keeps `/tmp/direct-link-recover.log` as a compatibility symlink.
+
+The probe service writes a persistent boot transcript to `/var/lib/orangepi-recovery/usb-ethernet-boot.log` with `uname -a`, `/proc/cmdline`, `systemctl --failed`, `lsusb`, `ip link`, `ip addr`, `ip route`, and matching `dmesg` lines. `/tmp/usb-ethernet-boot.log` remains available as a compatibility symlink.
+
+Use this when you have only the Mac and the Pi and do not want to depend on a Wi-Fi router or hotspot.
 
 ## Known-Angle Roundtrip
 
