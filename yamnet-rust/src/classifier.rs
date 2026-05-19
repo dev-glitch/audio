@@ -40,13 +40,6 @@ impl Classifier {
         })
     }
 
-    #[allow(dead_code)]
-    pub fn get_top_k(&self, predictions: &[f32], k: usize) -> Vec<(usize, f32)> {
-        let mut out = Vec::with_capacity(k.min(predictions.len()));
-        self.get_top_k_into(predictions, k, &mut out);
-        out
-    }
-
     #[inline]
     pub fn get_top_k_into(&self, predictions: &[f32], k: usize, out: &mut Vec<(usize, f32)>) {
         out.clear();
@@ -85,13 +78,6 @@ impl Classifier {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn check_targets(&self, predictions: &[f32], threshold: f32) -> Vec<(usize, f32)> {
-        let mut out = Vec::with_capacity(TARGET_CLASS_IDS.len());
-        self.check_targets_into(predictions, threshold, &mut out);
-        out
-    }
-
     #[inline]
     pub fn check_targets_into(
         &self,
@@ -107,17 +93,6 @@ impl Classifier {
                 }
             }
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn check_targets_from_state(
-        &self,
-        predictions: &[f32],
-        states: &[bool],
-    ) -> Vec<(usize, f32)> {
-        let mut out = Vec::with_capacity(TARGET_CLASS_IDS.len());
-        self.check_targets_from_state_into(predictions, states, &mut out);
-        out
     }
 
     pub fn check_targets_from_state_into(
@@ -237,6 +212,34 @@ fn is_human_vocalization_name(name: &str) -> bool {
 // Keep the built-in "target" set conservative to avoid false positives in noisy rescue settings.
 // (Top-K output still shows whatever the model thinks is most likely.)
 const TARGET_CLASS_IDS: [usize; 2] = [418, 0];
+
+#[cfg(test)]
+impl Classifier {
+    /// Convenience wrapper for tests — allocates a new Vec.
+    pub fn get_top_k(&self, predictions: &[f32], k: usize) -> Vec<(usize, f32)> {
+        let mut out = Vec::with_capacity(k.min(predictions.len()));
+        self.get_top_k_into(predictions, k, &mut out);
+        out
+    }
+
+    /// Convenience wrapper for tests — allocates a new Vec.
+    pub fn check_targets(&self, predictions: &[f32], threshold: f32) -> Vec<(usize, f32)> {
+        let mut out = Vec::with_capacity(TARGET_CLASS_IDS.len());
+        self.check_targets_into(predictions, threshold, &mut out);
+        out
+    }
+
+    /// Convenience wrapper for tests — allocates a new Vec.
+    pub fn check_targets_from_state(
+        &self,
+        predictions: &[f32],
+        states: &[bool],
+    ) -> Vec<(usize, f32)> {
+        let mut out = Vec::with_capacity(TARGET_CLASS_IDS.len());
+        self.check_targets_from_state_into(predictions, states, &mut out);
+        out
+    }
+}
 
 #[cfg(test)]
 mod tests {

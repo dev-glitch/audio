@@ -228,35 +228,11 @@ pub fn apply_channel_calibration(
     }
 }
 
-#[inline]
-fn sample_linear(signal: &[f32], idx: f32) -> f32 {
-    if signal.is_empty() {
-        return 0.0;
-    }
-    if idx <= 0.0 {
-        return signal[0];
-    }
-    let last = signal.len() - 1;
-    if idx >= last as f32 {
-        return signal[last];
-    }
-    let i0 = idx.floor() as usize;
-    let frac = idx - i0 as f32;
-    let i1 = (i0 + 1).min(last);
-    frac.mul_add(signal[i1] - signal[i0], signal[i0])
-}
+// sample_linear is shared via crate::sample_linear (consolidated from duplicate).
+use crate::sample_linear;
 
-#[inline]
-fn rms(signal: &[f32]) -> f32 {
-    if signal.is_empty() {
-        return 0.0;
-    }
-    let mut acc = 0.0f32;
-    for &x in signal {
-        acc = x.mul_add(x, acc);
-    }
-    (acc / signal.len() as f32).sqrt()
-}
+// rms is shared via crate::ring_buffer::compute_rms (consolidated from duplicate).
+use crate::ring_buffer::compute_rms as rms;
 
 fn estimate_lag_normalized(a: &[f32], b: &[f32], max_lag: i32) -> (f32, f32) {
     let mut best_lag = 0i32;

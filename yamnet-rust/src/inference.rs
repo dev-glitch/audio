@@ -310,8 +310,14 @@ fn extract_scores_from_outputs(
             score_data.len()
         );
     }
-    scores_buffer.clear();
-    scores_buffer.extend_from_slice(score_data);
+    // Fast path: when buffer is already the right size (steady state after first call),
+    // copy_from_slice avoids the length-tracking overhead of clear + extend.
+    if scores_buffer.len() == expected_scores {
+        scores_buffer.copy_from_slice(score_data);
+    } else {
+        scores_buffer.clear();
+        scores_buffer.extend_from_slice(score_data);
+    }
     Ok(())
 }
 

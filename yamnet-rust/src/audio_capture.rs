@@ -134,92 +134,6 @@ impl AudioCapture {
         })
     }
 
-    pub fn new(buffer_size: usize) -> Result<Self> {
-        Self::with_channel_mode(buffer_size, ChannelMode::Average)
-    }
-
-    pub fn with_channel_mode(buffer_size: usize, channel_mode: ChannelMode) -> Result<Self> {
-        Self::with_device_and_channel_mode(buffer_size, channel_mode, None)
-    }
-
-    pub fn with_device_and_channel_mode(
-        buffer_size: usize,
-        channel_mode: ChannelMode,
-        device_query: Option<&str>,
-    ) -> Result<Self> {
-        Self::with_device_and_channel_mode_and_interleaved(
-            buffer_size,
-            channel_mode,
-            device_query,
-            None,
-        )
-    }
-
-    /// Create an audio capture stream and optionally also capture interleaved multi-channel frames.
-    ///
-    /// `interleaved_channels_limit`: if `Some(n)`, the interleaved queue stores the first `n`
-    /// channels from the device (clamped to available channels). Interleaved capture is enabled
-    /// only when `n >= 2` after clamping.
-    pub fn with_device_and_channel_mode_and_interleaved(
-        buffer_size: usize,
-        channel_mode: ChannelMode,
-        device_query: Option<&str>,
-        interleaved_channels_limit: Option<usize>,
-    ) -> Result<Self> {
-        Self::with_device_and_channel_mode_and_interleaved_prefer(
-            buffer_size,
-            channel_mode,
-            device_query,
-            interleaved_channels_limit,
-            false,
-        )
-    }
-
-    /// Same as `with_device_and_channel_mode_and_interleaved`, but if `prefer_uma16` is true and
-    /// `device_query` is None, attempts to select a UMA-16 device by name before falling back to
-    /// the system default input device.
-    pub fn with_device_and_channel_mode_and_interleaved_prefer(
-        buffer_size: usize,
-        channel_mode: ChannelMode,
-        device_query: Option<&str>,
-        interleaved_channels_limit: Option<usize>,
-        prefer_uma16: bool,
-    ) -> Result<Self> {
-        Self::with_device_and_channel_mode_and_interleaved_prefer_and_gain_with_capacities(
-            buffer_size,
-            channel_mode,
-            device_query,
-            interleaved_channels_limit,
-            prefer_uma16,
-            1.0,
-            interleaved_channels_limit,
-            None,
-            None,
-        )
-    }
-
-    pub fn with_device_and_channel_mode_and_interleaved_prefer_and_gain(
-        buffer_size: usize,
-        channel_mode: ChannelMode,
-        device_query: Option<&str>,
-        interleaved_channels_limit: Option<usize>,
-        prefer_uma16: bool,
-        input_gain: f32,
-        desired_min_channels: Option<usize>,
-    ) -> Result<Self> {
-        Self::with_device_and_channel_mode_and_interleaved_prefer_and_gain_with_capacities(
-            buffer_size,
-            channel_mode,
-            device_query,
-            interleaved_channels_limit,
-            prefer_uma16,
-            input_gain,
-            desired_min_channels,
-            None,
-            None,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn with_device_and_channel_mode_and_interleaved_prefer_and_gain_with_capacities(
         buffer_size: usize,
@@ -286,143 +200,40 @@ impl AudioCapture {
         let dropped_interleaved_samples = Arc::new(AtomicU64::new(0));
         let ch_count = channels as usize;
         let gain = sanitize_input_gain(input_gain);
+        // Each build_input_stream call moves CallbackContext into a closure, so we
+        // cannot hoist one shared instance. This macro stamps out the identical struct
+        // literal for each sample-format variant, eliminating ~130 lines of copy-paste.
+        macro_rules! build_for_format {
+            ($T:ty) => {
+                build_input_stream::<$T>(
+                    &device,
+                    &config,
+                    CallbackContext {
+                        channel_mode,
+                        channel_count: ch_count,
+                        queue: queue.clone(),
+                        queue_pool: queue_pool.clone(),
+                        interleaved_queue: interleaved_queue.clone(),
+                        interleaved_pool: interleaved_pool.clone(),
+                        interleaved_channels: interleaved_channels as usize,
+                        input_gain: gain,
+                        dropped_mono_samples: dropped_mono_samples.clone(),
+                        dropped_interleaved_samples: dropped_interleaved_samples.clone(),
+                        auto_energy: vec![0.0; ch_count.max(1)],
+                    },
+                )?
+            };
+        }
+
         let stream = match sample_format {
-            SampleFormat::F32 => build_input_stream::<f32>(
-                &device,
-                &config,
-                CallbackContext {
-                    channel_mode,
-                    channel_count: ch_count,
-                    queue: queue.clone(),
-                    queue_pool: queue_pool.clone(),
-                    interleaved_queue: interleaved_queue.clone(),
-                    interleaved_pool: interleaved_pool.clone(),
-                    interleaved_channels: interleaved_channels as usize,
-                    input_gain: gain,
-                    dropped_mono_samples: dropped_mono_samples.clone(),
-                    dropped_interleaved_samples: dropped_interleaved_samples.clone(),
-                    auto_energy: vec![0.0; ch_count.max(1)],
-                },
-            )?,
-            SampleFormat::I16 => build_input_stream::<i16>(
-                &device,
-                &config,
-                CallbackContext {
-                    channel_mode,
-                    channel_count: ch_count,
-                    queue: queue.clone(),
-                    queue_pool: queue_pool.clone(),
-                    interleaved_queue: interleaved_queue.clone(),
-                    interleaved_pool: interleaved_pool.clone(),
-                    interleaved_channels: interleaved_channels as usize,
-                    input_gain: gain,
-                    dropped_mono_samples: dropped_mono_samples.clone(),
-                    dropped_interleaved_samples: dropped_interleaved_samples.clone(),
-                    auto_energy: vec![0.0; ch_count.max(1)],
-                },
-            )?,
-            SampleFormat::U16 => build_input_stream::<u16>(
-                &device,
-                &config,
-                CallbackContext {
-                    channel_mode,
-                    channel_count: ch_count,
-                    queue: queue.clone(),
-                    queue_pool: queue_pool.clone(),
-                    interleaved_queue: interleaved_queue.clone(),
-                    interleaved_pool: interleaved_pool.clone(),
-                    interleaved_channels: interleaved_channels as usize,
-                    input_gain: gain,
-                    dropped_mono_samples: dropped_mono_samples.clone(),
-                    dropped_interleaved_samples: dropped_interleaved_samples.clone(),
-                    auto_energy: vec![0.0; ch_count.max(1)],
-                },
-            )?,
-            SampleFormat::I8 => build_input_stream::<i8>(
-                &device,
-                &config,
-                CallbackContext {
-                    channel_mode,
-                    channel_count: ch_count,
-                    queue: queue.clone(),
-                    queue_pool: queue_pool.clone(),
-                    interleaved_queue: interleaved_queue.clone(),
-                    interleaved_pool: interleaved_pool.clone(),
-                    interleaved_channels: interleaved_channels as usize,
-                    input_gain: gain,
-                    dropped_mono_samples: dropped_mono_samples.clone(),
-                    dropped_interleaved_samples: dropped_interleaved_samples.clone(),
-                    auto_energy: vec![0.0; ch_count.max(1)],
-                },
-            )?,
-            SampleFormat::U8 => build_input_stream::<u8>(
-                &device,
-                &config,
-                CallbackContext {
-                    channel_mode,
-                    channel_count: ch_count,
-                    queue: queue.clone(),
-                    queue_pool: queue_pool.clone(),
-                    interleaved_queue: interleaved_queue.clone(),
-                    interleaved_pool: interleaved_pool.clone(),
-                    interleaved_channels: interleaved_channels as usize,
-                    input_gain: gain,
-                    dropped_mono_samples: dropped_mono_samples.clone(),
-                    dropped_interleaved_samples: dropped_interleaved_samples.clone(),
-                    auto_energy: vec![0.0; ch_count.max(1)],
-                },
-            )?,
-            SampleFormat::I32 => build_input_stream::<i32>(
-                &device,
-                &config,
-                CallbackContext {
-                    channel_mode,
-                    channel_count: ch_count,
-                    queue: queue.clone(),
-                    queue_pool: queue_pool.clone(),
-                    interleaved_queue: interleaved_queue.clone(),
-                    interleaved_pool: interleaved_pool.clone(),
-                    interleaved_channels: interleaved_channels as usize,
-                    input_gain: gain,
-                    dropped_mono_samples: dropped_mono_samples.clone(),
-                    dropped_interleaved_samples: dropped_interleaved_samples.clone(),
-                    auto_energy: vec![0.0; ch_count.max(1)],
-                },
-            )?,
-            SampleFormat::U32 => build_input_stream::<u32>(
-                &device,
-                &config,
-                CallbackContext {
-                    channel_mode,
-                    channel_count: ch_count,
-                    queue: queue.clone(),
-                    queue_pool: queue_pool.clone(),
-                    interleaved_queue: interleaved_queue.clone(),
-                    interleaved_pool: interleaved_pool.clone(),
-                    interleaved_channels: interleaved_channels as usize,
-                    input_gain: gain,
-                    dropped_mono_samples: dropped_mono_samples.clone(),
-                    dropped_interleaved_samples: dropped_interleaved_samples.clone(),
-                    auto_energy: vec![0.0; ch_count.max(1)],
-                },
-            )?,
-            SampleFormat::F64 => build_input_stream::<f64>(
-                &device,
-                &config,
-                CallbackContext {
-                    channel_mode,
-                    channel_count: ch_count,
-                    queue: queue.clone(),
-                    queue_pool: queue_pool.clone(),
-                    interleaved_queue: interleaved_queue.clone(),
-                    interleaved_pool: interleaved_pool.clone(),
-                    interleaved_channels: interleaved_channels as usize,
-                    input_gain: gain,
-                    dropped_mono_samples: dropped_mono_samples.clone(),
-                    dropped_interleaved_samples: dropped_interleaved_samples.clone(),
-                    auto_energy: vec![0.0; ch_count.max(1)],
-                },
-            )?,
+            SampleFormat::F32 => build_for_format!(f32),
+            SampleFormat::I16 => build_for_format!(i16),
+            SampleFormat::U16 => build_for_format!(u16),
+            SampleFormat::I8 => build_for_format!(i8),
+            SampleFormat::U8 => build_for_format!(u8),
+            SampleFormat::I32 => build_for_format!(i32),
+            SampleFormat::U32 => build_for_format!(u32),
+            SampleFormat::F64 => build_for_format!(f64),
             other => anyhow::bail!("Unsupported input sample format: {other}"),
         };
 

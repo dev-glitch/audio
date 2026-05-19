@@ -188,13 +188,21 @@ pub fn transpose_interleaved_to_planar(
     debug_assert_eq!(interleaved.len(), device_chunk * spatial_channels);
     debug_assert_eq!(planar_out.len(), device_chunk * spatial_channels);
 
-    // Channel-major: write each channel's planar output contiguously.
-    // Reads stride through interleaved data, but writes are sequential,
-    // which is more cache-friendly for large channel counts.
-    for ch in 0..spatial_channels {
-        let dst_base = ch * device_chunk;
-        for t in 0..device_chunk {
-            planar_out[dst_base + t] = interleaved[t * spatial_channels + ch];
+    // Blocked transpose: process BLOCK-sized time windows to keep reads
+    // within L1 cache. Without blocking, each read strides by spatial_channels
+    // (16 for UMA-16), causing a cache miss nearly every access. The blocked
+    // version loads a small tile of interleaved data into cache and processes
+    // all channels within that tile before advancing.
+    const BLOCK: usize = 16; // matches 64-byte cache line / 4 bytes per f32
+    let mut t_block = 0;
+    while t_block < device_chunk {
+        let t_end = (t_block + BLOCK).min(device_chunk);
+        for ch in 0..spatial_channels {
+            let dst_base = ch * device_chunk;
+            for t in t_block..t_end {
+                planar_out[dst_base + t] = interleaved[t * spatial_channels + ch];
+            }
         }
+        t_block = t_end;
     }
 }

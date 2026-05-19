@@ -231,8 +231,17 @@ fn write_log_mel_spectrogram_impl(
             .is_ok()
         {
             for (dst, src) in frame_spectrum.iter_mut().zip(fft_output.iter()) {
-                let norm = src.norm();
-                *dst = if norm.is_finite() { norm } else { 0.0 };
+                // Manual magnitude avoids Complex32::norm()'s overflow-safe hypot(),
+                // which is ~3-5× slower on AArch64. Audio spectrograms don't approach
+                // f32 overflow, so the direct path is safe and faster.
+                let re = src.re;
+                let im = src.im;
+                let mag_sq = re.mul_add(re, im * im);
+                *dst = if mag_sq.is_finite() {
+                    mag_sq.sqrt()
+                } else {
+                    0.0
+                };
             }
         } else {
             frame_spectrum.fill(0.0);
@@ -286,6 +295,11 @@ fn write_log_mel_spectrogram_impl(
     }
 }
 
+/// Periodic Hann window: divides by `size` instead of `size-1`.
+///
+/// This is the correct variant for STFT analysis where the window is applied
+/// to overlapping frames. It differs from the symmetric Hann in `spatial.rs`,
+/// which divides by `size-1` for GCC-PHAT windowing.
 #[inline]
 fn hann_window(size: usize) -> Vec<f32> {
     let size_f = size as f32;

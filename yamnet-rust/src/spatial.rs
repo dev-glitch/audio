@@ -3,8 +3,10 @@ use realfft::{num_complex::Complex32, ComplexToReal, RealFftPlanner, RealToCompl
 use smallvec::SmallVec;
 use std::{env, fs::OpenOptions, io::Write, sync::Arc};
 
-const TDOA_CORR_MAX_SAMPLES: usize = 4096;
+const TDOA_CORR_MAX_SAMPLES: usize = 2048;
 const TDOA_CORR_STRIDE: usize = 2;
+// 2048-point FFT: max meaningful UMA-16 TDOA is ~21 samples at 48kHz
+// (0.15m / 343 m/s × 48000 Hz ≈ 21), so 2048 provides ~100× headroom.
 const GCC_PHAT_FFT_LEN: usize = TDOA_CORR_MAX_SAMPLES;
 const TDOA_ROBUST_ERR_SCALE_SAMPLES: f32 = 0.85;
 const TDOA_INLIER_ERR_SAMPLES: f32 = 1.25;
@@ -297,22 +299,6 @@ impl SpatialFilterScaffold {
         let ch = channels.max(1);
         let mic_positions = default_geometry(ch);
         Self::with_geometry(num_beams, sample_rate, mic_positions)
-    }
-
-    pub fn from_preset(
-        num_beams: usize,
-        sample_rate: u32,
-        channels: usize,
-        preset: MicPreset,
-    ) -> Self {
-        Self::from_preset_with_options(
-            num_beams,
-            sample_rate,
-            channels,
-            preset,
-            LINEAR2_DEFAULT_SPACING_M,
-            DoaSector::Full,
-        )
     }
 
     pub fn from_preset_with_options(
@@ -2901,6 +2887,12 @@ fn split_gcc_bands(min_hz: f32, max_hz: f32, band_count: usize) -> SmallVec<[(f3
     out
 }
 
+/// Symmetric Hann window: divides by `size-1` instead of `size`.
+///
+/// This is the correct variant for windowing time-domain signals before
+/// GCC-PHAT cross-correlation, where the first and last samples should
+/// taper to zero. It differs from the periodic Hann in `feature_extraction.rs`,
+/// which divides by `size` for STFT analysis.
 fn hann_window(size: usize) -> Vec<f32> {
     let n_minus_1 = (size.max(1) - 1).max(1) as f32;
     (0..size)
@@ -2908,24 +2900,8 @@ fn hann_window(size: usize) -> Vec<f32> {
         .collect()
 }
 
-#[inline(always)]
-fn sample_linear(signal: &[f32], idx: f32) -> f32 {
-    if signal.is_empty() {
-        return 0.0;
-    }
-    if idx <= 0.0 {
-        return signal[0];
-    }
-    let last = signal.len() - 1;
-    if idx >= last as f32 {
-        return signal[last];
-    }
-
-    let i0 = idx.floor() as usize;
-    let frac = idx - i0 as f32;
-    let i1 = (i0 + 1).min(last);
-    frac.mul_add(signal[i1] - signal[i0], signal[i0])
-}
+// sample_linear is shared via crate::sample_linear (consolidated from duplicate).
+use crate::sample_linear;
 
 #[inline]
 pub fn normalize_angle_deg(deg: f32) -> f32 {
@@ -3658,7 +3634,7 @@ mod tests {
     #[test]
     fn gcc_phat_pair_estimator_recovers_direct_lag_with_echo() {
         let sample_rate = 16_000u32;
-        let len = 4096usize;
+        let len = super::GCC_PHAT_FFT_LEN;
         let mut ch0 = vec![0.0f32; len];
         let mut ch1 = vec![0.0f32; len];
 

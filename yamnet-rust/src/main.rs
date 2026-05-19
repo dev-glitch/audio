@@ -36,9 +36,7 @@ use crate::logging::{
     write_multi_source_log_if_enabled, write_recognition_log_if_enabled, DoaLogWriter,
     MultiSourceLogWriter, RecognitionFrameReason, RecognitionFrameStatus, RecognitionLogWriter,
 };
-use crate::runtime::{
-    maybe_simulate_delay, InferenceRuntimeState, ModelRuntime, YAMNET_CLASS_COUNT,
-};
+use crate::runtime::{InferenceRuntimeState, ModelRuntime, YAMNET_CLASS_COUNT};
 use crate::scoring::DoaReplayScorer;
 use clap::Parser;
 use std::fs::{self, File};
@@ -73,21 +71,13 @@ use yamnet_rust::{
     CHUNK_DURATION_SEC, CHUNK_SAMPLES, MEL_BANDS, PATCH_FRAMES, SAMPLE_RATE,
 };
 
-fn parse_optional_delay_ms(value_ms: f32, arg_name: &str) -> anyhow::Result<Option<Duration>> {
-    yamnet_rust::parse_optional_delay_ms(value_ms, arg_name)
-}
-
-fn internal_doa_output_angle(angle_deg: f32) -> f32 {
-    normalize_angle_deg(angle_deg)
-}
-
 fn uma16_board_doa_output_angle(angle_deg: f32) -> f32 {
     normalize_angle_deg(angle_deg + 90.0)
 }
 
 fn transform_doa_angle_for_output(frame: DoaOutputFrameArg, angle_deg: f32) -> f32 {
     match frame {
-        DoaOutputFrameArg::Internal => internal_doa_output_angle(angle_deg),
+        DoaOutputFrameArg::Internal => normalize_angle_deg(angle_deg),
         DoaOutputFrameArg::Uma16Board => uma16_board_doa_output_angle(angle_deg),
     }
 }
@@ -113,7 +103,7 @@ fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     validation::validate_cli_args(&args)?;
     let doa_output_angle_transform: fn(f32) -> f32 = match args.doa_output_frame {
-        DoaOutputFrameArg::Internal => internal_doa_output_angle,
+        DoaOutputFrameArg::Internal => normalize_angle_deg,
         DoaOutputFrameArg::Uma16Board => uma16_board_doa_output_angle,
     };
     let use_artifact_calibration = matches!(
@@ -309,9 +299,11 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
 
     let want_spatial = args.spatial_channels > 1;
     let strict_startup = !args.lenient_startup;
-    let simulate_fft_delay =
-        parse_optional_delay_ms(args.simulate_fft_delay_ms, "--simulate-fft-delay-ms")?;
-    let simulate_inference_delay = parse_optional_delay_ms(
+    let simulate_fft_delay = yamnet_rust::parse_optional_delay_ms(
+        args.simulate_fft_delay_ms,
+        "--simulate-fft-delay-ms",
+    )?;
+    let simulate_inference_delay = yamnet_rust::parse_optional_delay_ms(
         args.simulate_inference_delay_ms,
         "--simulate-inference-delay-ms",
     )?;
@@ -948,7 +940,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                                             .map(|emb| emb.to_vec()),
                                                     });
                                                 }
-                                                maybe_simulate_delay(pipeline_inference_delay);
+                                                yamnet_rust::maybe_simulate_delay(pipeline_inference_delay);
                                                 return batch_disabled;
                                             }
                                             Err(err) => {
@@ -984,7 +976,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                                         embeddings: None,
                                                     });
                                                 }
-                                                maybe_simulate_delay(pipeline_inference_delay);
+                                                yamnet_rust::maybe_simulate_delay(pipeline_inference_delay);
                                                 return batch_disabled;
                                             }
                                             Err(err) => {
@@ -1061,7 +1053,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                             }
                                         }
                                     }
-                                    maybe_simulate_delay(pipeline_inference_delay);
+                                    yamnet_rust::maybe_simulate_delay(pipeline_inference_delay);
                                 }
                                 batch_disabled
                             },
@@ -1117,7 +1109,7 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                                         }
                                     }
                                 }
-                                maybe_simulate_delay(pipeline_inference_delay);
+                                yamnet_rust::maybe_simulate_delay(pipeline_inference_delay);
                                 has_embeddings
                             },
                         );

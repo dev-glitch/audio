@@ -1,7 +1,6 @@
 use crate::direction::{PredictionFusionContext, PredictionFusionState};
 use crate::runtime::{
-    compute_spec_with_optional_delay, maybe_simulate_delay, InferenceRuntimeState, ModelRuntime,
-    YAMNET_CLASS_COUNT,
+    compute_spec_with_optional_delay, InferenceRuntimeState, ModelRuntime, YAMNET_CLASS_COUNT,
 };
 use smallvec::SmallVec;
 use std::time::{Duration, Instant};
@@ -196,7 +195,7 @@ fn run_sync_mono_inference(
         },
     }
 
-    maybe_simulate_delay(simulate_inference_delay);
+    yamnet_rust::maybe_simulate_delay(simulate_inference_delay);
     if let Some(t0) = t_inf_start {
         *total_inference_time += t0.elapsed();
     }
@@ -303,7 +302,7 @@ fn run_sync_spatial_inference(
                 batch_failed = true;
             }
         }
-        maybe_simulate_delay(simulate_inference_delay);
+        yamnet_rust::maybe_simulate_delay(simulate_inference_delay);
         if let Some(t0) = t_inf_start {
             *total_inference_time += t0.elapsed();
         }
@@ -392,7 +391,7 @@ fn run_sync_spatial_inference(
                 }
             },
         }
-        maybe_simulate_delay(simulate_inference_delay);
+        yamnet_rust::maybe_simulate_delay(simulate_inference_delay);
         if let Some(t0) = t_inf_start {
             *total_inference_time += t0.elapsed();
         }

@@ -20,11 +20,6 @@ pub(crate) enum ModelRuntime {
 pub(crate) const YAMNET_CLASS_COUNT: usize = 521;
 
 #[inline]
-pub(crate) fn maybe_simulate_delay(delay: Option<Duration>) {
-    yamnet_rust::maybe_simulate_delay(delay);
-}
-
-#[inline]
 pub(crate) fn compute_spec_with_optional_delay<'a>(
     extractor: &'a mut FeatureExtractor,
     waveform_16k: &[f32],
@@ -32,17 +27,17 @@ pub(crate) fn compute_spec_with_optional_delay<'a>(
     total_fft_time: &mut Duration,
     delay: Option<Duration>,
 ) -> &'a [f32] {
-    if latency_enabled {
-        let t_fft_start = Instant::now();
-        let spec = extractor.compute_log_mel_spectrogram(waveform_16k);
-        maybe_simulate_delay(delay);
-        *total_fft_time += t_fft_start.elapsed();
-        spec
+    let t_start = if latency_enabled {
+        Some(Instant::now())
     } else {
-        let spec = extractor.compute_log_mel_spectrogram(waveform_16k);
-        maybe_simulate_delay(delay);
-        spec
+        None
+    };
+    let spec = extractor.compute_log_mel_spectrogram(waveform_16k);
+    yamnet_rust::maybe_simulate_delay(delay);
+    if let Some(t) = t_start {
+        *total_fft_time += t.elapsed();
     }
+    spec
 }
 
 impl InferenceBackend for ModelRuntime {

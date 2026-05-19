@@ -1,7 +1,9 @@
 use std::fs;
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -68,12 +70,29 @@ pub struct Max7219Scaffold {
     last_bucket: Option<i32>,
     writer_tx: Option<Sender<Max7219WriteRequest>>,
     writer_handle: Option<thread::JoinHandle<()>>,
+    writer_stats: Arc<Max7219WriterStats>,
 }
 
 struct Max7219WriteRequest {
     bucket: i32,
     frame_payload: Option<String>,
     bridge_payload: Option<String>,
+    enqueued_ms: u128,
+}
+
+#[derive(Default)]
+struct Max7219WriterStats {
+    enqueued: AtomicU64,
+    send_failed: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Max7219WriterDiagnostics {
+    enqueued: u64,
+    processed: u64,
+    queue_depth: u64,
+    send_failed: u64,
+    last_queue_delay_ms: u128,
 }
 
 impl Max7219Scaffold {
@@ -103,13 +122,21 @@ impl Max7219Scaffold {
             last_bucket: None,
             writer_tx: None,
             writer_handle: None,
+            writer_stats: Arc::new(Max7219WriterStats::default()),
         };
 
         if let Some(path) = scaffold.bridge_path.as_ref() {
             validate_bridge_path(path)?;
         }
 
-        scaffold.write_health_snapshot("init", None, 0, 0, None)?;
+        scaffold.write_health_snapshot(
+            "init",
+            None,
+            0,
+            0,
+            None,
+            Max7219WriterDiagnostics::default(),
+        )?;
 
         if scaffold.frame_path.is_some() || scaffold.bridge_path.is_some() {
             scaffold.start_writer_thread()?;
@@ -150,12 +177,18 @@ impl Max7219Scaffold {
         };
 
         if let Some(tx) = self.writer_tx.as_ref() {
+            let enqueued_ms = epoch_ms();
+            self.writer_stats.enqueued.fetch_add(1, Ordering::Relaxed);
             tx.send(Max7219WriteRequest {
                 bucket,
                 frame_payload: self.frame_path.as_ref().map(|_| frame_payload),
                 bridge_payload: self.bridge_path.as_ref().map(|_| bridge_payload),
+                enqueued_ms,
             })
             .map_err(|err| {
+                self.writer_stats
+                    .send_failed
+                    .fetch_add(1, Ordering::Relaxed);
                 Error::new(
                     ErrorKind::BrokenPipe,
                     format!("MAX7219 writer closed: {err}"),
@@ -164,7 +197,20 @@ impl Max7219Scaffold {
             return Ok(());
         }
 
-        self.write_health_snapshot("healthy", None, 1, 0, Some(bucket))
+        self.write_health_snapshot(
+            "healthy",
+            None,
+            1,
+            0,
+            Some(bucket),
+            Max7219WriterDiagnostics {
+                enqueued: 1,
+                processed: 1,
+                queue_depth: 0,
+                send_failed: 0,
+                last_queue_delay_ms: 0,
+            },
+        )
     }
 
     fn start_writer_thread(&mut self) -> Result<()> {
@@ -172,13 +218,25 @@ impl Max7219Scaffold {
         let frame_path = self.frame_path.clone();
         let bridge_path = self.bridge_path.clone();
         let health_path = self.health_path.clone();
+        let writer_stats = Arc::clone(&self.writer_stats);
         let handle = thread::Builder::new()
             .name("max7219-writer".into())
             .spawn(move || {
                 let mut writes_ok = 0u64;
                 let mut writes_failed = 0u64;
+                let mut processed = 0u64;
 
                 while let Ok(msg) = rx.recv() {
+                    processed = processed.saturating_add(1);
+                    let last_queue_delay_ms = epoch_ms().saturating_sub(msg.enqueued_ms);
+                    let enqueued = writer_stats.enqueued.load(Ordering::Relaxed);
+                    let diagnostics = Max7219WriterDiagnostics {
+                        enqueued,
+                        processed,
+                        queue_depth: enqueued.saturating_sub(processed),
+                        send_failed: writer_stats.send_failed.load(Ordering::Relaxed),
+                        last_queue_delay_ms,
+                    };
                     let mut errors = Vec::new();
 
                     if let (Some(path), Some(payload)) = (frame_path.as_ref(), msg.frame_payload) {
@@ -204,6 +262,7 @@ impl Max7219Scaffold {
                             writes_failed,
                             Some(msg.bucket),
                             bridge_path.as_ref(),
+                            diagnostics,
                         ) {
                             eprintln!("MAX7219 health write error: {}", err);
                         }
@@ -218,6 +277,7 @@ impl Max7219Scaffold {
                             writes_failed,
                             Some(msg.bucket),
                             bridge_path.as_ref(),
+                            diagnostics,
                         ) {
                             eprintln!("MAX7219 health write error: {}", err);
                         }
@@ -238,6 +298,7 @@ impl Max7219Scaffold {
         writes_ok: u64,
         writes_failed: u64,
         last_bucket: Option<i32>,
+        diagnostics: Max7219WriterDiagnostics,
     ) -> Result<()> {
         write_health_snapshot(
             self.health_path.as_ref(),
@@ -247,6 +308,7 @@ impl Max7219Scaffold {
             writes_failed,
             last_bucket,
             self.bridge_path.as_ref(),
+            diagnostics,
         )
     }
 }
@@ -268,6 +330,7 @@ fn write_health_snapshot(
     writes_failed: u64,
     last_bucket: Option<i32>,
     bridge_path: Option<&PathBuf>,
+    diagnostics: Max7219WriterDiagnostics,
 ) -> Result<()> {
     let Some(path) = health_path else {
         return Ok(());
@@ -283,6 +346,14 @@ fn write_health_snapshot(
     out.push_str(&format!("status={status}\n"));
     out.push_str(&format!("writes_ok={writes_ok}\n"));
     out.push_str(&format!("writes_failed={writes_failed}\n"));
+    out.push_str(&format!("writer_enqueued={}\n", diagnostics.enqueued));
+    out.push_str(&format!("writer_processed={}\n", diagnostics.processed));
+    out.push_str(&format!("writer_queue_depth={}\n", diagnostics.queue_depth));
+    out.push_str(&format!("writer_send_failed={}\n", diagnostics.send_failed));
+    out.push_str(&format!(
+        "writer_last_queue_delay_ms={}\n",
+        diagnostics.last_queue_delay_ms
+    ));
     out.push_str(&format!("last_bucket={}\n", last_bucket.unwrap_or(-1)));
     if let Some(bridge) = bridge_path {
         out.push_str(&format!("bridge_path={}\n", bridge.display()));
@@ -292,6 +363,13 @@ fn write_health_snapshot(
     }
 
     fs::write(path, out)
+}
+
+fn epoch_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
 }
 
 fn validate_bridge_path(path: &Path) -> Result<()> {
@@ -595,6 +673,9 @@ mod tests {
 
         let health = wait_for_file_contains(&health_path, "status=healthy");
         assert!(health.contains("status=healthy"));
+        assert!(health.contains("writer_enqueued=1"));
+        assert!(health.contains("writer_processed=1"));
+        assert!(health.contains("writer_queue_depth=0"));
 
         let _ = std::fs::remove_file(frame_path);
         let _ = std::fs::remove_file(health_path);
