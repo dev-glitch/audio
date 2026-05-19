@@ -284,6 +284,13 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = 0.0)]
     pub(crate) doa_offset_deg: f32,
 
+    /// Coordinate frame used for reported DoA angles.
+    ///
+    /// `internal` keeps the solver math frame. `uma16-board` reports the
+    /// physical UMA-16 board frame where 0=bottom, 90=right, 180=top, 270=left.
+    #[arg(long, value_enum, default_value_t = DoaOutputFrameArg::Internal)]
+    pub(crate) doa_output_frame: DoaOutputFrameArg,
+
     /// Smooth DoA on the unit circle with exponential moving average.
     ///
     /// 0 disables smoothing, 0.8 is fairly stable, 0.95 is very stable (but slower to react).
@@ -487,6 +494,12 @@ pub(crate) enum DoaRoomProfileArg {
     Small,
     Default,
     Open,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
+pub(crate) enum DoaOutputFrameArg {
+    Internal,
+    Uma16Board,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]

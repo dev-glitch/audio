@@ -53,6 +53,8 @@ pub(crate) struct ActiveFramePostCtx<'a> {
     pub(crate) max7219: &'a mut Max7219Scaffold,
     pub(crate) doa_estimate: Option<&'a DoaEstimate>,
     pub(crate) doa_decision: DoaFrameDecision,
+    pub(crate) doa_output_angle_transform: fn(f32) -> f32,
+    pub(crate) doa_output_angle_offset_deg: f32,
     pub(crate) multi_source_enabled: bool,
     pub(crate) max_sources: usize,
     pub(crate) used_pipeline_mono: bool,
@@ -87,6 +89,8 @@ pub(crate) fn handle_active_frame_post(ctx: ActiveFramePostCtx<'_>) -> ActiveFra
         max7219,
         doa_estimate,
         doa_decision,
+        doa_output_angle_transform,
+        doa_output_angle_offset_deg,
         multi_source_enabled,
         max_sources,
         used_pipeline_mono,
@@ -196,6 +200,8 @@ pub(crate) fn handle_active_frame_post(ctx: ActiveFramePostCtx<'_>) -> ActiveFra
                 custom_thresholds,
                 &custom_views,
                 max_sources,
+                doa_output_angle_transform,
+                doa_output_angle_offset_deg,
             )
         } else {
             Vec::new()

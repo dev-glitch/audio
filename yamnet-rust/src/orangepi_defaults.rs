@@ -132,6 +132,13 @@ const FIELDS: &[FieldSpec] = &[
         require_cli: true,
     },
     FieldSpec {
+        key: "doa_output_frame",
+        runtime_default: "uma16-board",
+        cli_default: Some("internal"),
+        sources: DEFAULT_SOURCES,
+        require_cli: true,
+    },
+    FieldSpec {
         key: "multi_source",
         runtime_default: "on",
         cli_default: None,

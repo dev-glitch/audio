@@ -286,7 +286,6 @@ impl AudioCapture {
         let dropped_interleaved_samples = Arc::new(AtomicU64::new(0));
         let ch_count = channels as usize;
         let gain = sanitize_input_gain(input_gain);
-
         let stream = match sample_format {
             SampleFormat::F32 => build_input_stream::<f32>(
                 &device,

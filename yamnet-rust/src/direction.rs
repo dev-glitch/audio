@@ -421,7 +421,16 @@ fn candidate_beam_support(
 }
 
 fn combined_candidate_rank_score(candidate: &DoaCandidate) -> f32 {
-    candidate.confidence * (0.85 + 0.15 * candidate.beam_score) + 0.25 * candidate.beam_score
+    let fit_quality = if candidate.best_err.is_finite() {
+        (1.0 / (1.0 + candidate.best_err.max(0.0) / 0.35)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let pair_support = (candidate.valid_pairs as f32 / 12.0).clamp(0.0, 1.0);
+    candidate.confidence * (0.85 + 0.15 * candidate.beam_score)
+        + 0.10 * candidate.beam_score
+        + 0.08 * fit_quality
+        + 0.02 * pair_support
 }
 
 fn rank_estimate_candidates(candidates: &mut SmallVec<[DoaCandidate; 4]>) {
@@ -561,6 +570,8 @@ pub(crate) fn build_multi_source_candidates(
     custom_thresholds: &[(String, f32)],
     custom_views: &[CustomHeadView<'_>],
     max_sources: usize,
+    output_angle_transform: fn(f32) -> f32,
+    output_angle_offset_deg: f32,
 ) -> Vec<MultiSourceCandidate> {
     const HUMAN_LABEL_MIN_SCORE: f32 = 0.08;
 
@@ -630,7 +641,9 @@ pub(crate) fn build_multi_source_candidates(
 
         out.push(MultiSourceCandidate {
             rank: out.len() + 1,
-            angle_deg: candidate.angle_deg,
+            angle_deg: normalize_angle_deg(
+                output_angle_transform(candidate.angle_deg) + output_angle_offset_deg,
+            ),
             label,
             source_type,
             confidence: candidate.confidence,
@@ -687,15 +700,15 @@ pub(crate) fn should_trigger_incident(
 #[cfg(test)]
 mod tests {
     use super::{
-        beam_direction_priority, build_multi_source_candidates, refine_doa_with_beam_evidence,
-        should_trigger_incident, speech_priority_from_frame, BeamDirectionEvidence,
-        MultiSourceLabelType,
+        beam_direction_priority, build_multi_source_candidates, combined_candidate_rank_score,
+        refine_doa_with_beam_evidence, should_trigger_incident, speech_priority_from_frame,
+        BeamDirectionEvidence, MultiSourceLabelType,
     };
     use crate::doa_tracker::{angle_distance_deg, DoaDecisionStatus, DoaFrameDecision};
     use smallvec::SmallVec;
     use yamnet_rust::{
         display::CustomHeadView,
-        spatial::{DoaCandidate, DoaEstimate},
+        spatial::{normalize_angle_deg, DoaCandidate, DoaEstimate},
     };
 
     fn estimate(raw_deg: f32, geometry_deg: f32, secondary_deg: Option<f32>) -> DoaEstimate {
@@ -782,6 +795,33 @@ mod tests {
     }
 
     #[test]
+    fn candidate_rank_score_uses_fit_quality_to_break_rear_lobe_ties() {
+        let true_lobe = DoaCandidate {
+            angle_deg: 180.0,
+            geometry_deg: 180.0,
+            confidence: 0.016,
+            beam_score: 0.32,
+            best_err: 0.12,
+            second_err: 0.20,
+            valid_pairs: 12,
+        };
+        let side_lobe = DoaCandidate {
+            angle_deg: 205.0,
+            geometry_deg: 205.0,
+            confidence: 0.017,
+            beam_score: 0.38,
+            best_err: 0.80,
+            second_err: 0.95,
+            valid_pairs: 8,
+        };
+
+        assert!(
+            combined_candidate_rank_score(&true_lobe) > combined_candidate_rank_score(&side_lobe),
+            "fit quality should break close confidence/beam ties toward the better TDOA fit"
+        );
+    }
+
+    #[test]
     fn multi_source_candidates_prefer_active_custom_labels() {
         let estimate = estimate(10.0, 10.0, Some(84.0));
         let evidence = [
@@ -814,6 +854,8 @@ mod tests {
             &custom_thresholds,
             &custom_views,
             3,
+            normalize_angle_deg,
+            0.0,
         );
 
         assert_eq!(candidates.len(), 2);
@@ -841,7 +883,15 @@ mod tests {
             ..Default::default()
         }];
 
-        let candidates = build_multi_source_candidates(Some(&estimate), &evidence, &[], &[], 3);
+        let candidates = build_multi_source_candidates(
+            Some(&estimate),
+            &evidence,
+            &[],
+            &[],
+            3,
+            normalize_angle_deg,
+            0.0,
+        );
 
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].label, "Crying, sobbing");
@@ -865,7 +915,15 @@ mod tests {
             ..Default::default()
         }];
 
-        let candidates = build_multi_source_candidates(Some(&estimate), &evidence, &[], &[], 3);
+        let candidates = build_multi_source_candidates(
+            Some(&estimate),
+            &evidence,
+            &[],
+            &[],
+            3,
+            normalize_angle_deg,
+            0.0,
+        );
         assert!(candidates.is_empty());
     }
 
@@ -882,7 +940,15 @@ mod tests {
             ..Default::default()
         }];
 
-        let candidates = build_multi_source_candidates(Some(&estimate), &evidence, &[], &[], 3);
+        let candidates = build_multi_source_candidates(
+            Some(&estimate),
+            &evidence,
+            &[],
+            &[],
+            3,
+            normalize_angle_deg,
+            0.0,
+        );
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].label, "Speech");
         assert_eq!(candidates[0].source_type, MultiSourceLabelType::Human);
@@ -905,7 +971,15 @@ mod tests {
             ..Default::default()
         }];
 
-        let candidates = build_multi_source_candidates(Some(&estimate), &evidence, &[], &[], 3);
+        let candidates = build_multi_source_candidates(
+            Some(&estimate),
+            &evidence,
+            &[],
+            &[],
+            3,
+            normalize_angle_deg,
+            0.0,
+        );
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].label, "Speech");
         assert_eq!(candidates[0].source_type, MultiSourceLabelType::Human);

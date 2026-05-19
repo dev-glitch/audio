@@ -4,6 +4,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 RUNTIME_DIR="${REPO_ROOT}/yamnet-rust"
+TUNED_ENV_FILE="${YAMNET_TUNED_ENV_FILE:-${SCRIPT_DIR}/doa_tuned_best.env}"
+
+if [[ -n "${TUNED_ENV_FILE}" && "${TUNED_ENV_FILE}" != "off" && -f "${TUNED_ENV_FILE}" ]]; then
+  # Optional board-local tuner output. It intentionally overrides the installed
+  # service env so a non-sudo tuning run can persist the selected DoA settings.
+  # shellcheck source=/dev/null
+  source "${TUNED_ENV_FILE}"
+fi
 
 MODEL="${YAMNET_MODEL:-${REPO_ROOT}/yamnet_with_embeddings.onnx}"
 CLASS_MAP="${YAMNET_CLASS_MAP:-${REPO_ROOT}/yamnet_class_map.csv}"
@@ -24,6 +32,7 @@ DOA_MIN_CONFIDENCE="${YAMNET_DOA_MIN_CONFIDENCE:-0.00002}"
 DOA_SMOOTH_ALPHA="${YAMNET_DOA_SMOOTH_ALPHA:-0.70}"
 DOA_HOLD_FRAMES="${YAMNET_DOA_HOLD_FRAMES:-2}"
 DOA_SECTOR="${YAMNET_DOA_SECTOR:-full}"
+DOA_OUTPUT_FRAME="${YAMNET_DOA_OUTPUT_FRAME:-uma16-board}"
 MULTI_SOURCE="${YAMNET_MULTI_SOURCE:-on}"
 MAX_SOURCES="${YAMNET_MAX_SOURCES:-3}"
 MULTI_SOURCE_LOG_FILE="${YAMNET_MULTI_SOURCE_LOG_FILE:-/tmp/yamnet-orangepi-multi-source.jsonl}"
@@ -63,6 +72,7 @@ cmd=(
   --doa-smooth-alpha "${DOA_SMOOTH_ALPHA}"
   --doa-hold-frames "${DOA_HOLD_FRAMES}"
   --doa-sector "${DOA_SECTOR}"
+  --doa-output-frame "${DOA_OUTPUT_FRAME}"
 )
 
 if [[ "${supports_multi_source}" == "on" ]]; then

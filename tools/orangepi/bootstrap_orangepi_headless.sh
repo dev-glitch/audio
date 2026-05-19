@@ -12,6 +12,7 @@ REMOTE_REPO="${REMOTE_REPO:-~/yamnet}"
 STARTUP_SILENCE_RMS="${STARTUP_SILENCE_RMS:-0.0015}"
 DOA_MIN_CONFIDENCE="${DOA_MIN_CONFIDENCE:-0.00002}"
 DOA_SECTOR="${DOA_SECTOR:-full}"
+DOA_OUTPUT_FRAME="${DOA_OUTPUT_FRAME:-uma16-board}"
 SPATIAL_CHANNEL_MAP="${SPATIAL_CHANNEL_MAP:-0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}"
 RECOGNITION_LOG_FILE="${RECOGNITION_LOG_FILE:-/tmp/yamnet-orangepi-recognition.csv}"
 DOA_LOG_FILE="${DOA_LOG_FILE:-/tmp/yamnet-orangepi-doa.csv}"
@@ -35,6 +36,7 @@ LIVE_ARGS_DEFAULT=(
   --doa-smooth-alpha 0.70
   --doa-hold-frames 2
   --doa-sector "${DOA_SECTOR}"
+  --doa-output-frame "${DOA_OUTPUT_FRAME}"
   --recognition-log-file "${RECOGNITION_LOG_FILE}"
   --doa-log-file "${DOA_LOG_FILE}"
 )

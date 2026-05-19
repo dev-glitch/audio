@@ -16,7 +16,7 @@ mod validation;
 use crate::capture_runtime::{channel_mode_name, drain_capture_queues, run_startup_silence_check};
 use crate::cli::{
     Args, BackendArg, ChannelArg, CustomHeadCalibrationArg, CustomHeadThresholdSourceArg,
-    DoaLagModeArg, DoaSectorArg, MicPresetArg, ToggleArg,
+    DoaLagModeArg, DoaOutputFrameArg, DoaSectorArg, MicPresetArg, ToggleArg,
 };
 use crate::config::{
     default_capture_capacities, default_ort_threads, detect_runtime_profile,
@@ -65,7 +65,8 @@ use yamnet_rust::{
     resampler::Resampler,
     ring_buffer::{compute_rms, AudioRingBuffer, InterleavedRingBuffer},
     spatial::{
-        DoaSector, MicPreset, SpatialFilterScaffold, TdoaLagMode, LINEAR2_DEFAULT_SPACING_M,
+        normalize_angle_deg, DoaEstimate, DoaSector, MicPreset, SpatialFilterScaffold, TdoaLagMode,
+        LINEAR2_DEFAULT_SPACING_M,
     },
     spatial_calibration::SpatialCalibrationArtifact,
     temporal::{Hysteresis, MovingAverage},
@@ -76,9 +77,45 @@ fn parse_optional_delay_ms(value_ms: f32, arg_name: &str) -> anyhow::Result<Opti
     yamnet_rust::parse_optional_delay_ms(value_ms, arg_name)
 }
 
+fn internal_doa_output_angle(angle_deg: f32) -> f32 {
+    normalize_angle_deg(angle_deg)
+}
+
+fn uma16_board_doa_output_angle(angle_deg: f32) -> f32 {
+    normalize_angle_deg(angle_deg + 90.0)
+}
+
+fn transform_doa_angle_for_output(frame: DoaOutputFrameArg, angle_deg: f32) -> f32 {
+    match frame {
+        DoaOutputFrameArg::Internal => internal_doa_output_angle(angle_deg),
+        DoaOutputFrameArg::Uma16Board => uma16_board_doa_output_angle(angle_deg),
+    }
+}
+
+fn transform_doa_estimate_for_output(
+    estimate: &DoaEstimate,
+    frame: DoaOutputFrameArg,
+) -> DoaEstimate {
+    let mut out = estimate.clone();
+    out.raw_deg = transform_doa_angle_for_output(frame, out.raw_deg);
+    out.geometry_deg = transform_doa_angle_for_output(frame, out.geometry_deg);
+    out.secondary_deg = out
+        .secondary_deg
+        .map(|angle| transform_doa_angle_for_output(frame, angle));
+    for candidate in out.candidates.iter_mut() {
+        candidate.angle_deg = transform_doa_angle_for_output(frame, candidate.angle_deg);
+        candidate.geometry_deg = transform_doa_angle_for_output(frame, candidate.geometry_deg);
+    }
+    out
+}
+
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     validation::validate_cli_args(&args)?;
+    let doa_output_angle_transform: fn(f32) -> f32 = match args.doa_output_frame {
+        DoaOutputFrameArg::Internal => internal_doa_output_angle,
+        DoaOutputFrameArg::Uma16Board => uma16_board_doa_output_angle,
+    };
     let use_artifact_calibration = matches!(
         args.custom_head_calibration,
         CustomHeadCalibrationArg::Artifact
@@ -1476,9 +1513,12 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     ));
                 }
 
+                let output_doa_estimate = doa_estimate.as_ref().map(|estimate| {
+                    transform_doa_estimate_for_output(estimate, args.doa_output_frame)
+                });
                 let doa_decision = if spatial_enabled {
                     doa_tracker.update(
-                        doa_estimate.clone(),
+                        output_doa_estimate,
                         rms,
                         doa_min_rms,
                         args.doa_min_confidence,
@@ -1517,6 +1557,8 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
                     max7219: &mut max7219,
                     doa_estimate: doa_estimate.as_ref(),
                     doa_decision,
+                    doa_output_angle_transform,
+                    doa_output_angle_offset_deg: args.doa_offset_deg,
                     multi_source_enabled,
                     max_sources,
                     used_pipeline_mono,
