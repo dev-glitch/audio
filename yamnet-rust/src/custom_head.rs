@@ -265,35 +265,29 @@ fn parse_json_string(raw: &str, start: usize) -> Result<(String, usize)> {
     }
 
     let mut out = String::new();
-    let mut i = start + 1;
-    let bytes = raw.as_bytes();
-    while i < raw.len() {
-        let b = bytes[i];
-        if b == b'\\' {
-            i += 1;
-            if i >= raw.len() {
+    let mut iter = raw[start + 1..].char_indices();
+    while let Some((idx, ch)) = iter.next() {
+        if ch == '\\' {
+            if let Some((_, esc)) = iter.next() {
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    _ => bail!("Unsupported escape sequence in JSON string"),
+                }
+            } else {
                 bail!("Invalid escape sequence in JSON string");
             }
-            let esc = bytes[i];
-            match esc {
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'/' => out.push('/'),
-                b'b' => out.push('\u{0008}'),
-                b'f' => out.push('\u{000C}'),
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                _ => bail!("Unsupported escape sequence in JSON string"),
-            }
-            i += 1;
-            continue;
+        } else if ch == '"' {
+            return Ok((out, start + 1 + idx + 1));
+        } else {
+            out.push(ch);
         }
-        if b == b'"' {
-            return Ok((out, i + 1));
-        }
-        out.push(b as char);
-        i += 1;
     }
     bail!("Unterminated JSON string")
 }
@@ -335,7 +329,16 @@ fn skip_ws_commas(raw: &str, mut idx: usize, end: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_artifact, CustomHead, CustomHeadArtifact};
+    use super::{parse_artifact, parse_json_string, CustomHead, CustomHeadArtifact};
+
+    #[test]
+    fn test_parse_json_string_utf8() {
+        let raw = "\"hello 世界 \\n test\"";
+        // start is 0
+        let (s, end) = parse_json_string(raw, 0).expect("should parse successfully");
+        assert_eq!(s, "hello 世界 \n test");
+        assert_eq!(end, raw.len());
+    }
 
     #[test]
     fn artifact_parser_and_scorer_work() {
