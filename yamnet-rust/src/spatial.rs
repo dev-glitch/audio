@@ -2535,41 +2535,14 @@ fn estimate_lag_normalized(a: &[f32], b: &[f32], max_lag: i32) -> LagEstimate {
         let a_base = a_start + center_offset;
         let b_base = b_start + center_offset;
 
-        let a_slice = &a[a_base..a_base + n_used];
-        let b_slice = &b[b_base..b_base + n_used];
-
-        let mut sum_ab = 0.0f32;
-        let mut sum_a = 0.0f32;
-        let mut sum_b = 0.0f32;
-        let mut sum_a2 = 0.0f32;
-        let mut sum_b2 = 0.0f32;
-        let mut sampled = 0usize;
-        for k in (0..n_used).step_by(TDOA_CORR_STRIDE) {
-            let av = a_slice[k];
-            let bv = b_slice[k];
-            sum_ab = av.mul_add(bv, sum_ab);
-            sum_a += av;
-            sum_b += bv;
-            sum_a2 = av.mul_add(av, sum_a2);
-            sum_b2 = bv.mul_add(bv, sum_b2);
-            sampled += 1;
-        }
-        if sampled < 64 {
-            continue;
-        }
-
-        let inv_n = 1.0 / sampled as f32;
-        let cov = sum_ab - sum_a * sum_b * inv_n;
-        let var_a = (sum_a2 - sum_a * sum_a * inv_n).max(0.0);
-        let var_b = (sum_b2 - sum_b * sum_b * inv_n).max(0.0);
-        let denom = (var_a * var_b).sqrt().max(1e-12);
-        let corr = cov / denom;
-        if corr > best_corr {
-            second_corr = best_corr;
-            best_corr = corr;
-            best_lag = lag;
-        } else if corr > second_corr {
-            second_corr = corr;
+        if let Some(corr) = compute_centered_corr(a, b, a_base, b_base, n_used) {
+            if corr > best_corr {
+                second_corr = best_corr;
+                best_corr = corr;
+                best_lag = lag;
+            } else if corr > second_corr {
+                second_corr = corr;
+            }
         }
     }
 
@@ -2579,6 +2552,48 @@ fn estimate_lag_normalized(a: &[f32], b: &[f32], max_lag: i32) -> LagEstimate {
         second_corr,
         peak_margin: (best_corr - second_corr).max(0.0),
     }
+}
+
+#[inline]
+fn compute_centered_corr(
+    a: &[f32],
+    b: &[f32],
+    a_base: usize,
+    b_base: usize,
+    n_used: usize,
+) -> Option<f32> {
+    let a_slice = &a[a_base..a_base + n_used];
+    let b_slice = &b[b_base..b_base + n_used];
+
+    let mut sum_ab = 0.0f32;
+    let mut sum_a = 0.0f32;
+    let mut sum_b = 0.0f32;
+    let mut sum_a2 = 0.0f32;
+    let mut sum_b2 = 0.0f32;
+    let mut sampled = 0usize;
+
+    for (av, bv) in a_slice
+        .iter()
+        .step_by(TDOA_CORR_STRIDE)
+        .zip(b_slice.iter().step_by(TDOA_CORR_STRIDE))
+    {
+        sum_ab = av.mul_add(*bv, sum_ab);
+        sum_a += *av;
+        sum_b += *bv;
+        sum_a2 = av.mul_add(*av, sum_a2);
+        sum_b2 = bv.mul_add(*bv, sum_b2);
+        sampled += 1;
+    }
+    if sampled < 64 {
+        return None;
+    }
+
+    let inv_n = 1.0 / sampled as f32;
+    let cov = sum_ab - sum_a * sum_b * inv_n;
+    let var_a = (sum_a2 - sum_a * sum_a * inv_n).max(0.0);
+    let var_b = (sum_b2 - sum_b * sum_b * inv_n).max(0.0);
+    let denom = (var_a * var_b).sqrt().max(1e-12);
+    Some(cov / denom)
 }
 
 #[allow(clippy::too_many_arguments)]
