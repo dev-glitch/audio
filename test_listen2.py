@@ -4,8 +4,18 @@ import math
 from unittest.mock import MagicMock
 
 # Mock numpy before importing listen2
+class MockArray(list):
+    def __getitem__(self, item):
+        if isinstance(item, (list, tuple, type(self))):
+            return type(self)([self[i] for i in item])
+        if isinstance(item, slice):
+            return type(self)(super().__getitem__(item))
+        return super().__getitem__(item)
+
 mock_np = MagicMock()
 mock_np.log10.side_effect = lambda x: math.log10(x)
+mock_np.argpartition.side_effect = lambda arr, kth: MockArray(sorted(range(len(arr)), key=lambda i: arr[i]))
+mock_np.argsort.side_effect = lambda arr: MockArray(sorted(range(len(arr)), key=lambda i: arr[i]))
 sys.modules['numpy'] = mock_np
 sys.modules['sounddevice'] = MagicMock()
 sys.modules['tflite_runtime'] = MagicMock()
@@ -39,6 +49,44 @@ class TestMelConversion(unittest.TestCase):
         mel = 2595.0 * math.log10(1.0 + hz / 700.0)
         calculated_hz = listen2.mel_to_hz(mel)
         self.assertAlmostEqual(calculated_hz, hz, places=5)
+
+class TestFormatPredictions(unittest.TestCase):
+    def setUp(self):
+        # Save globals
+        self.orig_target_classes = listen2.TARGET_CLASSES
+        self.orig_top_k = listen2.TOP_K
+        self.orig_confidence_threshold = listen2.CONFIDENCE_THRESHOLD
+        self.orig_target_threshold = listen2.TARGET_THRESHOLD
+
+        # Override globals for tests
+        listen2.TARGET_CLASSES = {}
+        listen2.TOP_K = 1
+        listen2.CONFIDENCE_THRESHOLD = 0.15
+        listen2.TARGET_THRESHOLD = 0.1
+
+    def tearDown(self):
+        # Restore globals
+        listen2.TARGET_CLASSES = self.orig_target_classes
+        listen2.TOP_K = self.orig_top_k
+        listen2.CONFIDENCE_THRESHOLD = self.orig_confidence_threshold
+        listen2.TARGET_THRESHOLD = self.orig_target_threshold
+
+    def test_short_class_name(self):
+        predictions = MockArray([0.1, 0.9])
+        class_names = {0: "dog", 1: "cat"}
+
+        result = listen2.format_predictions(predictions, class_names)
+        self.assertEqual(result, "    cat:  90.0%")
+
+    def test_long_class_name_truncation(self):
+        predictions = MockArray([0.1, 0.9])
+        long_name = "this is a very very very long class name indeed"
+        class_names = {0: "dog", 1: long_name}
+
+        result = listen2.format_predictions(predictions, class_names)
+        expected_name = long_name[:22] + "..."
+        self.assertEqual(result, f"    {expected_name}:  90.0%")
+
 
 if __name__ == '__main__':
     unittest.main()
