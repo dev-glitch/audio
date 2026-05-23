@@ -118,9 +118,7 @@ impl FeatureExtractor {
                 let windowed = self.padded_waveform[start + j] * self.window[j];
                 self.input_buffer[j] = Complex::new(windowed, 0.0);
             }
-            for j in WIN_LENGTH..N_FFT {
-                self.input_buffer[j] = Complex::zero();
-            }
+            self.input_buffer[WIN_LENGTH..N_FFT].fill(Complex::zero());
 
             self.fft.process_outofplace_with_scratch(
                 &mut self.input_buffer,
