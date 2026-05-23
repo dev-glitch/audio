@@ -273,31 +273,49 @@ fn estimate_lag_normalized(a: &[f32], b: &[f32], max_lag: i32) -> f32 {
         let a_base = a_start + center_offset;
         let b_base = b_start + center_offset;
 
-        let mut sum_ab = 0.0f32;
-        let mut sum_a2 = 0.0f32;
-        let mut sum_b2 = 0.0f32;
-        let mut sampled = 0usize;
-        for k in (0..n_used).step_by(TDOA_CORR_STRIDE) {
-            let av = a[a_base + k];
-            let bv = b[b_base + k];
-            sum_ab += av * bv;
-            sum_a2 += av * av;
-            sum_b2 += bv * bv;
-            sampled += 1;
-        }
-        if sampled < 64 {
-            continue;
-        }
-
-        let denom = (sum_a2 * sum_b2).sqrt().max(1e-12);
-        let corr = sum_ab / denom;
-        if corr > best_corr {
-            best_corr = corr;
-            best_lag = lag;
+        if let Some(corr) = compute_correlation(a, b, a_base, b_base, n_used) {
+            if corr > best_corr {
+                best_corr = corr;
+                best_lag = lag;
+            }
         }
     }
 
     best_lag as f32
+}
+
+fn compute_correlation(
+    a: &[f32],
+    b: &[f32],
+    a_base: usize,
+    b_base: usize,
+    n_used: usize,
+) -> Option<f32> {
+    let mut sum_ab = 0.0f32;
+    let mut sum_a2 = 0.0f32;
+    let mut sum_b2 = 0.0f32;
+    let mut sampled = 0usize;
+
+    let a_slice = &a[a_base..a_base + n_used];
+    let b_slice = &b[b_base..b_base + n_used];
+
+    for (av, bv) in a_slice
+        .iter()
+        .step_by(TDOA_CORR_STRIDE)
+        .zip(b_slice.iter().step_by(TDOA_CORR_STRIDE))
+    {
+        sum_ab += av * bv;
+        sum_a2 += av * av;
+        sum_b2 += bv * bv;
+        sampled += 1;
+    }
+
+    if sampled < 64 {
+        return None;
+    }
+
+    let denom = (sum_a2 * sum_b2).sqrt().max(1e-12);
+    Some(sum_ab / denom)
 }
 
 fn sample_linear(signal: &[f32], idx: f32) -> f32 {
