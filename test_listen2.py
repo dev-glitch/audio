@@ -40,5 +40,33 @@ class TestMelConversion(unittest.TestCase):
         calculated_hz = listen2.mel_to_hz(mel)
         self.assertAlmostEqual(calculated_hz, hz, places=5)
 
+class TestInference(unittest.TestCase):
+    def test_classify(self):
+        # Create a mock interpreter
+        interpreter_mock = MagicMock()
+
+        # Configure get_tensor to return a batch of predictions
+        # e.g., output shape is [1, num_classes]
+        mock_predictions = [0.1, 0.8, 0.1]
+        interpreter_mock.get_tensor.return_value = [mock_predictions]
+
+        # Setup mock inputs and outputs details
+        input_details = [{'index': 42}]
+        output_details = [{'index': 99}]
+
+        # Dummy spectrogram data
+        spectrogram = "fake_spectrogram_data"
+
+        # Call the classify function
+        result = listen2.classify(interpreter_mock, input_details, output_details, spectrogram)
+
+        # Verify the interpreter methods were called with the correct arguments
+        interpreter_mock.set_tensor.assert_called_once_with(42, "fake_spectrogram_data")
+        interpreter_mock.invoke.assert_called_once()
+        interpreter_mock.get_tensor.assert_called_once_with(99)
+
+        # Verify the returned result is the first element of the tensor output
+        self.assertEqual(result, mock_predictions)
+
 if __name__ == '__main__':
     unittest.main()
