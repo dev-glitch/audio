@@ -150,89 +150,36 @@ impl AudioCapture {
         let dropped_samples = Arc::new(AtomicU64::new(0));
         let ch_count = channels as usize;
 
-        let stream = match sample_format {
-            SampleFormat::F32 => build_input_stream::<f32>(
-                &device,
-                &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                interleaved_queue.clone(),
-                interleaved_channels as usize,
-                dropped_samples.clone(),
-            )?,
-            SampleFormat::I16 => build_input_stream::<i16>(
-                &device,
-                &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                interleaved_queue.clone(),
-                interleaved_channels as usize,
-                dropped_samples.clone(),
-            )?,
-            SampleFormat::U16 => build_input_stream::<u16>(
-                &device,
-                &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                interleaved_queue.clone(),
-                interleaved_channels as usize,
-                dropped_samples.clone(),
-            )?,
-            SampleFormat::I8 => build_input_stream::<i8>(
-                &device,
-                &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                interleaved_queue.clone(),
-                interleaved_channels as usize,
-                dropped_samples.clone(),
-            )?,
-            SampleFormat::U8 => build_input_stream::<u8>(
-                &device,
-                &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                interleaved_queue.clone(),
-                interleaved_channels as usize,
-                dropped_samples.clone(),
-            )?,
-            SampleFormat::I32 => build_input_stream::<i32>(
-                &device,
-                &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                interleaved_queue.clone(),
-                interleaved_channels as usize,
-                dropped_samples.clone(),
-            )?,
-            SampleFormat::U32 => build_input_stream::<u32>(
-                &device,
-                &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                interleaved_queue.clone(),
-                interleaved_channels as usize,
-                dropped_samples.clone(),
-            )?,
-            SampleFormat::F64 => build_input_stream::<f64>(
-                &device,
-                &config,
-                channel_mode,
-                ch_count,
-                queue.clone(),
-                interleaved_queue.clone(),
-                interleaved_channels as usize,
-                dropped_samples.clone(),
-            )?,
-            other => anyhow::bail!("Unsupported input sample format: {other}"),
-        };
+        macro_rules! build_stream {
+            ($($format:ident => $type:ty),+) => {
+                match sample_format {
+                    $(
+                        SampleFormat::$format => build_input_stream::<$type>(
+                            &device,
+                            &config,
+                            channel_mode,
+                            ch_count,
+                            queue.clone(),
+                            interleaved_queue.clone(),
+                            interleaved_channels as usize,
+                            dropped_samples.clone(),
+                        )?,
+                    )+
+                    other => anyhow::bail!("Unsupported input sample format: {other}"),
+                }
+            };
+        }
+
+        let stream = build_stream!(
+            F32 => f32,
+            I16 => i16,
+            U16 => u16,
+            I8 => i8,
+            U8 => u8,
+            I32 => i32,
+            U32 => u32,
+            F64 => f64
+        );
 
         stream.play()?;
 
