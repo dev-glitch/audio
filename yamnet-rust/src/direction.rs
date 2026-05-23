@@ -428,7 +428,7 @@ fn combined_candidate_rank_score(candidate: &DoaCandidate) -> f32 {
     };
     let pair_support = (candidate.valid_pairs as f32 / 12.0).clamp(0.0, 1.0);
     candidate.confidence * (0.85 + 0.15 * candidate.beam_score)
-        + 0.10 * candidate.beam_score
+        + 0.14 * candidate.beam_score
         + 0.08 * fit_quality
         + 0.02 * pair_support
 }

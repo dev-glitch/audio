@@ -95,6 +95,15 @@ struct Max7219WriterDiagnostics {
     last_queue_delay_ms: u128,
 }
 
+struct Max7219HealthSnapshot<'a> {
+    status: &'a str,
+    last_error: Option<&'a str>,
+    writes_ok: u64,
+    writes_failed: u64,
+    last_bucket: Option<i32>,
+    diagnostics: Max7219WriterDiagnostics,
+}
+
 impl Max7219Scaffold {
     pub fn new(config: Max7219Config) -> Result<Self> {
         let Max7219Config {
@@ -129,14 +138,14 @@ impl Max7219Scaffold {
             validate_bridge_path(path)?;
         }
 
-        scaffold.write_health_snapshot(
-            "init",
-            None,
-            0,
-            0,
-            None,
-            Max7219WriterDiagnostics::default(),
-        )?;
+        scaffold.write_health_snapshot(Max7219HealthSnapshot {
+            status: "init",
+            last_error: None,
+            writes_ok: 0,
+            writes_failed: 0,
+            last_bucket: None,
+            diagnostics: Max7219WriterDiagnostics::default(),
+        })?;
 
         if scaffold.frame_path.is_some() || scaffold.bridge_path.is_some() {
             scaffold.start_writer_thread()?;
@@ -197,20 +206,20 @@ impl Max7219Scaffold {
             return Ok(());
         }
 
-        self.write_health_snapshot(
-            "healthy",
-            None,
-            1,
-            0,
-            Some(bucket),
-            Max7219WriterDiagnostics {
+        self.write_health_snapshot(Max7219HealthSnapshot {
+            status: "healthy",
+            last_error: None,
+            writes_ok: 1,
+            writes_failed: 0,
+            last_bucket: Some(bucket),
+            diagnostics: Max7219WriterDiagnostics {
                 enqueued: 1,
                 processed: 1,
                 queue_depth: 0,
                 send_failed: 0,
                 last_queue_delay_ms: 0,
             },
-        )
+        })
     }
 
     fn start_writer_thread(&mut self) -> Result<()> {
@@ -256,13 +265,15 @@ impl Max7219Scaffold {
                         writes_ok = writes_ok.saturating_add(1);
                         if let Err(err) = write_health_snapshot(
                             health_path.as_ref(),
-                            "healthy",
-                            None,
-                            writes_ok,
-                            writes_failed,
-                            Some(msg.bucket),
                             bridge_path.as_ref(),
-                            diagnostics,
+                            Max7219HealthSnapshot {
+                                status: "healthy",
+                                last_error: None,
+                                writes_ok,
+                                writes_failed,
+                                last_bucket: Some(msg.bucket),
+                                diagnostics,
+                            },
                         ) {
                             eprintln!("MAX7219 health write error: {}", err);
                         }
@@ -271,13 +282,15 @@ impl Max7219Scaffold {
                         let error_text = errors.join("; ");
                         if let Err(err) = write_health_snapshot(
                             health_path.as_ref(),
-                            "degraded",
-                            Some(&error_text),
-                            writes_ok,
-                            writes_failed,
-                            Some(msg.bucket),
                             bridge_path.as_ref(),
-                            diagnostics,
+                            Max7219HealthSnapshot {
+                                status: "degraded",
+                                last_error: Some(&error_text),
+                                writes_ok,
+                                writes_failed,
+                                last_bucket: Some(msg.bucket),
+                                diagnostics,
+                            },
                         ) {
                             eprintln!("MAX7219 health write error: {}", err);
                         }
@@ -291,24 +304,11 @@ impl Max7219Scaffold {
         Ok(())
     }
 
-    fn write_health_snapshot(
-        &self,
-        status: &str,
-        last_error: Option<&str>,
-        writes_ok: u64,
-        writes_failed: u64,
-        last_bucket: Option<i32>,
-        diagnostics: Max7219WriterDiagnostics,
-    ) -> Result<()> {
+    fn write_health_snapshot(&self, snapshot: Max7219HealthSnapshot<'_>) -> Result<()> {
         write_health_snapshot(
             self.health_path.as_ref(),
-            status,
-            last_error,
-            writes_ok,
-            writes_failed,
-            last_bucket,
             self.bridge_path.as_ref(),
-            diagnostics,
+            snapshot,
         )
     }
 }
@@ -324,13 +324,8 @@ impl Drop for Max7219Scaffold {
 
 fn write_health_snapshot(
     health_path: Option<&PathBuf>,
-    status: &str,
-    last_error: Option<&str>,
-    writes_ok: u64,
-    writes_failed: u64,
-    last_bucket: Option<i32>,
     bridge_path: Option<&PathBuf>,
-    diagnostics: Max7219WriterDiagnostics,
+    snapshot: Max7219HealthSnapshot<'_>,
 ) -> Result<()> {
     let Some(path) = health_path else {
         return Ok(());
@@ -343,22 +338,37 @@ fn write_health_snapshot(
 
     let mut out = String::new();
     out.push_str(&format!("timestamp_ms={epoch_ms}\n"));
-    out.push_str(&format!("status={status}\n"));
-    out.push_str(&format!("writes_ok={writes_ok}\n"));
-    out.push_str(&format!("writes_failed={writes_failed}\n"));
-    out.push_str(&format!("writer_enqueued={}\n", diagnostics.enqueued));
-    out.push_str(&format!("writer_processed={}\n", diagnostics.processed));
-    out.push_str(&format!("writer_queue_depth={}\n", diagnostics.queue_depth));
-    out.push_str(&format!("writer_send_failed={}\n", diagnostics.send_failed));
+    out.push_str(&format!("status={}\n", snapshot.status));
+    out.push_str(&format!("writes_ok={}\n", snapshot.writes_ok));
+    out.push_str(&format!("writes_failed={}\n", snapshot.writes_failed));
+    out.push_str(&format!(
+        "writer_enqueued={}\n",
+        snapshot.diagnostics.enqueued
+    ));
+    out.push_str(&format!(
+        "writer_processed={}\n",
+        snapshot.diagnostics.processed
+    ));
+    out.push_str(&format!(
+        "writer_queue_depth={}\n",
+        snapshot.diagnostics.queue_depth
+    ));
+    out.push_str(&format!(
+        "writer_send_failed={}\n",
+        snapshot.diagnostics.send_failed
+    ));
     out.push_str(&format!(
         "writer_last_queue_delay_ms={}\n",
-        diagnostics.last_queue_delay_ms
+        snapshot.diagnostics.last_queue_delay_ms
     ));
-    out.push_str(&format!("last_bucket={}\n", last_bucket.unwrap_or(-1)));
+    out.push_str(&format!(
+        "last_bucket={}\n",
+        snapshot.last_bucket.unwrap_or(-1)
+    ));
     if let Some(bridge) = bridge_path {
         out.push_str(&format!("bridge_path={}\n", bridge.display()));
     }
-    if let Some(err) = last_error {
+    if let Some(err) = snapshot.last_error {
         out.push_str(&format!("last_error={err}\n"));
     }
 

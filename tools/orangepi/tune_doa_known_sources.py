@@ -39,6 +39,7 @@ class TrialConfig:
     smooth_alpha: float
     hold_frames: int
     min_confidence: float
+    min_valid_pairs: int | None
     max_sources: int
     num_beams: int
     spatial_channel_map: str
@@ -75,6 +76,9 @@ class TrialConfig:
             "YAMNET_DOA_SMOOTH_ALPHA": f"{self.smooth_alpha:g}",
             "YAMNET_DOA_HOLD_FRAMES": str(self.hold_frames),
             "YAMNET_DOA_MIN_CONFIDENCE": f"{self.min_confidence:g}",
+            "YAMNET_DOA_MIN_VALID_PAIRS": ""
+            if self.min_valid_pairs is None
+            else str(self.min_valid_pairs),
             "YAMNET_MAX_SOURCES": str(self.max_sources),
             "YAMNET_NUM_BEAMS": str(self.num_beams),
             "YAMNET_SPATIAL_CHANNEL_MAP": self.spatial_channel_map,
@@ -260,6 +264,14 @@ def parse_args() -> argparse.Namespace:
         help="Comma-separated YAMNET_DOA_MIN_CONFIDENCE grid override.",
     )
     parser.add_argument(
+        "--min-valid-pairs",
+        default=None,
+        help=(
+            "Comma-separated YAMNET_DOA_MIN_VALID_PAIRS grid override. "
+            "Use low values only for low_pairs/beam-scan diagnostics."
+        ),
+    )
+    parser.add_argument(
         "--channel-maps",
         default=None,
         help=(
@@ -367,6 +379,21 @@ def parse_float_grid(value: str, field_name: str) -> list[float]:
     return parsed
 
 
+def parse_int_grid(value: str, field_name: str) -> list[int]:
+    parsed = []
+    for part in value.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        number = int(part)
+        if number < 0:
+            raise ValueError(f"{field_name} contains negative value: {part}")
+        parsed.append(number)
+    if not parsed:
+        raise ValueError(f"{field_name} must contain at least one value")
+    return parsed
+
+
 def parse_channel_maps(value: str | None, default_maps: list[str]) -> list[str]:
     if value is None:
         maps = list(default_maps)
@@ -410,6 +437,7 @@ def candidate_configs(args: argparse.Namespace) -> list[TrialConfig]:
         alphas = [0.70]
         holds = [2]
         min_confs = [0.00002]
+        min_valid_pairs_values = [None]
         max_sources_values = [3]
         channel_maps = [identity_map]
         offsets = [0.0]
@@ -424,6 +452,7 @@ def candidate_configs(args: argparse.Namespace) -> list[TrialConfig]:
         alphas = [0.55, 0.70, 0.85, 0.90]
         holds = [2, 4, 6, 8, 10]
         min_confs = [0.00001, 0.00002, 0.00005]
+        min_valid_pairs_values = [None]
         max_sources_values = [3]
         channel_maps = [identity_map]
         offsets = [0.0]
@@ -436,6 +465,7 @@ def candidate_configs(args: argparse.Namespace) -> list[TrialConfig]:
         alphas = [0.70, 0.55, 0.85]
         holds = [2, 4, 6]
         min_confs = [0.00002, 0.00001]
+        min_valid_pairs_values = [None]
         max_sources_values = [3, 4]
         channel_maps = [identity_map, half_swap_map, even_odd_swap_map, reversed_map]
         offsets = [0.0, -10.0, 10.0]
@@ -448,6 +478,7 @@ def candidate_configs(args: argparse.Namespace) -> list[TrialConfig]:
         alphas = [0.70, 0.55, 0.85]
         holds = [2, 4, 6]
         min_confs = [0.00002, 0.00001]
+        min_valid_pairs_values = [None]
         max_sources_values = [3, 4]
         channel_maps = [identity_map, half_swap_map, even_odd_swap_map]
         offsets = [0.0]
@@ -468,6 +499,8 @@ def candidate_configs(args: argparse.Namespace) -> list[TrialConfig]:
         holds = [int(value) for value in parse_float_grid(args.hold_frames, "--hold-frames")]
     if args.min_confidences is not None:
         min_confs = parse_float_grid(args.min_confidences, "--min-confidences")
+    if args.min_valid_pairs is not None:
+        min_valid_pairs_values = parse_int_grid(args.min_valid_pairs, "--min-valid-pairs")
     channel_maps = parse_channel_maps(args.channel_maps, channel_maps)
 
     configs: list[TrialConfig] = []
@@ -476,6 +509,7 @@ def candidate_configs(args: argparse.Namespace) -> list[TrialConfig]:
         alpha,
         hold,
         min_conf,
+        min_valid_pairs,
         max_sources,
         channel_map,
         offset,
@@ -488,6 +522,7 @@ def candidate_configs(args: argparse.Namespace) -> list[TrialConfig]:
         alphas,
         holds,
         min_confs,
+        min_valid_pairs_values,
         max_sources_values,
         channel_maps,
         offsets,
@@ -508,6 +543,7 @@ def candidate_configs(args: argparse.Namespace) -> list[TrialConfig]:
         profile_name = room_profile or "default"
         lag_name = lag_mode or "default"
         vote_name = band_vote or "default"
+        pairs_name = "default" if min_valid_pairs is None else str(min_valid_pairs)
         profile_changes = sum(
             [
                 channel_map != identity_map,
@@ -524,7 +560,7 @@ def candidate_configs(args: argparse.Namespace) -> list[TrialConfig]:
             TrialConfig(
                 name=(
                     f"scan{beam_step:g}_alpha{alpha:g}_hold{hold}_"
-                    f"conf{min_conf:g}_src{max_sources}_map{map_name}_"
+                    f"conf{min_conf:g}_pairs{pairs_name}_src{max_sources}_map{map_name}_"
                     f"off{offset:g}_band{band_name}_room{profile_name}_"
                     f"lag{lag_name}_vote{vote_name}"
                 ),
@@ -532,6 +568,7 @@ def candidate_configs(args: argparse.Namespace) -> list[TrialConfig]:
                 smooth_alpha=alpha,
                 hold_frames=hold,
                 min_confidence=min_conf,
+                min_valid_pairs=min_valid_pairs,
                 max_sources=max_sources,
                 num_beams=3,
                 spatial_channel_map=channel_map,
@@ -551,6 +588,7 @@ def candidate_configs(args: argparse.Namespace) -> list[TrialConfig]:
             cfg.smooth_alpha != 0.70,
             cfg.hold_frames != 2,
             cfg.min_confidence != 0.00002,
+            cfg.min_valid_pairs is not None,
             cfg.max_sources != 3,
             cfg.spatial_channel_map != identity_map,
             explicit_offset_order.get(cfg.doa_offset_deg, 0)
@@ -966,6 +1004,7 @@ def config_export(config: TrialConfig) -> str:
         ("YAMNET_DOA_SMOOTH_ALPHA", env["YAMNET_DOA_SMOOTH_ALPHA"]),
         ("YAMNET_DOA_HOLD_FRAMES", env["YAMNET_DOA_HOLD_FRAMES"]),
         ("YAMNET_DOA_MIN_CONFIDENCE", env["YAMNET_DOA_MIN_CONFIDENCE"]),
+        ("YAMNET_DOA_MIN_VALID_PAIRS", env["YAMNET_DOA_MIN_VALID_PAIRS"]),
         ("YAMNET_MAX_SOURCES", env["YAMNET_MAX_SOURCES"]),
         ("YAMNET_NUM_BEAMS", env["YAMNET_NUM_BEAMS"]),
         ("YAMNET_SPATIAL_CHANNEL_MAP", env["YAMNET_SPATIAL_CHANNEL_MAP"]),
@@ -987,6 +1026,7 @@ def write_best_env_file(
         "YAMNET_DOA_SMOOTH_ALPHA",
         "YAMNET_DOA_HOLD_FRAMES",
         "YAMNET_DOA_MIN_CONFIDENCE",
+        "YAMNET_DOA_MIN_VALID_PAIRS",
         "YAMNET_MAX_SOURCES",
         "YAMNET_NUM_BEAMS",
         "YAMNET_SPATIAL_CHANNEL_MAP",
@@ -1029,6 +1069,7 @@ def promotion_payload(
         "YAMNET_DOA_SMOOTH_ALPHA",
         "YAMNET_DOA_HOLD_FRAMES",
         "YAMNET_DOA_MIN_CONFIDENCE",
+        "YAMNET_DOA_MIN_VALID_PAIRS",
         "YAMNET_MAX_SOURCES",
         "YAMNET_NUM_BEAMS",
         "YAMNET_SPATIAL_CHANNEL_MAP",

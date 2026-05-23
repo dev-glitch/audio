@@ -32,7 +32,8 @@ Observed results:
 Current recommendation:
 - Keep ONNX as the primary backend.
 - Prefer batched ONNX for the multi-beam path; host data shows a clear win with no sign of deadline pressure.
-- Treat the current `0.48 s` hop budget as comfortable on host hardware; there is no offline evidence that spatial hot-path optimization is urgent before the next Orange Pi session.
+- Treat the current `0.48 s` hop budget as comfortable on host hardware; the delay-and-sum inner loop has a host-safe fast path now, but target impact still needs Orange Pi measurement.
+- Use the launcher env knobs for target trials instead of editing the service: `YAMNET_PIPELINE=on`, `YAMNET_ORT_THREADS=1|2|4`, `YAMNET_BEAM_BATCH=on|off`, `YAMNET_DOA_BAND_VOTING=off`, and `YAMNET_DOA_BAND_COUNT=1`.
 - When invoking `spatial_path_bench` from the repo root with `--manifest-path`, pass `--model yamnet_with_embeddings.onnx` explicitly so the model path resolves correctly.
 
 ## Baseline Capture Template
@@ -66,6 +67,7 @@ Mode:
 - Stage ms (mean/p95):
 - Loop ms (mean/p95):
 - Frame period ms (mean/p95):
+- Known-angle DoA p90 error:
 
 ### Notes
 - queue spikes:
@@ -80,3 +82,4 @@ Mode:
 - Batched ONNX should only replace per-beam ONNX if `onnx_failures` does not increase and p95 inference time improves in the same topology.
 - Pipeline mode should only replace synchronous mono mode if end-to-end loop p95 does not regress and pipeline drop counters remain at zero.
 - Spatial pipeline mode should only replace synchronous spatial ONNX if DoA responsiveness remains acceptable and `pipeline_submit_drops` / `pipeline_stale_results` stay near zero on the target topology.
+- DoA band-voting reductions should only replace defaults if p95/p90 timing improves and known-angle p90 error remains within the active target, currently `<=5 deg` per source after warmup.

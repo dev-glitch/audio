@@ -118,9 +118,10 @@ pub(crate) struct Args {
     #[arg(long, value_enum, default_value_t = ToggleArg::On)]
     pub(crate) beam_batch: ToggleArg,
 
-    /// Enable asynchronous mono pipeline (FFT worker + inference worker).
+    /// Enable asynchronous ONNX pipeline.
     ///
-    /// This mode is currently applied only for mono/non-spatial ONNX execution.
+    /// Mono mode uses FFT + inference workers; spatial mode stages prepared beam
+    /// spectrogram batches on a background inference worker.
     #[arg(long, default_value_t = false)]
     pub(crate) pipeline: bool,
 
@@ -350,6 +351,13 @@ pub(crate) struct Args {
     /// Minimum confidence required before accepting a new DoA estimate.
     #[arg(long, default_value_t = 0.15)]
     pub(crate) doa_min_confidence: f32,
+
+    /// Minimum pair support required before accepting a new DoA estimate.
+    ///
+    /// Defaults to a geometry-derived floor (6 for 16-channel UMA). Lower this only for
+    /// beam-scan/known-angle diagnostics when logs show `reason=low_pairs`.
+    #[arg(long)]
+    pub(crate) doa_min_valid_pairs: Option<usize>,
 
     /// Pair-consensus inlier threshold in samples during DoA refinement.
     #[arg(long)]

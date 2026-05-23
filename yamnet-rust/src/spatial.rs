@@ -413,7 +413,7 @@ impl SpatialFilterScaffold {
         }
     }
 
-    pub fn process_mono<F>(&mut self, mono_chunk: &[f32], mut per_beam: F)
+    fn process_mono<F>(&mut self, mono_chunk: &[f32], mut per_beam: F)
     where
         F: FnMut(usize, Option<f32>, &[f32]),
     {
@@ -460,6 +460,7 @@ impl SpatialFilterScaffold {
             self.doa_config,
             &mut self.gcc_phat,
             false, // spectra not cached yet — compute channel FFTs
+            None,
         );
         let mut primary_doa = estimate_doa_with_band_voting(
             self.sample_rate,
@@ -543,11 +544,8 @@ impl SpatialFilterScaffold {
         // Channel-major loop order: stream through each channel's samples
         // contiguously for cache-friendly sequential reads.
         for (ch_idx, ch) in channels.iter().take(used_channels).enumerate() {
-            let delay = delay_samples[ch_idx];
-            for (n, dst) in self.beam_buffer.iter_mut().enumerate() {
-                // x_i(t) = s(t - tau_i), so align via x_i(t + tau_i)
-                *dst += sample_linear(ch, n as f32 + delay);
-            }
+            // x_i(t) = s(t - tau_i), so align via x_i(t + tau_i).
+            add_delayed_channel_to_beam(&mut self.beam_buffer, ch, delay_samples[ch_idx]);
         }
         // Normalize after all channels are accumulated.
         for dst in self.beam_buffer.iter_mut() {
@@ -629,6 +627,45 @@ impl SpatialFilterScaffold {
                 self.beam_delays.push(tau * fs);
             }
         }
+    }
+}
+
+fn add_delayed_channel_to_beam(dst: &mut [f32], channel: &[f32], delay: f32) {
+    if channel.is_empty() {
+        return;
+    }
+    if !delay.is_finite() {
+        for (n, out) in dst.iter_mut().enumerate() {
+            *out += sample_linear(channel, n as f32 + delay);
+        }
+        return;
+    }
+
+    let last = channel.len() - 1;
+    if last == 0 {
+        let sample = channel[0];
+        for out in dst.iter_mut() {
+            *out += sample;
+        }
+        return;
+    }
+
+    let base_f = delay.floor();
+    let frac = delay - base_f;
+    let base = base_f as isize;
+    let last_i = last as isize;
+
+    for (n, out) in dst.iter_mut().enumerate() {
+        let i0 = n as isize + base;
+        let sample = if i0 < 0 {
+            channel[0]
+        } else if i0 >= last_i {
+            channel[last]
+        } else {
+            let idx = i0 as usize;
+            frac.mul_add(channel[idx + 1] - channel[idx], channel[idx])
+        };
+        *out += sample;
     }
 }
 
@@ -891,6 +928,7 @@ fn estimate_pairwise_lags_into(
     doa_config: SpatialDoaConfig,
     gcc_phat: &mut GccPhatWorkspace,
     spectra_cached: bool,
+    filter_lags: Option<&[PairLag]>,
 ) {
     let pairs = used_channels.saturating_sub(1) * used_channels / 2;
     out.clear();
@@ -910,45 +948,103 @@ fn estimate_pairwise_lags_into(
     } else {
         usize::MAX
     };
-    for meta in pair_meta_sorted {
-        if meta.i >= used_channels || meta.j >= used_channels {
-            continue;
-        }
-        let lag = match doa_config.lag_mode {
-            TdoaLagMode::XCorr => {
-                estimate_lag_normalized(channels[meta.i], channels[meta.j], max_lag)
+
+    if let Some(filter) = filter_lags {
+        for lag in filter {
+            let meta = match pair_meta_sorted
+                .iter()
+                .find(|m| m.i == lag.i && m.j == lag.j)
+            {
+                Some(m) => m,
+                None => continue,
+            };
+            if meta.i >= used_channels || meta.j >= used_channels {
+                continue;
             }
-            TdoaLagMode::GccPhat => gcc_phat.estimate_lag(
-                meta.i,
-                meta.j,
-                sample_rate,
-                doa_config.gcc_phat_min_hz,
-                doa_config.gcc_phat_max_hz,
-                max_lag,
-            ),
-        };
-        if lag.best_corr < min_best_corr || lag.peak_margin <= min_peak_margin {
-            continue;
+            let lag_res = match doa_config.lag_mode {
+                TdoaLagMode::XCorr => {
+                    estimate_lag_normalized(channels[meta.i], channels[meta.j], max_lag)
+                }
+                TdoaLagMode::GccPhat => gcc_phat.estimate_lag(
+                    meta.i,
+                    meta.j,
+                    sample_rate,
+                    doa_config.gcc_phat_min_hz,
+                    doa_config.gcc_phat_max_hz,
+                    max_lag,
+                ),
+            };
+            if lag_res.best_corr < min_best_corr || lag_res.peak_margin <= min_peak_margin {
+                continue;
+            }
+            let quality = pair_quality_raw(lag_res.best_corr, lag_res.peak_margin);
+            let consistency = tdoa_peak_consistency_score(
+                lag_res.best_corr,
+                lag_res.second_corr,
+                lag_res.peak_margin,
+            );
+            let weight = meta.weight * meta.geometry_weight * quality * consistency;
+            if !weight.is_finite() || weight <= 0.0 {
+                continue;
+            }
+            out.push(PairLag {
+                i: meta.i,
+                j: meta.j,
+                lag_samples: lag_res.lag_samples,
+                distance_weight: meta.weight,
+                weight,
+                best_corr: lag_res.best_corr,
+                second_corr: lag_res.second_corr,
+                peak_margin: lag_res.peak_margin,
+            });
+            if out.len() >= pair_cap {
+                break;
+            }
         }
-        let quality = pair_quality_raw(lag.best_corr, lag.peak_margin);
-        let consistency =
-            tdoa_peak_consistency_score(lag.best_corr, lag.second_corr, lag.peak_margin);
-        let weight = meta.weight * meta.geometry_weight * quality * consistency;
-        if !weight.is_finite() || weight <= 0.0 {
-            continue;
-        }
-        out.push(PairLag {
-            i: meta.i,
-            j: meta.j,
-            lag_samples: lag.lag_samples,
-            distance_weight: meta.weight,
-            weight,
-            best_corr: lag.best_corr,
-            second_corr: lag.second_corr,
-            peak_margin: lag.peak_margin,
-        });
-        if out.len() >= pair_cap {
-            break;
+    } else {
+        for meta in pair_meta_sorted {
+            if meta.i >= used_channels || meta.j >= used_channels {
+                continue;
+            }
+            let lag_res = match doa_config.lag_mode {
+                TdoaLagMode::XCorr => {
+                    estimate_lag_normalized(channels[meta.i], channels[meta.j], max_lag)
+                }
+                TdoaLagMode::GccPhat => gcc_phat.estimate_lag(
+                    meta.i,
+                    meta.j,
+                    sample_rate,
+                    doa_config.gcc_phat_min_hz,
+                    doa_config.gcc_phat_max_hz,
+                    max_lag,
+                ),
+            };
+            if lag_res.best_corr < min_best_corr || lag_res.peak_margin <= min_peak_margin {
+                continue;
+            }
+            let quality = pair_quality_raw(lag_res.best_corr, lag_res.peak_margin);
+            let consistency = tdoa_peak_consistency_score(
+                lag_res.best_corr,
+                lag_res.second_corr,
+                lag_res.peak_margin,
+            );
+            let weight = meta.weight * meta.geometry_weight * quality * consistency;
+            if !weight.is_finite() || weight <= 0.0 {
+                continue;
+            }
+            out.push(PairLag {
+                i: meta.i,
+                j: meta.j,
+                lag_samples: lag_res.lag_samples,
+                distance_weight: meta.weight,
+                weight,
+                best_corr: lag_res.best_corr,
+                second_corr: lag_res.second_corr,
+                peak_margin: lag_res.peak_margin,
+            });
+            if out.len() >= pair_cap {
+                break;
+            }
         }
     }
 }
@@ -990,7 +1086,7 @@ fn estimate_doa_two_stage(
         return DoaEstimate::invalid(coarse_best.angle_deg);
     };
 
-    if candidates.len() >= 1 && observed.len() >= RESIDUAL_PASS_MIN_OBSERVED_PAIRS {
+    if !candidates.is_empty() && observed.len() >= RESIDUAL_PASS_MIN_OBSERVED_PAIRS {
         let primary_confidence = candidates[0].confidence;
         let residual_observed = build_residual_observed_pairs(
             observed,
@@ -1174,6 +1270,7 @@ fn estimate_doa_with_band_voting(
             band_config,
             gcc_phat,
             true, // spectra already cached from full-band pass
+            Some(full_band_lags),
         );
         if tmp_band_lags.len() < full_band.valid_pairs.clamp(1, 2) {
             continue;
@@ -2274,7 +2371,7 @@ fn stabilize_estimate_candidates(
     }
 
     tracks.clear();
-    tracks.extend(next_tracks.into_iter());
+    tracks.extend(next_tracks);
     distinct
 }
 
@@ -3170,13 +3267,14 @@ fn uma16_geometry_mirrored() -> Vec<MicPosition> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_angle_grid_deg, build_angle_grid_deg_for_sector, build_ranked_doa_candidates,
-        build_residual_observed_pairs, default_geometry, estimate_doa_from_lags,
-        estimate_doa_two_stage, estimate_ranked_doa_candidates_from_observed, linear2_geometry,
-        normalize_angle_deg, refresh_estimate_from_candidates, sample_linear,
-        stabilize_estimate_candidates, uma16_geometry, uma16_geometry_mirrored, DoaCandidate,
-        DoaEstimate, DoaSector, GccPhatWorkspace, PairLag, RefinedDoaCandidate, SpatialDoaConfig,
-        SpatialFilterScaffold, TdoaLagMode, TrackedDoaCandidate,
+        add_delayed_channel_to_beam, build_angle_grid_deg, build_angle_grid_deg_for_sector,
+        build_ranked_doa_candidates, build_residual_observed_pairs, default_geometry,
+        estimate_doa_from_lags, estimate_doa_two_stage,
+        estimate_ranked_doa_candidates_from_observed, linear2_geometry, normalize_angle_deg,
+        refresh_estimate_from_candidates, sample_linear, stabilize_estimate_candidates,
+        uma16_geometry, uma16_geometry_mirrored, DoaCandidate, DoaEstimate, DoaSector,
+        GccPhatWorkspace, PairLag, RefinedDoaCandidate, SpatialDoaConfig, SpatialFilterScaffold,
+        TdoaLagMode, TrackedDoaCandidate,
     };
     use smallvec::{smallvec, SmallVec};
 
@@ -3357,6 +3455,22 @@ mod tests {
         let v = [0.0f32, 10.0];
         let mid = sample_linear(&v, 0.5);
         assert!((mid - 5.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn delayed_channel_accumulation_matches_linear_sampler() {
+        let channel = [0.0f32, 3.0, 7.0, 9.0, 12.0];
+        for delay in [-2.25, -0.5, 0.0, 0.25, 1.75, 4.0, 8.5] {
+            let mut got = vec![1.0f32; 8];
+            let mut expected = vec![1.0f32; 8];
+            add_delayed_channel_to_beam(&mut got, &channel, delay);
+            for (n, out) in expected.iter_mut().enumerate() {
+                *out += sample_linear(&channel, n as f32 + delay);
+            }
+            for (a, b) in got.iter().zip(expected.iter()) {
+                assert!((a - b).abs() < 1e-6, "delay={delay} got={a} expected={b}");
+            }
+        }
     }
 
     #[test]

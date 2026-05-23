@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 RUNTIME_DIR="${REPO_ROOT}/yamnet-rust"
+RUNTIME_BIN="${RUNTIME_DIR}/target/release/yamnet-rust"
 TUNED_ENV_FILE="${YAMNET_TUNED_ENV_FILE:-${SCRIPT_DIR}/doa_tuned_best.env}"
 
 if [[ -n "${TUNED_ENV_FILE}" && "${TUNED_ENV_FILE}" != "off" && -f "${TUNED_ENV_FILE}" ]]; then
@@ -29,6 +30,7 @@ STARTUP_SILENCE_RMS="${YAMNET_STARTUP_SILENCE_RMS:-0.0015}"
 MIN_RMS="${YAMNET_MIN_RMS:-0.0001}"
 DOA_MIN_RMS="${YAMNET_DOA_MIN_RMS:-0.0002}"
 DOA_MIN_CONFIDENCE="${YAMNET_DOA_MIN_CONFIDENCE:-0.00002}"
+DOA_MIN_VALID_PAIRS="${YAMNET_DOA_MIN_VALID_PAIRS:-}"
 DOA_SMOOTH_ALPHA="${YAMNET_DOA_SMOOTH_ALPHA:-0.70}"
 DOA_HOLD_FRAMES="${YAMNET_DOA_HOLD_FRAMES:-2}"
 DOA_SECTOR="${YAMNET_DOA_SECTOR:-full}"
@@ -37,23 +39,73 @@ MULTI_SOURCE="${YAMNET_MULTI_SOURCE:-on}"
 MAX_SOURCES="${YAMNET_MAX_SOURCES:-3}"
 MULTI_SOURCE_LOG_FILE="${YAMNET_MULTI_SOURCE_LOG_FILE:-/tmp/yamnet-orangepi-multi-source.jsonl}"
 UMA_CAPTURE_VOLUME="${YAMNET_UMA_CAPTURE_VOLUME:-127}"
+ORT_THREADS="${YAMNET_ORT_THREADS:-}"
+BEAM_BATCH="${YAMNET_BEAM_BATCH:-}"
+PIPELINE="${YAMNET_PIPELINE:-}"
+PIPELINE_QUEUE_DEPTH="${YAMNET_PIPELINE_QUEUE_DEPTH:-}"
+DOA_LAG_MODE="${YAMNET_DOA_LAG_MODE:-}"
+DOA_BAND_VOTING="${YAMNET_DOA_BAND_VOTING:-}"
+DOA_BAND_COUNT="${YAMNET_DOA_BAND_COUNT:-}"
+DOA_BEAM_SCAN="${YAMNET_DOA_BEAM_SCAN:-}"
+DOA_BEAM_SCAN_STEP_DEG="${YAMNET_DOA_BEAM_SCAN_STEP_DEG:-}"
 LATENCY_LOG_FILE="${YAMNET_LATENCY_LOG_FILE:-}"
 RECOGNITION_LOG_FILE="${YAMNET_RECOGNITION_LOG_FILE:-/tmp/yamnet-orangepi-recognition.csv}"
 DOA_LOG_FILE="${YAMNET_DOA_LOG_FILE:-/tmp/yamnet-orangepi-doa.csv}"
 MAX7219_FRAME_FILE="${YAMNET_MAX7219_FRAME_FILE:-}"
 EXTRA_ARGS="${YAMNET_EXTRA_ARGS:-}"
 supports_multi_source="off"
+RUNTIME_HELP=""
+
+runtime_supports_flag() {
+  local flag="$1"
+  grep -q -- "${flag}" <<<"${RUNTIME_HELP}"
+}
+
+append_supported_value_flag() {
+  local flag="$1"
+  local value="$2"
+  [[ -n "${value}" ]] || return 0
+  if runtime_supports_flag "${flag}"; then
+    cmd+=("${flag}" "${value}")
+  else
+    printf 'Warning: runtime does not support %s; ignoring requested value\n' "${flag}" >&2
+  fi
+}
+
+append_supported_switch_flag() {
+  local flag="$1"
+  local value="$2"
+  local value_lc
+  value_lc="$(printf '%s' "${value}" | tr '[:upper:]' '[:lower:]')"
+  case "${value_lc}" in
+    ""|"0"|"off"|"false"|"no")
+      return 0
+      ;;
+    "1"|"on"|"true"|"yes")
+      if runtime_supports_flag "${flag}"; then
+        cmd+=("${flag}")
+      else
+        printf 'Warning: runtime does not support %s; ignoring requested switch\n' "${flag}" >&2
+      fi
+      ;;
+    *)
+      printf 'Warning: invalid boolean value for %s: %s\n' "${flag}" "${value}" >&2
+      ;;
+  esac
+}
 
 if command -v amixer >/dev/null 2>&1; then
   amixer -c UMA16v2 sset 'Mic',0 "${UMA_CAPTURE_VOLUME}" cap >/dev/null 2>&1 || true
 fi
 
-if "${RUNTIME_DIR}/target/release/yamnet-rust" --help 2>&1 | grep -q -- '--multi-source'; then
+RUNTIME_HELP="$("${RUNTIME_BIN}" --help 2>&1 || true)"
+
+if runtime_supports_flag '--multi-source'; then
   supports_multi_source="on"
 fi
 
 cmd=(
-  "${RUNTIME_DIR}/target/release/yamnet-rust"
+  "${RUNTIME_BIN}"
   --model "${MODEL}"
   --class-map "${CLASS_MAP}"
   --custom-head "${CUSTOM_HEAD}"
@@ -82,6 +134,17 @@ if [[ "${supports_multi_source}" == "on" ]]; then
     --multi-source-log-file "${MULTI_SOURCE_LOG_FILE}"
   )
 fi
+
+append_supported_value_flag --ort-threads "${ORT_THREADS}"
+append_supported_value_flag --beam-batch "${BEAM_BATCH}"
+append_supported_switch_flag --pipeline "${PIPELINE}"
+append_supported_value_flag --pipeline-queue-depth "${PIPELINE_QUEUE_DEPTH}"
+append_supported_value_flag --doa-lag-mode "${DOA_LAG_MODE}"
+append_supported_value_flag --doa-band-voting "${DOA_BAND_VOTING}"
+append_supported_value_flag --doa-band-count "${DOA_BAND_COUNT}"
+append_supported_value_flag --doa-beam-scan "${DOA_BEAM_SCAN}"
+append_supported_value_flag --doa-beam-scan-step-deg "${DOA_BEAM_SCAN_STEP_DEG}"
+append_supported_value_flag --doa-min-valid-pairs "${DOA_MIN_VALID_PAIRS}"
 
 if [[ -n "${SPATIAL_CHANNEL_MAP}" ]]; then
   cmd+=(--spatial-channel-map "${SPATIAL_CHANNEL_MAP}")

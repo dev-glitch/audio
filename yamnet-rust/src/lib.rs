@@ -21,7 +21,6 @@ pub mod ring_buffer;
 pub mod rknn_runtime;
 pub mod runtime_log_report;
 pub mod runtime_log_tools;
-pub mod seed_sweep;
 pub mod spatial;
 pub mod spatial_calibration;
 pub mod speed_pass_compare;

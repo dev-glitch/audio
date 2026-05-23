@@ -408,6 +408,20 @@ pub(crate) fn min_required_doa_pairs(spatial_channels: usize) -> usize {
     floor.min(total_pairs)
 }
 
+pub(crate) fn resolve_doa_min_valid_pairs(
+    spatial_enabled: bool,
+    spatial_channels: usize,
+    user_override: Option<usize>,
+) -> usize {
+    if !spatial_enabled {
+        return 0;
+    }
+    let total_pairs = spatial_channels.saturating_sub(1) * spatial_channels / 2;
+    user_override
+        .unwrap_or_else(|| min_required_doa_pairs(spatial_channels))
+        .min(total_pairs)
+}
+
 pub(crate) fn resolve_custom_head_thresholds(
     source: CustomHeadThresholdSourceArg,
     global_on: f32,
@@ -451,9 +465,9 @@ pub(crate) fn resolve_spatial_channels(
 mod tests {
     use super::{
         min_required_doa_pairs, resolve_audio_tuning, resolve_custom_head_thresholds,
-        resolve_detection_tuning, resolve_doa_min_rms, resolve_doa_tracker_config,
-        resolve_spatial_channels, resolve_spatial_doa_config, AdaptiveIdleConfig,
-        AdaptiveIdleController,
+        resolve_detection_tuning, resolve_doa_min_rms, resolve_doa_min_valid_pairs,
+        resolve_doa_tracker_config, resolve_spatial_channels, resolve_spatial_doa_config,
+        AdaptiveIdleConfig, AdaptiveIdleController,
     };
     use crate::cli::{
         AudioProfileArg, CustomHeadThresholdSourceArg, DetectionProfileArg, DoaLagModeArg,
@@ -591,6 +605,14 @@ mod tests {
         assert_eq!(min_required_doa_pairs(16), 6);
         assert_eq!(min_required_doa_pairs(4), 3);
         assert_eq!(min_required_doa_pairs(2), 1);
+    }
+
+    #[test]
+    fn doa_min_valid_pairs_can_be_overridden_for_diagnostics() {
+        assert_eq!(resolve_doa_min_valid_pairs(true, 16, None), 6);
+        assert_eq!(resolve_doa_min_valid_pairs(true, 16, Some(1)), 1);
+        assert_eq!(resolve_doa_min_valid_pairs(true, 2, Some(99)), 1);
+        assert_eq!(resolve_doa_min_valid_pairs(false, 16, Some(1)), 0);
     }
 
     #[test]

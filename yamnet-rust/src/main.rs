@@ -19,11 +19,10 @@ use crate::cli::{
     DoaLagModeArg, DoaOutputFrameArg, DoaSectorArg, MicPresetArg, ToggleArg,
 };
 use crate::config::{
-    default_capture_capacities, default_ort_threads, detect_runtime_profile,
-    min_required_doa_pairs, resolve_audio_tuning, resolve_custom_head_thresholds,
-    resolve_detection_tuning, resolve_doa_min_rms, resolve_doa_tracker_config,
-    resolve_spatial_channels, resolve_spatial_doa_config, AdaptiveIdleConfig,
-    AdaptiveIdleController, RuntimeProfile,
+    default_capture_capacities, default_ort_threads, detect_runtime_profile, resolve_audio_tuning,
+    resolve_custom_head_thresholds, resolve_detection_tuning, resolve_doa_min_rms,
+    resolve_doa_min_valid_pairs, resolve_doa_tracker_config, resolve_spatial_channels,
+    resolve_spatial_doa_config, AdaptiveIdleConfig, AdaptiveIdleController, RuntimeProfile,
 };
 use crate::direction::{
     refine_doa_with_beam_evidence, should_trigger_incident, CustomHeadRuntime,
@@ -574,11 +573,8 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
     let bridge_remap_on_orangepi = matches!(runtime_profile, RuntimeProfile::OrangePi);
     let min_rms = args.min_rms.max(0.0);
     let doa_min_rms = resolve_doa_min_rms(spatial_enabled, min_rms, args.doa_min_rms)?;
-    let doa_min_valid_pairs = if spatial_enabled {
-        min_required_doa_pairs(spatial_channels)
-    } else {
-        0
-    };
+    let doa_min_valid_pairs =
+        resolve_doa_min_valid_pairs(spatial_enabled, spatial_channels, args.doa_min_valid_pairs);
     let mut doa_log = if spatial_enabled {
         match args.doa_log_file.as_deref() {
             Some(path) => Some(DoaLogWriter::new(

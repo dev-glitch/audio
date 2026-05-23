@@ -10,21 +10,6 @@ use std::sync::{
     Arc,
 };
 
-#[derive(Clone, Debug)]
-pub struct InputDeviceInfo {
-    pub name: String,
-    pub channels: u16,
-    pub max_channels: u16,
-    pub sample_rate: u32,
-    pub sample_format: SampleFormat,
-}
-
-impl InputDeviceInfo {
-    pub fn looks_like_uma16(&self) -> bool {
-        looks_like_uma16_name(&self.name)
-    }
-}
-
 /// Channel selection strategy for multi-channel devices
 #[derive(Clone, Copy, Debug)]
 pub enum ChannelMode {
@@ -110,28 +95,6 @@ impl AudioCapture {
         }
 
         Ok(())
-    }
-
-    pub fn probe_input_device(
-        device_query: Option<&str>,
-        prefer_uma16: bool,
-    ) -> Result<InputDeviceInfo> {
-        let host = cpal::default_host();
-        let device = pick_input_device_auto(&host, device_query, prefer_uma16, 1)?;
-
-        let name = resolved_device_name(&device, device_query, prefer_uma16);
-        let default_config = device
-            .default_input_config()
-            .context("No default input config")?;
-
-        Ok(InputDeviceInfo {
-            name,
-            channels: default_config.channels(),
-            max_channels: max_supported_input_channels(&device)
-                .unwrap_or(default_config.channels()),
-            sample_rate: default_config.sample_rate().0,
-            sample_format: default_config.sample_format(),
-        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -252,10 +215,6 @@ impl AudioCapture {
             buffer_pool: queue_pool,
             interleaved_pool,
         })
-    }
-
-    pub fn take_dropped_samples(&self) -> u64 {
-        self.take_dropped_mono_samples() + self.take_dropped_interleaved_samples()
     }
 
     pub fn take_dropped_mono_samples(&self) -> u64 {

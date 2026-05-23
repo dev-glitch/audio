@@ -223,13 +223,50 @@ pub fn apply_channel_calibration(
     if output.len() != input.len() {
         return;
     }
-    for (idx, dst) in output.iter_mut().enumerate() {
-        *dst = sample_linear(input, idx as f32 + advance_samples) * gain_multiplier;
+    if input.is_empty() {
+        return;
+    }
+    if !advance_samples.is_finite() {
+        let val = input[0] * gain_multiplier;
+        output.fill(val);
+        return;
+    }
+    let last = input.len() - 1;
+    if last == 0 {
+        let val = input[0] * gain_multiplier;
+        output.fill(val);
+        return;
+    }
+
+    let shift_f = advance_samples.floor();
+    let frac = advance_samples - shift_f;
+    let shift = shift_f as isize;
+    let last_i = last as isize;
+    let len = output.len();
+
+    let mid_start = (-shift).max(0) as usize;
+    let mid_end = (last_i - shift).max(0) as usize;
+    let mid_start = mid_start.min(len);
+    let mid_end = mid_end.clamp(mid_start, len);
+
+    if mid_start > 0 {
+        let val = input[0] * gain_multiplier;
+        output[0..mid_start].fill(val);
+    }
+
+    let mid_out = &mut output[mid_start..mid_end];
+    for (offset, dst) in mid_out.iter_mut().enumerate() {
+        let idx = mid_start + offset;
+        let u0 = (idx as isize + shift) as usize;
+        let val = frac.mul_add(input[u0 + 1] - input[u0], input[u0]);
+        *dst = val * gain_multiplier;
+    }
+
+    if mid_end < len {
+        let val = input[last] * gain_multiplier;
+        output[mid_end..len].fill(val);
     }
 }
-
-// sample_linear is shared via crate::sample_linear (consolidated from duplicate).
-use crate::sample_linear;
 
 // rms is shared via crate::ring_buffer::compute_rms (consolidated from duplicate).
 use crate::ring_buffer::compute_rms as rms;

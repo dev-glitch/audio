@@ -253,7 +253,8 @@ The official Orange Pi Ubuntu `25.02` image boots and reaches the direct link, b
   - `--doa-min-confidence 0.00002`
   - `--doa-smooth-alpha 0.70`
   - `--doa-hold-frames 2`
-- These base UMA settings are encoded in `run_uma16_runtime.sh` and `yamnet-orangepi.env`; the launcher now probes `yamnet-rust --help` and only passes the multi-source flags when the deployed binary actually supports them.
+- These base UMA settings are encoded in `run_uma16_runtime.sh` and `yamnet-orangepi.env`; the launcher probes `yamnet-rust --help` before passing optional newer flags, including multi-source, pipeline, ONNX thread, beam-batch, DoA band-voting, and beam-scan controls.
+- Leave the optional performance/DoA env knobs commented in `yamnet-orangepi.env` until on-device timing and known-angle DoA quality both support promotion.
 - The 2026-04-23 connected board was rebuilt from this worktree and accepts `--multi-source`; `/tmp/yamnet-orangepi-multi-source.jsonl` is present on that deployed service.
 - Recognition diagnostics still write to `/tmp/yamnet-orangepi-recognition.csv` and DoA diagnostics to `/tmp/yamnet-orangepi-doa.csv` on the board.
 
