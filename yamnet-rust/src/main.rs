@@ -886,10 +886,11 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
 
                     // Convert to planar [ch][t] for the spatial scaffold.
                     planar_channels.resize(device_chunk * spatial_channels, 0.0);
-                    for t in 0..device_chunk {
-                        let base = t * spatial_channels;
-                        for ch in 0..spatial_channels {
-                            planar_channels[ch * device_chunk + t] = latest_interleaved[base + ch];
+                    if device_chunk > 0 {
+                        for (ch, channel_buf) in planar_channels.chunks_exact_mut(device_chunk).enumerate() {
+                            for (t, sample) in channel_buf.iter_mut().enumerate() {
+                                *sample = latest_interleaved[t * spatial_channels + ch];
+                            }
                         }
                     }
 
