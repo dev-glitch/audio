@@ -68,7 +68,9 @@ def audio_to_spectrogram(waveform, mel_filterbank, n_fft, hop_length, window):
     # Ensure float32 and correct length
     waveform = waveform.astype(np.float32)
     if len(waveform) < CHUNK_SAMPLES:
-        waveform = np.pad(waveform, (0, CHUNK_SAMPLES - len(waveform)))
+        padded = np.zeros(CHUNK_SAMPLES, dtype=np.float32)
+        padded[:len(waveform)] = waveform
+        waveform = padded
     else:
         waveform = waveform[:CHUNK_SAMPLES]
     
