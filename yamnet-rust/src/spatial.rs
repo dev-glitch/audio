@@ -273,18 +273,78 @@ fn estimate_lag_normalized(a: &[f32], b: &[f32], max_lag: i32) -> f32 {
         let a_base = a_start + center_offset;
         let b_base = b_start + center_offset;
 
+        let a_slice = &a[a_base..a_base + n_used];
+        let b_slice = &b[b_base..b_base + n_used];
+
+        assert_eq!(a_slice.len(), b_slice.len());
+
         let mut sum_ab = 0.0f32;
         let mut sum_a2 = 0.0f32;
         let mut sum_b2 = 0.0f32;
-        let mut sampled = 0usize;
-        for k in (0..n_used).step_by(TDOA_CORR_STRIDE) {
-            let av = a[a_base + k];
-            let bv = b[b_base + k];
+
+        let mut chunks_a = a_slice.chunks_exact(16);
+        let mut chunks_b = b_slice.chunks_exact(16);
+
+        for (ac, bc) in chunks_a.by_ref().zip(chunks_b.by_ref()) {
+            let av0 = ac[0];
+            let bv0 = bc[0];
+            let av1 = ac[2];
+            let bv1 = bc[2];
+            let av2 = ac[4];
+            let bv2 = bc[4];
+            let av3 = ac[6];
+            let bv3 = bc[6];
+            let av4 = ac[8];
+            let bv4 = bc[8];
+            let av5 = ac[10];
+            let bv5 = bc[10];
+            let av6 = ac[12];
+            let bv6 = bc[12];
+            let av7 = ac[14];
+            let bv7 = bc[14];
+
+            sum_ab += av0 * bv0
+                + av1 * bv1
+                + av2 * bv2
+                + av3 * bv3
+                + av4 * bv4
+                + av5 * bv5
+                + av6 * bv6
+                + av7 * bv7;
+            sum_a2 += av0 * av0
+                + av1 * av1
+                + av2 * av2
+                + av3 * av3
+                + av4 * av4
+                + av5 * av5
+                + av6 * av6
+                + av7 * av7;
+            sum_b2 += bv0 * bv0
+                + bv1 * bv1
+                + bv2 * bv2
+                + bv3 * bv3
+                + bv4 * bv4
+                + bv5 * bv5
+                + bv6 * bv6
+                + bv7 * bv7;
+        }
+
+        let mut sampled = (n_used / 16) * 8;
+
+        let rem_a = chunks_a.remainder();
+        let rem_b = chunks_b.remainder();
+        let rem_len = rem_a.len();
+        let mut i = 0;
+        while i < rem_len {
+            let av = rem_a[i];
+            let bv = rem_b[i];
             sum_ab += av * bv;
             sum_a2 += av * av;
             sum_b2 += bv * bv;
             sampled += 1;
+            i += TDOA_CORR_STRIDE;
         }
+
         if sampled < 64 {
             continue;
         }
