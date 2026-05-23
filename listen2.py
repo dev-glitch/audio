@@ -8,6 +8,7 @@ import numpy as np
 import time
 from collections import deque
 import csv
+import functools
 
 # ==========================================
 # CONFIGURATION
@@ -45,6 +46,7 @@ def hz_to_mel(hz):
 def mel_to_hz(mel):
     return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
 
+@functools.lru_cache
 def create_mel_filterbank(n_fft):
     num_fft_bins = n_fft // 2 + 1
     mel_min = hz_to_mel(MEL_MIN_HZ)
