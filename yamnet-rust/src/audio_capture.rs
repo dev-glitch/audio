@@ -345,89 +345,38 @@ fn process_input_data<T>(
         Vec::new()
     };
     match channel_mode {
-        ChannelMode::First => {
-            for chunk in data.chunks_exact(channel_count) {
-                if want_interleaved {
-                    for (ch_idx, &sample) in chunk.iter().enumerate().take(interleaved_channels) {
-                        let v = f32::from_sample(sample);
-                        interleaved.push(v);
-                        if ch_idx == 0 {
-                            out.push(v);
-                        }
-                    }
-                } else {
-                    out.push(f32::from_sample(chunk[0]));
-                }
-            }
-        }
-        ChannelMode::Select(idx) => {
-            let idx = idx.min(channel_count.saturating_sub(1));
-            for chunk in data.chunks_exact(channel_count) {
-                if want_interleaved {
-                    let mut selected = 0.0f32;
-                    for (ch_idx, &sample) in chunk.iter().enumerate().take(interleaved_channels) {
-                        let v = f32::from_sample(sample);
-                        interleaved.push(v);
-                        if ch_idx == idx {
-                            selected = v;
-                        }
-                    }
-                    // If selected channel is outside the interleaved subset, fall back to direct read.
-                    if idx >= interleaved_channels {
-                        selected = f32::from_sample(chunk[idx]);
-                    }
-                    out.push(selected);
-                } else {
-                    out.push(f32::from_sample(chunk[idx]));
-                }
-            }
-        }
-        ChannelMode::Average => {
-            if channel_count == 1 {
-                for &sample in data {
-                    out.push(f32::from_sample(sample));
-                }
-            } else {
-                let inv_ch = 1.0 / channel_count as f32;
-                for chunk in data.chunks_exact(channel_count) {
-                    let mut sum = 0.0f32;
-                    for (ch_idx, &sample) in chunk.iter().enumerate() {
-                        let v = f32::from_sample(sample);
-                        sum += v;
-                        if ch_idx < interleaved_channels {
-                            interleaved.push(v);
-                        }
-                    }
-                    out.push(sum * inv_ch);
-                }
-            }
-        }
-        ChannelMode::Auto => {
-            // First pass: channel energies (and optional interleaved capture subset).
-            let mut energy = vec![0.0f32; channel_count.max(1)];
-            for chunk in data.chunks_exact(channel_count) {
-                for (ch_idx, &sample) in chunk.iter().enumerate() {
-                    let v = f32::from_sample(sample);
-                    energy[ch_idx] += v * v;
-                    if want_interleaved && ch_idx < interleaved_channels {
-                        interleaved.push(v);
-                    }
-                }
-            }
-            let mut best_idx = 0usize;
-            let mut best_e = f32::NEG_INFINITY;
-            for (i, &e) in energy.iter().enumerate() {
-                if e > best_e {
-                    best_e = e;
-                    best_idx = i;
-                }
-            }
-
-            // Second pass: extract the chosen channel.
-            for chunk in data.chunks_exact(channel_count) {
-                out.push(f32::from_sample(chunk[best_idx]));
-            }
-        }
+        ChannelMode::First => process_channel_mode_first(
+            data,
+            channel_count,
+            want_interleaved,
+            interleaved_channels,
+            &mut out,
+            &mut interleaved,
+        ),
+        ChannelMode::Select(idx) => process_channel_mode_select(
+            data,
+            channel_count,
+            want_interleaved,
+            interleaved_channels,
+            idx,
+            &mut out,
+            &mut interleaved,
+        ),
+        ChannelMode::Average => process_channel_mode_average(
+            data,
+            channel_count,
+            interleaved_channels,
+            &mut out,
+            &mut interleaved,
+        ),
+        ChannelMode::Auto => process_channel_mode_auto(
+            data,
+            channel_count,
+            want_interleaved,
+            interleaved_channels,
+            &mut out,
+            &mut interleaved,
+        ),
     }
 
     push_chunk(queue, dropped_samples, out);
@@ -435,6 +384,133 @@ fn process_input_data<T>(
         if want_interleaved && !interleaved.is_empty() {
             push_chunk(q, dropped_samples, interleaved);
         }
+    }
+}
+
+fn process_channel_mode_first<T>(
+    data: &[T],
+    channel_count: usize,
+    want_interleaved: bool,
+    interleaved_channels: usize,
+    out: &mut Vec<f32>,
+    interleaved: &mut Vec<f32>,
+) where
+    T: Sample,
+    f32: FromSample<T>,
+{
+    for chunk in data.chunks_exact(channel_count) {
+        if want_interleaved {
+            for (ch_idx, &sample) in chunk.iter().enumerate().take(interleaved_channels) {
+                let v = f32::from_sample(sample);
+                interleaved.push(v);
+                if ch_idx == 0 {
+                    out.push(v);
+                }
+            }
+        } else {
+            out.push(f32::from_sample(chunk[0]));
+        }
+    }
+}
+
+fn process_channel_mode_select<T>(
+    data: &[T],
+    channel_count: usize,
+    want_interleaved: bool,
+    interleaved_channels: usize,
+    idx: usize,
+    out: &mut Vec<f32>,
+    interleaved: &mut Vec<f32>,
+) where
+    T: Sample,
+    f32: FromSample<T>,
+{
+    let idx = idx.min(channel_count.saturating_sub(1));
+    for chunk in data.chunks_exact(channel_count) {
+        if want_interleaved {
+            let mut selected = 0.0f32;
+            for (ch_idx, &sample) in chunk.iter().enumerate().take(interleaved_channels) {
+                let v = f32::from_sample(sample);
+                interleaved.push(v);
+                if ch_idx == idx {
+                    selected = v;
+                }
+            }
+            // If selected channel is outside the interleaved subset, fall back to direct read.
+            if idx >= interleaved_channels {
+                selected = f32::from_sample(chunk[idx]);
+            }
+            out.push(selected);
+        } else {
+            out.push(f32::from_sample(chunk[idx]));
+        }
+    }
+}
+
+fn process_channel_mode_average<T>(
+    data: &[T],
+    channel_count: usize,
+    interleaved_channels: usize,
+    out: &mut Vec<f32>,
+    interleaved: &mut Vec<f32>,
+) where
+    T: Sample,
+    f32: FromSample<T>,
+{
+    if channel_count == 1 {
+        for &sample in data {
+            out.push(f32::from_sample(sample));
+        }
+    } else {
+        let inv_ch = 1.0 / channel_count as f32;
+        for chunk in data.chunks_exact(channel_count) {
+            let mut sum = 0.0f32;
+            for (ch_idx, &sample) in chunk.iter().enumerate() {
+                let v = f32::from_sample(sample);
+                sum += v;
+                if ch_idx < interleaved_channels {
+                    interleaved.push(v);
+                }
+            }
+            out.push(sum * inv_ch);
+        }
+    }
+}
+
+fn process_channel_mode_auto<T>(
+    data: &[T],
+    channel_count: usize,
+    want_interleaved: bool,
+    interleaved_channels: usize,
+    out: &mut Vec<f32>,
+    interleaved: &mut Vec<f32>,
+) where
+    T: Sample,
+    f32: FromSample<T>,
+{
+    // First pass: channel energies (and optional interleaved capture subset).
+    let mut energy = vec![0.0f32; channel_count.max(1)];
+    for chunk in data.chunks_exact(channel_count) {
+        for (ch_idx, &sample) in chunk.iter().enumerate() {
+            let v = f32::from_sample(sample);
+            energy[ch_idx] += v * v;
+            if want_interleaved && ch_idx < interleaved_channels {
+                interleaved.push(v);
+            }
+        }
+    }
+    let mut best_idx = 0usize;
+    let mut best_e = f32::NEG_INFINITY;
+    for (i, &e) in energy.iter().enumerate() {
+        if e > best_e {
+            best_e = e;
+            best_idx = i;
+        }
+    }
+
+    // Second pass: extract the chosen channel.
+    for chunk in data.chunks_exact(channel_count) {
+        out.push(f32::from_sample(chunk[best_idx]));
     }
 }
 
