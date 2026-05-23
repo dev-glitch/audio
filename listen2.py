@@ -53,14 +53,15 @@ def create_mel_filterbank(n_fft):
     hz_points = mel_to_hz(mel_points)
     fft_freqs = np.linspace(0, SAMPLE_RATE / 2, num_fft_bins)
     
-    filterbank = np.zeros((MEL_BANDS, num_fft_bins), dtype=np.float32)
-    for i in range(MEL_BANDS):
-        lower, center, upper = hz_points[i], hz_points[i+1], hz_points[i+2]
-        for j, freq in enumerate(fft_freqs):
-            if lower <= freq <= center:
-                filterbank[i, j] = (freq - lower) / (center - lower)
-            elif center <= freq <= upper:
-                filterbank[i, j] = (upper - freq) / (upper - center)
+    lower = hz_points[:-2, np.newaxis]
+    center = hz_points[1:-1, np.newaxis]
+    upper = hz_points[2:, np.newaxis]
+    freqs = fft_freqs[np.newaxis, :]
+
+    lower_slope = (freqs - lower) / (center - lower)
+    upper_slope = (upper - freqs) / (upper - center)
+
+    filterbank = np.maximum(0, np.minimum(lower_slope, upper_slope)).astype(np.float32)
     return filterbank
 
 def audio_to_spectrogram(waveform, mel_filterbank, n_fft, hop_length, window):
