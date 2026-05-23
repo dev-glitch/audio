@@ -3,10 +3,11 @@ import sys
 import math
 from unittest.mock import MagicMock
 
-# Mock numpy before importing listen2
-mock_np = MagicMock()
-mock_np.log10.side_effect = lambda x: math.log10(x)
-sys.modules['numpy'] = mock_np
+# Import real numpy since we need to verify actual numerical calculations
+import numpy as np
+
+# Use real numpy, but continue mocking hardware/ml libraries
+sys.modules['numpy'] = np
 sys.modules['sounddevice'] = MagicMock()
 sys.modules['tflite_runtime'] = MagicMock()
 sys.modules['tflite_runtime.interpreter'] = MagicMock()
@@ -39,6 +40,26 @@ class TestMelConversion(unittest.TestCase):
         mel = 2595.0 * math.log10(1.0 + hz / 700.0)
         calculated_hz = listen2.mel_to_hz(mel)
         self.assertAlmostEqual(calculated_hz, hz, places=5)
+
+class TestMelFilterbank(unittest.TestCase):
+    def test_create_mel_filterbank_shape(self):
+        n_fft = 512
+        filterbank = listen2.create_mel_filterbank(n_fft)
+
+        # MEL_BANDS is 64
+        # num_fft_bins = n_fft // 2 + 1 = 512 // 2 + 1 = 257
+        self.assertEqual(filterbank.shape, (64, 257))
+
+    def test_create_mel_filterbank_values(self):
+        n_fft = 256
+        filterbank = listen2.create_mel_filterbank(n_fft)
+
+        # num_fft_bins = 129
+        self.assertEqual(filterbank.shape, (64, 129))
+
+        # Check that there are non-zero values
+        total_sum = filterbank.sum()
+        self.assertGreater(total_sum, 0.0)
 
 if __name__ == '__main__':
     unittest.main()
