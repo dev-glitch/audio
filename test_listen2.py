@@ -1,12 +1,9 @@
 import unittest
 import sys
 import math
+import numpy as np
 from unittest.mock import MagicMock
 
-# Mock numpy before importing listen2
-mock_np = MagicMock()
-mock_np.log10.side_effect = lambda x: math.log10(x)
-sys.modules['numpy'] = mock_np
 sys.modules['sounddevice'] = MagicMock()
 sys.modules['tflite_runtime'] = MagicMock()
 sys.modules['tflite_runtime.interpreter'] = MagicMock()
@@ -39,6 +36,21 @@ class TestMelConversion(unittest.TestCase):
         mel = 2595.0 * math.log10(1.0 + hz / 700.0)
         calculated_hz = listen2.mel_to_hz(mel)
         self.assertAlmostEqual(calculated_hz, hz, places=5)
+
+    def test_mel_to_hz_positive(self):
+        self.assertAlmostEqual(listen2.mel_to_hz(2595.0), 6300.0, places=5)
+
+    def test_mel_to_hz_negative(self):
+        self.assertAlmostEqual(listen2.mel_to_hz(-2595.0), -630.0, places=5)
+
+    def test_mel_to_hz_large(self):
+        self.assertAlmostEqual(listen2.mel_to_hz(5190.0), 69300.0, places=5)
+
+    def test_mel_to_hz_array(self):
+        mels = np.array([0.0, 2595.0, -2595.0])
+        expected = np.array([0.0, 6300.0, -630.0])
+        result = listen2.mel_to_hz(mels)
+        np.testing.assert_allclose(result, expected, rtol=1e-5)
 
 if __name__ == '__main__':
     unittest.main()
