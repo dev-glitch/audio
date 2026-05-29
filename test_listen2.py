@@ -1,12 +1,9 @@
 import unittest
 import sys
 import math
+import numpy as np
 from unittest.mock import MagicMock
 
-# Mock numpy before importing listen2
-mock_np = MagicMock()
-mock_np.log10.side_effect = lambda x: math.log10(x)
-sys.modules['numpy'] = mock_np
 sys.modules['sounddevice'] = MagicMock()
 sys.modules['tflite_runtime'] = MagicMock()
 sys.modules['tflite_runtime.interpreter'] = MagicMock()
@@ -16,6 +13,20 @@ import listen2
 class TestMelConversion(unittest.TestCase):
     def test_hz_to_mel_zero(self):
         self.assertEqual(listen2.hz_to_mel(0.0), 0.0)
+
+    def test_hz_to_mel_explicit_values(self):
+        # 700 Hz => mel = 2595 * log10(1 + 700/700) = 2595 * log10(2) = 2595 * 0.30102999566 = 781.1728...
+        self.assertAlmostEqual(listen2.hz_to_mel(700.0), 781.17, places=2)
+        # 1000 Hz => mel = 2595 * log10(1 + 1000/700) = 2595 * log10(17/7) ~= 999.985...
+        self.assertAlmostEqual(listen2.hz_to_mel(1000.0), 999.99, places=2)
+
+    def test_hz_to_mel_vectorized(self):
+        hz_array = np.array([0.0, 700.0, 1000.0])
+        mel_array = listen2.hz_to_mel(hz_array)
+        self.assertEqual(mel_array.shape, (3,))
+        self.assertAlmostEqual(mel_array[0], 0.0, places=2)
+        self.assertAlmostEqual(mel_array[1], 781.17, places=2)
+        self.assertAlmostEqual(mel_array[2], 999.99, places=2)
 
     def test_mel_to_hz_zero(self):
         self.assertEqual(listen2.mel_to_hz(0.0), 0.0)
