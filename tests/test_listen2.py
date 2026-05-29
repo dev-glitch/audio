@@ -1,4 +1,3 @@
-import pytest
 import unittest.mock
 import sys
 
