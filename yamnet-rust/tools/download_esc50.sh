@@ -2,7 +2,8 @@
 set -euo pipefail
 
 DEST="${1:-../data/esc50}"
-TMP_ZIP="${TMPDIR:-/tmp}/esc50_master.zip"
+TMP_ZIP=$(mktemp "${TMPDIR:-/tmp}/esc50_master.XXXXXX")
+trap 'rm -f "$TMP_ZIP"' EXIT
 
 mkdir -p "$(dirname "$DEST")"
 
