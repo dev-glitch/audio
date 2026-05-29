@@ -119,6 +119,9 @@ def stable_val_split(key: str, val_ratio: float) -> str:
 
 
 def ensure_hf_file(url: str, path: Path) -> None:
+    if not (url.startswith("http://") or url.startswith("https://")):
+        raise ValueError("Invalid URL scheme")
+
     if path.exists():
         return
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -127,7 +130,7 @@ def ensure_hf_file(url: str, path: Path) -> None:
     import subprocess
 
     try:
-        subprocess.run(["curl", "-L", "-m", "120", "-o", str(path), url], check=True)
+        subprocess.run(["curl", "-L", "-m", "120", "-o", str(path), "--", url], check=True)
         return
     except Exception:
         pass
