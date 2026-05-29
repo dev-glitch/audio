@@ -127,7 +127,7 @@ def ensure_hf_file(url: str, path: Path) -> None:
     import subprocess
 
     try:
-        subprocess.run(["curl", "-L", "-m", "120", "-o", str(path), url], check=True)
+        subprocess.run(["curl", "-L", "-m", "120", "-o", str(path), "--", url], check=True)
         return
     except Exception:
         pass
