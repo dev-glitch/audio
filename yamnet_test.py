@@ -100,5 +100,22 @@ class TestYamnet(unittest.TestCase):
         finally:
             os.remove(filename)
 
+
+    def test_batch_norm(self):
+        input_layer = layers.Input(shape=(10, 10, 3))
+        bn_func = yamnet._batch_norm('test_bn', self.params)
+        output_layer = bn_func(input_layer)
+
+        # Output shape should match input shape
+        self.assertEqual(output_layer.shape, input_layer.shape)
+
+        # Test the name was applied correctly
+        # The layer might be named 'test_bn' or standard keras naming,
+        # but let's check its properties.
+        model = Model(inputs=input_layer, outputs=output_layer)
+        self.assertEqual(model.layers[1].name, 'test_bn')
+        self.assertTrue(model.layers[1].center)
+        self.assertFalse(model.layers[1].scale)
+        self.assertEqual(model.layers[1].epsilon, 1e-4)
 if __name__ == '__main__':
     unittest.main()
