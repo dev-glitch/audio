@@ -29,9 +29,9 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import classification_report
 from sklearn.preprocessing import StandardScaler
 
+from shared_utils import patchify, PATCH_SAMPLES, HOP_SAMPLES
+
 SAMPLE_RATE = 16000
-PATCH_SAMPLES = int(0.96 * SAMPLE_RATE)  # 15360
-HOP_SAMPLES = int(0.48 * SAMPLE_RATE)  # 7680
 WIN_LENGTH = 400
 HOP_LENGTH = 160
 N_FFT = 512
@@ -188,17 +188,6 @@ def is_ignored_audio_path(path: Path) -> bool:
     if path.name.startswith(".") or path.name.startswith("._"):
         return True
     return any(part == "__MACOSX" for part in path.parts)
-
-
-def patchify(x: np.ndarray) -> List[np.ndarray]:
-    if len(x) < PATCH_SAMPLES:
-        x = np.pad(x, (0, PATCH_SAMPLES - len(x)))
-    patches = []
-    for start in range(0, len(x) - PATCH_SAMPLES + 1, HOP_SAMPLES):
-        patches.append(x[start : start + PATCH_SAMPLES])
-    if not patches:
-        patches.append(x[:PATCH_SAMPLES])
-    return patches
 
 
 def augment_waveform(x: np.ndarray, rng: random.Random) -> np.ndarray:
