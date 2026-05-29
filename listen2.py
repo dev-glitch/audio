@@ -117,16 +117,17 @@ def format_predictions(predictions, class_names):
     
     # Top-K predictions
     top_indices = np.argpartition(predictions, -TOP_K)[-TOP_K:]
-    top_indices = top_indices[np.argsort(predictions[top_indices])[::-1]]
+    top_indices = top_indices[np.argsort(predictions[top_indices])]
     top_preds = []
-    for idx in top_indices:
+    for idx in reversed(top_indices):
         conf = predictions[idx]
-        if conf >= CONFIDENCE_THRESHOLD:
-            name = class_names.get(idx, f"class_{idx}")
-            # Truncate long names
-            if len(name) > 25:
-                name = name[:22] + "..."
-            top_preds.append(f"{name}: {conf*100:5.1f}%")
+        if conf < CONFIDENCE_THRESHOLD:
+            break
+        name = class_names.get(idx, f"class_{idx}")
+        # Truncate long names
+        if len(name) > 25:
+            name = name[:22] + "..."
+        top_preds.append(f"{name}: {conf*100:5.1f}%")
     
     if top_preds:
         lines.append("    " + " | ".join(top_preds))
