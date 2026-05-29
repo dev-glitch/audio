@@ -148,119 +148,133 @@ def load_class_names(csv_path='yamnet_class_map.csv'):
 # ==========================================
 # MAIN LOOP
 # ==========================================
-def main():
-    # ==========================================
-    # AUDIO SETUP
-    # ==========================================
-    try:
-        import sounddevice as sd
-        print(f"Audio backend: sounddevice")
+class AudioClassifier:
+    def __init__(self, model_path="yamnet.tflite", class_map_path="yamnet_class_map.csv"):
+        self.model_path = model_path
+        self.class_map_path = class_map_path
+        self.audio_buffer = deque(maxlen=CHUNK_SAMPLES)
+        self.interpreter = None
+        self.input_details = None
+        self.output_details = None
+        self.class_names = {}
+        self.mel_filterbank = None
+        self.n_fft = 0
+        self.hop_length = 0
+        self.window = None
+
+    def setup_model(self):
+        # TFLITE SETUP
         try:
-            print(f"Default input device: {sd.query_devices(kind='input')['name']}")
-        except Exception as e:
-            print(f"WARNING: Could not query default input device: {e}")
+            import tflite_runtime.interpreter as tflite
+            print("TFLite backend: tflite_runtime")
+        except ImportError:
+            import tensorflow.lite as tflite
+            print("TFLite backend: tensorflow.lite")
+
+        self.interpreter = tflite.Interpreter(model_path=self.model_path)
+        self.interpreter.allocate_tensors()
+        self.input_details = self.interpreter.get_input_details()
+        self.output_details = self.interpreter.get_output_details()
+        print(f"Model loaded: {self.input_details[0]['shape']}")
+
+        self.class_names = load_class_names(self.class_map_path)
+        print(f"Loaded {len(self.class_names)} class names")
+
+        win_length = int(STFT_WINDOW_SEC * SAMPLE_RATE)
+        self.hop_length = int(STFT_HOP_SEC * SAMPLE_RATE)
+        self.n_fft = 2 ** int(np.ceil(np.log2(win_length)))
+        self.window = np.hanning(self.n_fft).astype(np.float32)
+        self.mel_filterbank = create_mel_filterbank(self.n_fft)
+
+    def setup_audio(self):
+        try:
+            import sounddevice as sd
+            print(f"Audio backend: sounddevice")
             try:
-                print("Available devices:")
-                print(sd.query_devices())
-            except Exception as e2:
-                print(f"WARNING: Could not list devices either: {e2}")
-    except ImportError:
-        print("ERROR: sounddevice not installed")
-        print("Run: pip install sounddevice")
-        exit(1)
+                print(f"Default input device: {sd.query_devices(kind='input')['name']}")
+            except Exception as e:
+                print(f"WARNING: Could not query default input device: {e}")
+                try:
+                    print("Available devices:")
+                    print(sd.query_devices())
+                except Exception as e2:
+                    print(f"WARNING: Could not list devices either: {e2}")
+            return sd
+        except ImportError:
+            print("ERROR: sounddevice not installed")
+            print("Run: pip install sounddevice")
+            exit(1)
 
-    # ==========================================
-    # TFLITE SETUP
-    # ==========================================
-    try:
-        import tflite_runtime.interpreter as tflite
-        print("TFLite backend: tflite_runtime")
-    except ImportError:
-        import tensorflow.lite as tflite
-        print("TFLite backend: tensorflow.lite")
-
-    interpreter = tflite.Interpreter(model_path="yamnet.tflite")
-    interpreter.allocate_tensors()
-    input_details = interpreter.get_input_details()
-    output_details = interpreter.get_output_details()
-    print(f"Model loaded: {input_details[0]['shape']}")
-
-    class_names = load_class_names()
-    print(f"Loaded {len(class_names)} class names")
-
-    win_length = int(STFT_WINDOW_SEC * SAMPLE_RATE)
-    hop_length = int(STFT_HOP_SEC * SAMPLE_RATE)
-    n_fft = 2 ** int(np.ceil(np.log2(win_length)))
-    window = np.hanning(n_fft).astype(np.float32)
-    mel_filterbank = create_mel_filterbank(n_fft)
-
-    print("\n" + "="*60)
-    print("🎤 YAMNET REAL-TIME AUDIO CLASSIFIER")
-    print("="*60)
-    print(f"Listening... (Ctrl+C to stop)")
-    print(f"Chunk: {CHUNK_DURATION}s | Threshold: {CONFIDENCE_THRESHOLD*100:.0f}%")
-    print("-"*60)
-    
-    audio_buffer = deque(maxlen=CHUNK_SAMPLES)
-    
-    def audio_callback(indata, frames, time_info, status):
+    def _audio_callback(self, indata, frames, time_info, status):
         if status:
             print(f"Audio status: {status}")
         # Add samples to buffer
-        audio_buffer.extend(indata[:, 0])
-    
-    # Start audio stream
-    try:
-        stream_ctx = sd.InputStream(
-            samplerate=SAMPLE_RATE,
-            channels=1,
-            dtype=np.float32,
-            blocksize=int(SAMPLE_RATE * 0.1),  # 100ms blocks
-            callback=audio_callback,
-        )
-    except Exception as e:
-        print(f"\nERROR: Failed to open microphone stream: {e}")
-        print("If you're on macOS, ensure your terminal/IDE has Microphone permission.")
-        print("Also verify an input device exists and supports the requested sample rate (16 kHz).")
-        return
+        self.audio_buffer.extend(indata[:, 0])
 
-    with stream_ctx:
-        last_process_time = time.time()
-        
+    def run(self):
+        sd = self.setup_audio()
+        self.setup_model()
+
+        print("\n" + "="*60)
+        print("🎤 YAMNET REAL-TIME AUDIO CLASSIFIER")
+        print("="*60)
+        print(f"Listening... (Ctrl+C to stop)")
+        print(f"Chunk: {CHUNK_DURATION}s | Threshold: {CONFIDENCE_THRESHOLD*100:.0f}%")
+        print("-" * 60)
+
         try:
-            while True:
-                current_time = time.time()
-                
-                # Process every CHUNK_DURATION seconds
-                if current_time - last_process_time >= CHUNK_DURATION:
-                    if len(audio_buffer) >= CHUNK_SAMPLES:
-                        # Get audio chunk
-                        audio_chunk = np.array(audio_buffer, dtype=np.float32)[-CHUNK_SAMPLES:]
+            stream_ctx = sd.InputStream(
+                samplerate=SAMPLE_RATE,
+                channels=1,
+                dtype=np.float32,
+                blocksize=int(SAMPLE_RATE * 0.1),  # 100ms blocks
+                callback=self._audio_callback,
+            )
+        except Exception as e:
+            print(f"\nERROR: Failed to open microphone stream: {e}")
+            print("If you're on macOS, ensure your terminal/IDE has Microphone permission.")
+            print("Also verify an input device exists and supports the requested sample rate (16 kHz).")
+            return
+
+        with stream_ctx:
+            last_process_time = time.time()
+            try:
+                while True:
+                    current_time = time.time()
+
+                    # Process every CHUNK_DURATION seconds
+                    if current_time - last_process_time >= CHUNK_DURATION:
+                        if len(self.audio_buffer) >= CHUNK_SAMPLES:
+                            # Get audio chunk
+                            audio_chunk = np.array(self.audio_buffer, dtype=np.float32)[-CHUNK_SAMPLES:]
+
+                            # Skip if too quiet (silence detection)
+                            rms = np.sqrt(np.mean(audio_chunk ** 2))
+
+                            # Convert to spectrogram and classify
+                            spectrogram = audio_to_spectrogram(audio_chunk, self.mel_filterbank, self.n_fft, self.hop_length, self.window)
+                            predictions = classify(self.interpreter, self.input_details, self.output_details, spectrogram)
+
+                            # Display results
+                            timestamp = time.strftime("%H:%M:%S")
+                            output = format_predictions(predictions, self.class_names)
+
+                            if output:
+                                print(f"\n[{timestamp}] (RMS: {rms:.4f})")
+                                print(output)
+                            else:
+                                # Show silence indicator
+                                print(f"[{timestamp}] (quiet)", end='\r')
                         
-                        # Skip if too quiet (silence detection)
-                        rms = np.sqrt(np.mean(audio_chunk ** 2))
-                        
-                        # Convert to spectrogram and classify
-                        spectrogram = audio_to_spectrogram(audio_chunk, mel_filterbank, n_fft, hop_length, window)
-                        predictions = classify(interpreter, input_details, output_details, spectrogram)
-                        
-                        # Display results
-                        timestamp = time.strftime("%H:%M:%S")
-                        output = format_predictions(predictions, class_names)
-                        
-                        if output:
-                            print(f"\n[{timestamp}] (RMS: {rms:.4f})")
-                            print(output)
-                        else:
-                            # Show silence indicator
-                            print(f"[{timestamp}] (quiet)", end='\r')
+                        last_process_time = current_time
                     
-                    last_process_time = current_time
-                
-                time.sleep(0.05)  # Small sleep to reduce CPU usage
-                
-        except KeyboardInterrupt:
-            print("\n\nStopped.")
+                    time.sleep(0.05)  # Small sleep to reduce CPU usage
+            except KeyboardInterrupt:
+                print("\n\nStopped.")
+
+def main():
+    classifier = AudioClassifier()
+    classifier.run()
 
 if __name__ == "__main__":
     main()
