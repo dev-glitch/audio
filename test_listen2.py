@@ -1,12 +1,10 @@
 import unittest
 import sys
 import math
+import numpy as np
 from unittest.mock import MagicMock
 
 # Mock numpy before importing listen2
-mock_np = MagicMock()
-mock_np.log10.side_effect = lambda x: math.log10(x)
-sys.modules['numpy'] = mock_np
 sys.modules['sounddevice'] = MagicMock()
 sys.modules['tflite_runtime'] = MagicMock()
 sys.modules['tflite_runtime.interpreter'] = MagicMock()
@@ -39,6 +37,24 @@ class TestMelConversion(unittest.TestCase):
         mel = 2595.0 * math.log10(1.0 + hz / 700.0)
         calculated_hz = listen2.mel_to_hz(mel)
         self.assertAlmostEqual(calculated_hz, hz, places=5)
+
+
+class TestMelFilterbank(unittest.TestCase):
+    def test_create_mel_filterbank(self):
+        n_fft = 512
+        filterbank = listen2.create_mel_filterbank(n_fft)
+
+        expected_bins = n_fft // 2 + 1
+        self.assertEqual(filterbank.shape, (listen2.MEL_BANDS, expected_bins))
+        self.assertEqual(filterbank.dtype, np.float32)
+
+        # Check values are in [0, 1]
+        self.assertTrue(np.all(filterbank >= 0.0))
+        self.assertTrue(np.all(filterbank <= 1.0))
+
+        # Check no band is entirely zero
+        band_sums = np.sum(filterbank, axis=1)
+        self.assertTrue(np.all(band_sums > 0.0))
 
 if __name__ == '__main__':
     unittest.main()
