@@ -291,7 +291,8 @@ def export_split(
         name_to_idx: Dict[str, int] = {}
         for idx, name in enumerate(ds["name"]):
             name_to_idx[name] = idx
-        for wanted_name, info in list(remaining.items()):
+        found_keys = []
+        for wanted_name, info in remaining.items():
             idx = name_to_idx.get(wanted_name)
             if idx is None:
                 continue
@@ -299,9 +300,12 @@ def export_split(
             manifest.append(
                 _export_one(ex, split_name, info, out_root, max_duration_sec, rng)
             )
-            remaining.pop(wanted_name, None)
+            found_keys.append(wanted_name)
             if len(manifest) % 25 == 0:
                 print(f"{split_name}: exported {len(manifest)} clips...")
+
+        for k in found_keys:
+            del remaining[k]
 
     if remaining:
         missing = len(remaining)
