@@ -23,6 +23,8 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import classification_report
 from sklearn.preprocessing import StandardScaler
 
+from mel_features import make_mel_filterbank
+
 SAMPLE_RATE = 16000
 PATCH_SAMPLES = int(0.96 * SAMPLE_RATE)  # 15360
 HOP_SAMPLES = int(0.48 * SAMPLE_RATE)  # 7680
@@ -58,35 +60,9 @@ def parse_args():
     return p.parse_args()
 
 
-def hz_to_mel(hz):
-    return 2595.0 * np.log10(1.0 + hz / 700.0)
-
-
-def mel_to_hz(mel):
-    return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
-
-
-def make_mel_filterbank():
-    fft_bins = N_FFT // 2 + 1
-    mel_min = hz_to_mel(MEL_MIN_HZ)
-    mel_max = hz_to_mel(MEL_MAX_HZ)
-    mel_points = np.linspace(mel_min, mel_max, MEL_BANDS + 2)
-    hz_points = mel_to_hz(mel_points)
-    fft_freqs = np.linspace(0.0, SAMPLE_RATE / 2.0, fft_bins)
-
-    fb = np.zeros((MEL_BANDS, fft_bins), dtype=np.float32)
-    for i in range(MEL_BANDS):
-        low, center, high = hz_points[i], hz_points[i + 1], hz_points[i + 2]
-        left = (fft_freqs >= low) & (fft_freqs <= center)
-        right = (fft_freqs > center) & (fft_freqs <= high)
-        if center > low:
-            fb[i, left] = (fft_freqs[left] - low) / (center - low)
-        if high > center:
-            fb[i, right] = (high - fft_freqs[right]) / (high - center)
-    return fb
-
-
-MEL_FILTERBANK = make_mel_filterbank()
+MEL_FILTERBANK = make_mel_filterbank(
+    SAMPLE_RATE, N_FFT, MEL_BANDS, MEL_MIN_HZ, MEL_MAX_HZ
+)
 WINDOW = np.hanning(WIN_LENGTH).astype(np.float32)
 
 
