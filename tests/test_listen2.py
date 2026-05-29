@@ -10,7 +10,6 @@ sys.modules['tflite_runtime'] = unittest.mock.MagicMock()
 sys.modules['tensorflow'] = unittest.mock.MagicMock()
 
 from listen2 import load_class_names
-import builtins
 
 def test_load_class_names_success(tmp_path):
     csv_file = tmp_path / "test_class_map.csv"
