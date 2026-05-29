@@ -40,5 +40,19 @@ class TestMelConversion(unittest.TestCase):
         calculated_hz = listen2.mel_to_hz(mel)
         self.assertAlmostEqual(calculated_hz, hz, places=5)
 
+
+class TestLoadClassNames(unittest.TestCase):
+    @unittest.mock.patch('builtins.open')
+    def test_keyboard_interrupt_propagates(self, mock_open):
+        mock_open.side_effect = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            listen2.load_class_names('dummy.csv')
+
+    @unittest.mock.patch('builtins.open')
+    def test_standard_exception_handled(self, mock_open):
+        mock_open.side_effect = Exception("Some file error")
+        result = listen2.load_class_names('dummy.csv')
+        self.assertEqual(result, {})
+
 if __name__ == '__main__':
     unittest.main()

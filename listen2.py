@@ -142,7 +142,7 @@ def load_class_names(csv_path='yamnet_class_map.csv'):
             reader = csv.reader(f)
             next(reader)
             return {int(row[0]): row[2] for row in reader}
-    except:
+    except Exception:
         return {}
 
 # ==========================================
