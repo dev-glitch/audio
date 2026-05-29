@@ -418,6 +418,65 @@ def mix_with_background(fg: np.ndarray, bg: np.ndarray, rng: random.Random) -> n
     return mixed.astype(np.float32)
 
 
+def _generate_mels(
+    all_samples: List[dict],
+    augment_copies: int,
+    mix_fire_aug: int,
+    fire_patch_pool: Sequence[np.ndarray],
+    rng: random.Random,
+):
+    skipped_files = 0
+    for sample in all_samples:
+        try:
+            wav = load_audio(sample["path"])
+        except Exception:
+            skipped_files += 1
+            continue
+
+        patches = patchify(wav)
+        is_positive = sample["target"] == 1
+        split = sample["split"]
+        is_val = split == "val"
+
+        for patch in patches:
+            base_mel = to_log_mel(patch)
+            yield base_mel, sample["target"], is_val
+
+            if is_val:
+                continue
+
+            if is_positive:
+                for _ in range(augment_copies):
+                    aug_wav = augment_waveform(patch, rng)
+                    aug_mel = augment_log_mel(to_log_mel(aug_wav), rng)
+                    yield aug_mel, 1, False
+
+                if fire_patch_pool:
+                    for _ in range(max(0, mix_fire_aug)):
+                        fire_patch = fire_patch_pool[rng.randrange(len(fire_patch_pool))]
+                        mixed = mix_with_background(patch, fire_patch, rng)
+                        mixed_mel = augment_log_mel(to_log_mel(mixed), rng)
+                        yield mixed_mel, 1, False
+
+    if skipped_files:
+        print(f"skipped unreadable audio files: {skipped_files}", flush=True)
+
+
+def _batch_generator(mel_generator, batch_size: int):
+    batch_mels, batch_targets, batch_is_val = [], [], []
+    for mel, target, is_val in mel_generator:
+        batch_mels.append(mel)
+        batch_targets.append(target)
+        batch_is_val.append(is_val)
+
+        if len(batch_mels) >= batch_size:
+            yield batch_mels, batch_targets, batch_is_val
+            batch_mels, batch_targets, batch_is_val = [], [], []
+
+    if batch_mels:
+        yield batch_mels, batch_targets, batch_is_val
+
+
 def build_feature_dataset(
     sess: ort.InferenceSession,
     in_name: str,
@@ -434,45 +493,6 @@ def build_feature_dataset(
 ):
     train_x, train_y = [], []
     val_x, val_y = [], []
-    skipped_files = 0
-
-    batch_mels: List[np.ndarray] = []
-    batch_targets: List[int] = []
-    batch_is_val: List[bool] = []
-    enqueued = 0
-    t0 = time.time()
-
-    def flush_batch():
-        nonlocal batch_mels, batch_targets, batch_is_val
-        if not batch_mels:
-            return
-        mels = np.stack(batch_mels, axis=0).astype(np.float32)
-        feats = extract_features_batch(sess, in_name, out_name, mels)
-        for feat, y, is_val in zip(feats, batch_targets, batch_is_val):
-            if is_val:
-                val_x.append(feat)
-                val_y.append(y)
-            else:
-                train_x.append(feat)
-                train_y.append(y)
-        batch_mels = []
-        batch_targets = []
-        batch_is_val = []
-
-    def enqueue(mel: np.ndarray, y: int, is_val: bool):
-        nonlocal enqueued
-        batch_mels.append(mel)
-        batch_targets.append(int(y))
-        batch_is_val.append(bool(is_val))
-        enqueued += 1
-        if len(batch_mels) >= batch_size:
-            flush_batch()
-        if progress_every and (enqueued % progress_every == 0):
-            elapsed = time.time() - t0
-            print(
-                f"  ... feature extraction: mels={enqueued} train={len(train_x)} val={len(val_x)} elapsed={elapsed:.1f}s",
-                flush=True,
-            )
 
     target_neg = int(len(positives) * max(0.1, negative_ratio))
     negatives = list(negatives)
@@ -481,40 +501,38 @@ def build_feature_dataset(
     all_samples = list(positives) + list(negatives)
     rng.shuffle(all_samples)
 
-    for sample in all_samples:
-        try:
-            wav = load_audio(sample["path"])
-        except Exception:
-            skipped_files += 1
-            continue
-        patches = patchify(wav)
-        is_positive = sample["target"] == 1
-        split = sample["split"]
+    mel_gen = _generate_mels(
+        all_samples=all_samples,
+        augment_copies=augment_copies,
+        mix_fire_aug=mix_fire_aug,
+        fire_patch_pool=fire_patch_pool,
+        rng=rng
+    )
 
-        for patch in patches:
-            base_mel = to_log_mel(patch)
-            is_val = split == "val"
-            enqueue(base_mel, sample["target"], is_val)
+    batches = _batch_generator(mel_gen, batch_size=batch_size)
+
+    enqueued = 0
+    t0 = time.time()
+
+    for batch_mels, batch_targets, batch_is_val in batches:
+        mels = np.stack(batch_mels, axis=0).astype(np.float32)
+        feats = extract_features_batch(sess, in_name, out_name, mels)
+
+        for feat, y, is_val in zip(feats, batch_targets, batch_is_val):
             if is_val:
-                continue
+                val_x.append(feat)
+                val_y.append(y)
+            else:
+                train_x.append(feat)
+                train_y.append(y)
 
-            if is_positive:
-                for _ in range(augment_copies):
-                    aug_wav = augment_waveform(patch, rng)
-                    aug_mel = augment_log_mel(to_log_mel(aug_wav), rng)
-                    enqueue(aug_mel, 1, False)
-
-                if fire_patch_pool:
-                    for _ in range(max(0, mix_fire_aug)):
-                        fire_patch = fire_patch_pool[rng.randrange(len(fire_patch_pool))]
-                        mixed = mix_with_background(patch, fire_patch, rng)
-                        mixed_mel = augment_log_mel(to_log_mel(mixed), rng)
-                        enqueue(mixed_mel, 1, False)
-
-    flush_batch()
-
-    if skipped_files:
-        print(f"skipped unreadable audio files: {skipped_files}", flush=True)
+            enqueued += 1
+            if progress_every and (enqueued % progress_every == 0):
+                elapsed = time.time() - t0
+                print(
+                    f"  ... feature extraction: mels={enqueued} train={len(train_x)} val={len(val_x)} elapsed={elapsed:.1f}s",
+                    flush=True,
+                )
 
     return (
         np.asarray(train_x, dtype=np.float32),
