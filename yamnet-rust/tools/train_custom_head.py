@@ -23,6 +23,8 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import classification_report
 from sklearn.preprocessing import StandardScaler
 
+from audio_utils import patchify
+
 SAMPLE_RATE = 16000
 PATCH_SAMPLES = int(0.96 * SAMPLE_RATE)  # 15360
 HOP_SAMPLES = int(0.48 * SAMPLE_RATE)  # 7680
@@ -97,17 +99,6 @@ def load_audio(path: Path) -> np.ndarray:
     if sr != SAMPLE_RATE:
         x = signal.resample_poly(x, SAMPLE_RATE, sr).astype(np.float32)
     return x.astype(np.float32)
-
-
-def patchify(x: np.ndarray) -> List[np.ndarray]:
-    if len(x) < PATCH_SAMPLES:
-        x = np.pad(x, (0, PATCH_SAMPLES - len(x)))
-    patches = []
-    for start in range(0, len(x) - PATCH_SAMPLES + 1, HOP_SAMPLES):
-        patches.append(x[start : start + PATCH_SAMPLES])
-    if not patches:
-        patches.append(x[:PATCH_SAMPLES])
-    return patches
 
 
 def augment_waveform(x: np.ndarray, rng: random.Random) -> np.ndarray:
@@ -295,7 +286,7 @@ def build_feature_dataset(
 
     for sample in all_samples:
         wav = load_audio(sample["path"])
-        patches = patchify(wav)
+        patches = patchify(wav, PATCH_SAMPLES, HOP_SAMPLES)
         is_val = sample["fold"] == 5
 
         for patch in patches:
