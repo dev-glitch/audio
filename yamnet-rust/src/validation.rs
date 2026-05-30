@@ -177,18 +177,14 @@ pub(crate) fn validate_cli_args(args: &Args) -> anyhow::Result<()> {
             );
         }
     }
-    if let Some(value) = args.doa_band_count {
-        if value == 0 {
-            anyhow::bail!("--doa-band-count must be >= 1");
-        }
+    if args.doa_band_count == 0 {
+        anyhow::bail!("--doa-band-count must be >= 1");
     }
-    if let Some(value) = args.doa_beam_scan_step_deg {
-        if !value.is_finite() || value <= 0.0 {
-            anyhow::bail!(
-                "--doa-beam-scan-step-deg must be finite and > 0.0, got {}",
-                value
-            );
-        }
+    if !args.doa_beam_scan_step_deg.is_finite() || args.doa_beam_scan_step_deg <= 0.0 {
+        anyhow::bail!(
+            "--doa-beam-scan-step-deg must be finite and > 0.0, got {}",
+            args.doa_beam_scan_step_deg
+        );
     }
     if let Some(value) = args.doa_jump_guard_deg {
         if !value.is_finite() || value <= 0.0 {

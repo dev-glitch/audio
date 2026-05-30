@@ -4,6 +4,9 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 VALIDATION_ROOT="${VALIDATION_ROOT:-/tmp/yamnet_orangepi_offline_validate_$(date +%Y%m%d_%H%M%S)}"
 CAPTURES_DIR="${CAPTURES_DIR:-${REPO_ROOT}/artifacts/orangepi_known_angle_roundtrip/20260410_172138/captures}"
+CAPTURES_PACK="${CAPTURES_PACK:-}"
+CAPTURES_PACK_SUBDIR="${CAPTURES_PACK_SUBDIR:-}"
+REPLAY_ARTIFACT_MODE="${REPLAY_ARTIFACT_MODE:-auto}"
 SPATIAL_CHANNEL_MAP="${SPATIAL_CHANNEL_MAP:-0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}"
 MAX_RAW_OUTPUT_LAG_P90_DEG="${MAX_RAW_OUTPUT_LAG_P90_DEG:-0}"
 MAX_HOLD_STREAK_P95_FRAMES="${MAX_HOLD_STREAK_P95_FRAMES:-0}"
@@ -11,6 +14,8 @@ MAX_SETTLE_P90_FRAMES="${MAX_SETTLE_P90_FRAMES:-}"
 
 run_replay=1
 run_perf=0
+captures_unpack_tmp=""
+replay_missing_reason=""
 
 usage() {
   cat <<EOF
@@ -30,6 +35,17 @@ Options:
                           (default: ${VALIDATION_ROOT})
   --captures DIR          Replay capture directory used for offline scoring
                           (default: ${CAPTURES_DIR})
+  --captures-pack FILE    Optional tar/tar.gz replay artifact pack
+                          containing capture manifests
+                          (default: ${CAPTURES_PACK:-<unset>})
+  --captures-pack-subdir PATH
+                          Optional subdir inside --captures-pack
+                          (default: ${CAPTURES_PACK_SUBDIR:-<unset>})
+  --replay-mode MODE      Replay artifact mode: auto|required|skip
+                          - auto: run replay when artifacts are present, else skip
+                          - required: fail if artifacts are missing
+                          - skip: always skip replay
+                          (default: ${REPLAY_ARTIFACT_MODE})
   --max-raw-output-lag-p90-deg DEG
                           Fail replay validation if runtime-log-report lag p90
                           exceeds this value (default: ${MAX_RAW_OUTPUT_LAG_P90_DEG})
@@ -40,10 +56,65 @@ Options:
                           Optional replay validation gate for turn-settle p90.
                           Unset by default because the committed replay pack is
                           suppression-heavy.
-  --skip-replay           Skip replay scoring and runtime-log report generation
+  --skip-replay           Alias for --replay-mode skip
   --include-perf          Run tiny perf smoke commands as part of the gate
   -h, --help              Show this help
 EOF
+}
+
+cleanup() {
+  if [[ -n "${captures_unpack_tmp}" && -d "${captures_unpack_tmp}" ]]; then
+    rm -rf "${captures_unpack_tmp}"
+  fi
+}
+trap cleanup EXIT
+
+has_manifest_files() {
+  local dir="$1"
+  local first_manifest
+  first_manifest="$(find "$dir" -type f -name '*_manifest.json' -print -quit 2>/dev/null || true)"
+  [[ -n "$first_manifest" ]]
+}
+
+resolve_capture_dir() {
+  local requested_dir="${CAPTURES_DIR}"
+  local requested_pack="${CAPTURES_PACK}"
+  local candidate_dir=""
+
+  if [[ -n "$requested_pack" ]]; then
+    if [[ ! -f "$requested_pack" ]]; then
+      replay_missing_reason="captures pack not found: ${requested_pack}"
+      return 1
+    fi
+    captures_unpack_tmp="$(mktemp -d "${TMPDIR:-/tmp}/yamnet_orangepi_captures.XXXXXX")"
+    if ! tar -xf "$requested_pack" -C "$captures_unpack_tmp"; then
+      replay_missing_reason="failed to extract captures pack: ${requested_pack}"
+      return 1
+    fi
+    if [[ -n "${CAPTURES_PACK_SUBDIR}" ]]; then
+      candidate_dir="${captures_unpack_tmp}/${CAPTURES_PACK_SUBDIR}"
+      if [[ ! -d "$candidate_dir" ]]; then
+        replay_missing_reason="captures pack subdir not found: ${CAPTURES_PACK_SUBDIR}"
+        return 1
+      fi
+    else
+      candidate_dir="${captures_unpack_tmp}"
+    fi
+  else
+    if [[ ! -d "$requested_dir" ]]; then
+      replay_missing_reason="captures directory not found: ${requested_dir}"
+      return 1
+    fi
+    candidate_dir="$requested_dir"
+  fi
+
+  if ! has_manifest_files "$candidate_dir"; then
+    replay_missing_reason="no *_manifest.json files found under: ${candidate_dir}"
+    return 1
+  fi
+
+  CAPTURES_DIR="$candidate_dir"
+  return 0
 }
 
 while [[ $# -gt 0 ]]; do
@@ -54,6 +125,18 @@ while [[ $# -gt 0 ]]; do
       ;;
     --captures)
       CAPTURES_DIR="$2"
+      shift 2
+      ;;
+    --captures-pack)
+      CAPTURES_PACK="$2"
+      shift 2
+      ;;
+    --captures-pack-subdir)
+      CAPTURES_PACK_SUBDIR="$2"
+      shift 2
+      ;;
+    --replay-mode)
+      REPLAY_ARTIFACT_MODE="$2"
       shift 2
       ;;
     --max-raw-output-lag-p90-deg)
@@ -69,7 +152,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --skip-replay)
-      run_replay=0
+      REPLAY_ARTIFACT_MODE="skip"
       shift
       ;;
     --include-perf)
@@ -89,6 +172,29 @@ while [[ $# -gt 0 ]]; do
 done
 
 mkdir -p "${VALIDATION_ROOT}"
+
+replay_mode="$(echo "${REPLAY_ARTIFACT_MODE}" | tr '[:upper:]' '[:lower:]')"
+case "$replay_mode" in
+  auto|required|skip)
+    ;;
+  *)
+    echo "invalid --replay-mode value: ${REPLAY_ARTIFACT_MODE} (expected auto|required|skip)" >&2
+    exit 2
+    ;;
+esac
+
+if [[ "$replay_mode" == "skip" ]]; then
+  run_replay=0
+elif resolve_capture_dir; then
+  run_replay=1
+  echo "[replay] artifacts ready (mode=${replay_mode}, captures=${CAPTURES_DIR})"
+elif [[ "$replay_mode" == "required" ]]; then
+  echo "[replay] artifacts required but unavailable: ${replay_missing_reason}" >&2
+  exit 2
+else
+  run_replay=0
+  echo "[replay] artifacts unavailable, replay step will be skipped: ${replay_missing_reason}"
+fi
 
 report_threshold_args=(
   --report-threshold-arg --max-raw-output-lag-p90-deg

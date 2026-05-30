@@ -1,5 +1,6 @@
 use crate::runtime_log_tools::{
-    candidate_texts, json_string, merge_runtime_rows, read_csv_rows, read_jsonl_rows,
+    candidate_texts, json_f64, json_string, merge_runtime_rows, read_csv_rows, read_jsonl_rows,
+    JsonRow,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -56,6 +57,10 @@ pub struct SourcesSummary {
     pub multi_source_rate: f64,
     pub candidate_churn_events: usize,
     pub candidate_churn_rate: f64,
+    pub primary_swap_events: usize,
+    pub primary_swap_rate: f64,
+    pub collapse_events: usize,
+    pub collapse_rate: f64,
     pub source_type_distribution: BTreeMap<String, usize>,
 }
 
@@ -117,6 +122,8 @@ pub struct RunSummary {
 pub struct ReportThresholds {
     pub require_multi_source_log: bool,
     pub max_observed_sources: Option<usize>,
+    pub max_primary_swap_rate: Option<f64>,
+    pub max_collapse_rate: Option<f64>,
     pub max_silence_custom_head_activations: Option<usize>,
     pub max_raw_output_lag_p90_deg: Option<f64>,
     pub max_hold_streak_p95_frames: Option<f64>,
@@ -131,6 +138,8 @@ pub struct ReportTotals {
     pub lagged_output_frames: usize,
     pub blank_source_frames: usize,
     pub multi_source_frames: usize,
+    pub primary_swap_events: usize,
+    pub collapse_events: usize,
     pub silence_dominant_custom_head_activations: usize,
     pub turn_events: usize,
     pub settled_turns: usize,
@@ -186,9 +195,12 @@ pub fn summarize_run(
     let mut blank_source_frames = 0usize;
     let mut multi_source_frames = 0usize;
     let mut candidate_churn_events = 0usize;
+    let mut primary_swap_events = 0usize;
+    let mut collapse_events = 0usize;
     let mut silence_custom_head_activations = 0usize;
     let mut custom_head_frames = 0usize;
     let mut last_signature: Option<Vec<String>> = None;
+    let mut last_angle_signature: Option<Vec<f32>> = None;
     let mut sticky_status_frames = 0usize;
     let mut lagged_output_frames = 0usize;
     let mut raw_output_lag_values = Vec::new();
@@ -247,6 +259,7 @@ pub fn summarize_run(
         bump(&mut reason_counts, doa_reason.to_string());
 
         let signature = candidate_texts(multi);
+        let angle_signature = candidate_angles(multi);
         bump(&mut source_count_distribution, signature.len().to_string());
         if signature.is_empty() {
             blank_source_frames += 1;
@@ -260,6 +273,15 @@ pub fn summarize_run(
             }
         }
         last_signature = Some(signature);
+        if let Some(previous) = &last_angle_signature {
+            if source_assignment_swapped(previous, &angle_signature) {
+                primary_swap_events += 1;
+            }
+            if previous.len() >= 2 && angle_signature.len() < 2 {
+                collapse_events += 1;
+            }
+        }
+        last_angle_signature = Some(angle_signature);
 
         if let Some(multi) = multi {
             if let Some(Value::Array(candidates)) = multi.get("candidates") {
@@ -408,6 +430,18 @@ pub fn summarize_run(
             } else {
                 0.0
             },
+            primary_swap_events,
+            primary_swap_rate: if merged_frames > 1 {
+                primary_swap_events as f64 / (merged_frames - 1) as f64
+            } else {
+                0.0
+            },
+            collapse_events,
+            collapse_rate: if merged_frames > 1 {
+                collapse_events as f64 / (merged_frames - 1) as f64
+            } else {
+                0.0
+            },
             source_type_distribution: sorted_counts(source_type_distribution),
         },
         custom_heads: CustomHeadsSummary {
@@ -513,6 +547,24 @@ pub fn evaluate_failures(summaries: &[RunSummary], thresholds: &ReportThresholds
                 ));
             }
         }
+        if let Some(limit) = thresholds.max_primary_swap_rate {
+            let observed = summary.sources.primary_swap_rate;
+            if observed > limit {
+                failures.push(format!(
+                    "{name}: primary swap rate {:.3} exceeds limit {:.3}",
+                    observed, limit
+                ));
+            }
+        }
+        if let Some(limit) = thresholds.max_collapse_rate {
+            let observed = summary.sources.collapse_rate;
+            if observed > limit {
+                failures.push(format!(
+                    "{name}: collapse rate {:.3} exceeds limit {:.3}",
+                    observed, limit
+                ));
+            }
+        }
         if let Some(limit) = thresholds.max_silence_custom_head_activations {
             let activations = summary.custom_heads.silence_dominant_activations;
             if activations > limit {
@@ -576,6 +628,14 @@ pub fn build_report(summaries: Vec<RunSummary>, thresholds: ReportThresholds) ->
             .iter()
             .map(|item| item.sources.multi_source_frames)
             .sum(),
+        primary_swap_events: summaries
+            .iter()
+            .map(|item| item.sources.primary_swap_events)
+            .sum(),
+        collapse_events: summaries
+            .iter()
+            .map(|item| item.sources.collapse_events)
+            .sum(),
         silence_dominant_custom_head_activations: summaries
             .iter()
             .map(|item| item.custom_heads.silence_dominant_activations)
@@ -618,6 +678,8 @@ pub fn build_text_report(report: &RuntimeLogReport) -> String {
         ),
         format!("blank_source_frames={}", report.totals.blank_source_frames),
         format!("multi_source_frames={}", report.totals.multi_source_frames),
+        format!("primary_swap_events={}", report.totals.primary_swap_events),
+        format!("collapse_events={}", report.totals.collapse_events),
         format!(
             "turn_events={} settled_turns={} unresolved_turns={}",
             report.totals.turn_events, report.totals.settled_turns, report.totals.unresolved_turns
@@ -651,13 +713,15 @@ pub fn build_text_report(report: &RuntimeLogReport) -> String {
             serde_json::to_string(&run.doa.reason_counts).expect("serialize reason counts")
         ));
         lines.push(format!(
-            "  sources dist={} max={} blank_rate={:.3} multi_rate={:.3} churn_rate={:.3}",
+            "  sources dist={} max={} blank_rate={:.3} multi_rate={:.3} churn_rate={:.3} swap_rate={:.3} collapse_rate={:.3}",
             serde_json::to_string(&run.sources.count_distribution)
                 .expect("serialize source count distribution"),
             run.sources.max_observed_sources,
             run.sources.blank_source_rate,
             run.sources.multi_source_rate,
             run.sources.candidate_churn_rate,
+            run.sources.primary_swap_rate,
+            run.sources.collapse_rate,
         ));
         lines.push(format!(
             "  custom_heads frames={} silence_dominant={}",
@@ -679,6 +743,65 @@ pub fn build_text_report(report: &RuntimeLogReport) -> String {
         lines.push(format!("FAIL: {failure}"));
     }
     format!("{}\n", lines.join("\n"))
+}
+
+fn candidate_angles(entry: Option<&JsonRow>) -> Vec<f32> {
+    let Some(entry) = entry else {
+        return Vec::new();
+    };
+
+    let mut candidates: Vec<&JsonRow> = Vec::new();
+    if let Some(Value::Object(primary)) = entry.get("primary") {
+        candidates.push(primary);
+    }
+    if let Some(Value::Array(raw_candidates)) = entry.get("candidates") {
+        for candidate in raw_candidates {
+            if let Value::Object(candidate) = candidate {
+                candidates.push(candidate);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        if let Some(Value::Array(raw_sources)) = entry.get("sources") {
+            for source in raw_sources {
+                if let Value::Object(source) = source {
+                    candidates.push(source);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for candidate in candidates {
+        let Some(angle) = json_f64(candidate, "angle_deg") else {
+            continue;
+        };
+        let angle = normalize_angle_360(angle as f32);
+        if out
+            .iter()
+            .any(|kept| angle_distance_deg(*kept, angle) <= 3.0)
+        {
+            continue;
+        }
+        out.push(angle);
+    }
+    out.truncate(4);
+    out
+}
+
+fn source_assignment_swapped(previous: &[f32], current: &[f32]) -> bool {
+    if previous.len() < 2 || current.len() < 2 {
+        return false;
+    }
+    let same =
+        angle_distance_deg(previous[0], current[0]) + angle_distance_deg(previous[1], current[1]);
+    let swapped =
+        angle_distance_deg(previous[0], current[1]) + angle_distance_deg(previous[1], current[0]);
+    swapped + 10.0 < same
+}
+
+fn normalize_angle_360(value: f32) -> f32 {
+    value.rem_euclid(360.0)
 }
 
 fn bump(map: &mut HashMap<String, usize>, key: String) {
@@ -870,6 +993,8 @@ mod tests {
             ReportThresholds {
                 require_multi_source_log: false,
                 max_observed_sources: None,
+                max_primary_swap_rate: None,
+                max_collapse_rate: None,
                 max_silence_custom_head_activations: None,
                 max_raw_output_lag_p90_deg: None,
                 max_hold_streak_p95_frames: None,
@@ -880,6 +1005,110 @@ mod tests {
         let text = build_text_report(&report);
         assert!(text.contains("lag_deg=samples="));
         assert!(text.contains("settled_rate="));
+        Ok(())
+    }
+
+    #[test]
+    fn summarize_run_tracks_multisource_swap_and_collapse_metrics() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let run_dir = temp.path();
+        std::fs::write(
+            run_dir.join("recognition.csv"),
+            format!(
+                "{}{}{}{}{}",
+                RECOGNITION_HEADER,
+                "100,0.0040,active,targets_latched,balanced,Speech,0.83,\"Speech:0.83\",,Speech,\n",
+                "200,0.0040,active,targets_latched,balanced,Speech,0.83,\"Speech:0.83\",,Speech,\n",
+                "300,0.0040,active,targets_latched,balanced,Speech,0.83,\"Speech:0.83\",,Speech,\n",
+                "400,0.0040,active,targets_latched,balanced,Speech,0.83,\"Speech:0.83\",,Speech,\n",
+            ),
+        )?;
+        std::fs::write(
+            run_dir.join("doa.csv"),
+            format!(
+                "{}{}{}{}{}",
+                DOA_HEADER,
+                "100,0.0040,90.0,90.0,180.0,,90.0,0.30,0.40,0.0,,0.1,,8,accepted,accepted,,,0,default,gcc-phat,uma16-mirrored,full\n",
+                "200,0.0040,92.0,92.0,178.0,,92.0,0.30,0.40,0.0,,0.1,,8,accepted,accepted,,,0,default,gcc-phat,uma16-mirrored,full\n",
+                "300,0.0040,178.0,178.0,92.0,,178.0,0.30,0.40,0.0,,0.1,,8,accepted,accepted,,,0,default,gcc-phat,uma16-mirrored,full\n",
+                "400,0.0040,130.0,130.0,,,130.0,0.20,0.25,0.0,,0.1,,4,accepted,accepted,,,0,default,gcc-phat,uma16-mirrored,full\n",
+            ),
+        )?;
+        std::fs::write(
+            run_dir.join("multi_source.jsonl"),
+            [
+                json!({
+                    "timestamp_ms": 100,
+                    "candidates": [
+                        {"rank": 1, "angle_deg": 90.0, "label": "Speech", "source_type": "human_vocalization"},
+                        {"rank": 2, "angle_deg": 180.0, "label": "Speech", "source_type": "human_vocalization"}
+                    ],
+                })
+                .to_string(),
+                json!({
+                    "timestamp_ms": 200,
+                    "candidates": [
+                        {"rank": 1, "angle_deg": 92.0, "label": "Speech", "source_type": "human_vocalization"},
+                        {"rank": 2, "angle_deg": 178.0, "label": "Speech", "source_type": "human_vocalization"}
+                    ],
+                })
+                .to_string(),
+                json!({
+                    "timestamp_ms": 300,
+                    "candidates": [
+                        {"rank": 1, "angle_deg": 178.0, "label": "Speech", "source_type": "human_vocalization"},
+                        {"rank": 2, "angle_deg": 92.0, "label": "Speech", "source_type": "human_vocalization"}
+                    ],
+                })
+                .to_string(),
+                json!({
+                    "timestamp_ms": 400,
+                    "candidates": [
+                        {"rank": 1, "angle_deg": 130.0, "label": "Speech", "source_type": "human_vocalization"}
+                    ],
+                })
+                .to_string(),
+            ]
+            .join("\n")
+                + "\n",
+        )?;
+
+        let summary = summarize_run(
+            "multisource",
+            &run_dir.join("recognition.csv"),
+            &run_dir.join("doa.csv"),
+            &run_dir.join("multi_source.jsonl"),
+        )?;
+        assert_eq!(summary.sources.max_observed_sources, 2);
+        assert_eq!(summary.sources.multi_source_frames, 3);
+        assert_eq!(summary.sources.primary_swap_events, 1);
+        assert_eq!(summary.sources.collapse_events, 1);
+
+        let report = build_report(
+            vec![summary],
+            ReportThresholds {
+                require_multi_source_log: true,
+                max_observed_sources: Some(3),
+                max_primary_swap_rate: Some(0.20),
+                max_collapse_rate: Some(0.20),
+                max_silence_custom_head_activations: None,
+                max_raw_output_lag_p90_deg: None,
+                max_hold_streak_p95_frames: None,
+                max_settle_p90_frames: None,
+            },
+        );
+        assert!(!report.ok);
+        assert!(report
+            .failures
+            .iter()
+            .any(|failure| failure.contains("primary swap rate")));
+        assert!(report
+            .failures
+            .iter()
+            .any(|failure| failure.contains("collapse rate")));
+        let text = build_text_report(&report);
+        assert!(text.contains("swap_rate="));
+        assert!(text.contains("collapse_rate="));
         Ok(())
     }
 }

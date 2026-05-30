@@ -8,6 +8,8 @@ use yamnet_rust::{
     inference::InferenceBackend, inference::PredictionView, inference::YamnetModel,
 };
 
+use crate::cli::{Args, BackendArg};
+
 const INFERENCE_ERROR_LOG_THROTTLE: Duration = Duration::from_secs(5);
 const INFERENCE_ERROR_LOG_PRIME: Duration = Duration::from_secs(60);
 
@@ -18,6 +20,65 @@ pub(crate) enum ModelRuntime {
 }
 
 pub(crate) const YAMNET_CLASS_COUNT: usize = 521;
+
+pub(crate) fn build_model_runtime(args: &Args, ort_threads: usize) -> Result<ModelRuntime> {
+    match args.backend {
+        BackendArg::Onnx => Ok(ModelRuntime::Onnx(YamnetModel::new(
+            &args.model,
+            ort_threads,
+        )?)),
+        BackendArg::Auto => {
+            #[cfg(all(feature = "rknn", target_arch = "aarch64"))]
+            {
+                if std::path::Path::new(&args.rknn_model).exists() {
+                    println!(
+                        "Backend auto-select (aarch64): using RKNN NPU backend — {}",
+                        args.rknn_model
+                    );
+                    Ok(ModelRuntime::Rknn(RKNNRuntime::new(&args.rknn_model)?))
+                } else {
+                    println!("Backend auto-select (aarch64): RKNN model not found at '{}', falling back to ONNX", args.rknn_model);
+                    Ok(ModelRuntime::Onnx(YamnetModel::new(
+                        &args.model,
+                        ort_threads,
+                    )?))
+                }
+            }
+            #[cfg(all(feature = "rknn", not(target_arch = "aarch64")))]
+            {
+                if std::path::Path::new(&args.rknn_model).exists() {
+                    println!("Backend auto-select: using RKNN model {}", args.rknn_model);
+                    Ok(ModelRuntime::Rknn(RKNNRuntime::new(&args.rknn_model)?))
+                } else {
+                    Ok(ModelRuntime::Onnx(YamnetModel::new(
+                        &args.model,
+                        ort_threads,
+                    )?))
+                }
+            }
+            #[cfg(not(feature = "rknn"))]
+            {
+                Ok(ModelRuntime::Onnx(YamnetModel::new(
+                    &args.model,
+                    ort_threads,
+                )?))
+            }
+        }
+        BackendArg::Rknn => {
+            #[cfg(feature = "rknn")]
+            {
+                Ok(ModelRuntime::Rknn(RKNNRuntime::new(&args.rknn_model)?))
+            }
+            #[cfg(not(feature = "rknn"))]
+            {
+                anyhow::bail!(
+                    "RKNN backend requested, but this binary was built without RKNN support. \
+Rebuild with: cargo build --release --features rknn"
+                );
+            }
+        }
+    }
+}
 
 #[inline]
 pub(crate) fn compute_spec_with_optional_delay<'a>(

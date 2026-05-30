@@ -386,11 +386,11 @@ fn beam_direction_priority(scores: &[f32], speech_custom_score: f32, any_custom_
 fn candidate_beam_support(
     center_deg: f32,
     evidence: &[BeamDirectionEvidence],
-) -> (f32, Option<f32>) {
+) -> (f32, Option<f32>, f32) {
     const SUPPORT_RADIUS_DEG: f32 = 28.0;
 
     if evidence.is_empty() {
-        return (0.0, None);
+        return (0.0, None, 0.0);
     }
 
     let mut x = 0.0f32;
@@ -411,13 +411,20 @@ fn candidate_beam_support(
         weight_sum += weight;
     }
 
-    let mean_deg = if weight_sum > 0.0 {
+    let resultant = x.hypot(y);
+    let concentration = if weight_sum > 0.0 {
+        (resultant / weight_sum).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mean_deg = if weight_sum > 0.0 && concentration >= 0.25 {
         Some(normalize_angle_deg(y.atan2(x).to_degrees()))
     } else {
         None
     };
-    let support = (weight_sum / evidence.len().max(1) as f32).clamp(0.0, 1.0);
-    (support, mean_deg)
+    let support = ((weight_sum / evidence.len().max(1) as f32) * (0.55 + 0.45 * concentration))
+        .clamp(0.0, 1.0);
+    (support, mean_deg, concentration)
 }
 
 fn combined_candidate_rank_score(candidate: &DoaCandidate) -> f32 {
@@ -531,9 +538,10 @@ pub(crate) fn refine_doa_with_beam_evidence(
     }
 
     for candidate in estimate.candidates.iter_mut() {
-        let (support, mean_deg) = candidate_beam_support(candidate.geometry_deg, evidence);
+        let (support, mean_deg, concentration) =
+            candidate_beam_support(candidate.geometry_deg, evidence);
         candidate.beam_score = support;
-        if support > 0.15 {
+        if support > 0.15 && concentration >= 0.35 {
             let center_weight = candidate.confidence.max(0.08) * (0.9 - 0.5 * support);
             candidate.angle_deg =
                 blend_direction_angles(candidate.geometry_deg, mean_deg, center_weight);
@@ -700,9 +708,9 @@ pub(crate) fn should_trigger_incident(
 #[cfg(test)]
 mod tests {
     use super::{
-        beam_direction_priority, build_multi_source_candidates, combined_candidate_rank_score,
-        refine_doa_with_beam_evidence, should_trigger_incident, speech_priority_from_frame,
-        BeamDirectionEvidence, MultiSourceLabelType,
+        beam_direction_priority, build_multi_source_candidates, candidate_beam_support,
+        combined_candidate_rank_score, refine_doa_with_beam_evidence, should_trigger_incident,
+        speech_priority_from_frame, BeamDirectionEvidence, MultiSourceLabelType,
     };
     use crate::doa_tracker::{angle_distance_deg, DoaDecisionStatus, DoaFrameDecision};
     use smallvec::SmallVec;
@@ -772,6 +780,43 @@ mod tests {
             "expected beam evidence to pull direction toward the stronger secondary candidate"
         );
         assert!(refined.beam_score > 0.2);
+    }
+
+    #[test]
+    fn beam_support_penalizes_dispersed_evidence() {
+        let concentrated = [
+            BeamDirectionEvidence {
+                steer_deg: 68.0,
+                priority_score: 0.82,
+                ..Default::default()
+            },
+            BeamDirectionEvidence {
+                steer_deg: 72.0,
+                priority_score: 0.82,
+                ..Default::default()
+            },
+        ];
+        let dispersed = [
+            BeamDirectionEvidence {
+                steer_deg: 45.0,
+                priority_score: 0.82,
+                ..Default::default()
+            },
+            BeamDirectionEvidence {
+                steer_deg: 95.0,
+                priority_score: 0.82,
+                ..Default::default()
+            },
+        ];
+
+        let (tight_support, tight_mean, tight_concentration) =
+            candidate_beam_support(70.0, &concentrated);
+        let (wide_support, wide_mean, wide_concentration) =
+            candidate_beam_support(70.0, &dispersed);
+
+        assert!(tight_mean.is_some());
+        assert!(wide_mean.is_none() || wide_concentration < tight_concentration);
+        assert!(tight_support > wide_support);
     }
 
     #[test]

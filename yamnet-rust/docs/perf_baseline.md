@@ -15,6 +15,8 @@ Offline synthetic speed pass (single scenario):
 - Use `--simulate-fft-delay-ms` and `--simulate-inference-delay-ms` to emulate weaker hardware.
 - The JSON summary captures the run metadata, timing percentiles, and miss counters without parsing terminal output.
 - `tools/benchmark_modes.sh` can turn those JSON summaries into a gate when `PERF_BASELINE_DIR` is set.
+- `tools/benchmark_modes.sh --perf-baseline-mode required --perf-baseline-dir <dir>` or `--perf-baseline-pack <tar.gz>` is the noninteractive gate form; missing baselines fail before a summary-only compare can pass by accident.
+- `tools/benchmark_modes.sh` skips RKNN by default; pass `--include-rknn` or `RUN_RKNN=1` only when intentionally running a backend comparison.
 - `speed_pass_compare` emits both a JSON report and a human-readable summary.
 
 ## 2026-04-13 Host Baseline (MacBook Air M4)
@@ -48,7 +50,7 @@ Mode:
 - onnx_batched_spatial
 - onnx_mono_pipeline
 - onnx_spatial_pipeline
-- rknn_spatial
+- rknn_spatial (optional; only with `--include-rknn` / `RUN_RKNN=1`)
 
 ### Runtime counters (5s snapshots)
 - dropped_mono:

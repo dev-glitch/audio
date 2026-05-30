@@ -13,6 +13,7 @@ This repo includes:
 - Start here for repo-level usage and supported workflows.
 - Use `tools/orangepi/README.md` for the stable Orange Pi bring-up and deploy path.
 - Use `tools/orangepi/HANDOFF.md` for the current board state, warnings, and field notes.
+- Use `yamnet-rust/docs/python_surface_ownership.md` for the Python-vs-Rust tooling boundary.
 - Deferred engineering follow-up lives in `docs/ai/60-debt.yaml`.
 
 ## What Is Implemented
@@ -102,7 +103,8 @@ Spatial support is intentionally simple and fast:
 - The multi-beam path now refines geometric DoA with beam-level recognition evidence, biased toward speech-like beams first and meaningful non-speech fallback second.
 - DoA output is confidence-gated; low-RMS or ambiguous frames keep the last accepted angle and eventually mark it `stale` instead of dropping to a random replacement.
 - Large one-frame DoA jumps now need either stronger confidence, a fresh onset, or a repeat confirmation frame before replacing the previous direction.
-- `--doa-room-profile small|default|open` applies bundled reflection-tuning presets; explicit `--doa-*` tuning flags still override the profile when you need to fine-tune.
+- `--doa-room-profile small|default|open` applies bundled reflection-tuning presets; the default is `small` for the current UMA-16 room, and `default`/`open` are opt-out choices for other rooms.
+- `--doa-beam-scan on|off` ranks delay-and-sum scan peaks with pair-coherence support and is default-on; use `--doa-beam-scan off` when isolating the non-scan TDOA path.
 - Optional `--spatial-calibration path/to/calibration.json` now applies fixed per-channel gain and delay correction to the live planar channels before DoA/beamforming.
 - Beamforming is classic delay-and-sum (fractional delays via linear interpolation).
 - Microphone geometry selection:
@@ -260,7 +262,7 @@ cargo run --manifest-path yamnet-rust/Cargo.toml --bin runtime_log_report -- \
   --report-text /tmp/capture_report/runtime_log_report.txt
 ```
 
-This report summarizes retained-source counts, churn, DoA status ratios, and silence-dominant custom-head activations from recognition CSV + DoA CSV + multi-source JSONL outputs.
+This report summarizes retained-source counts, churn, primary source swaps, multi-source collapse, DoA status ratios, and silence-dominant custom-head activations from recognition CSV + DoA CSV + multi-source JSONL outputs.
 
 ### Estimate a spatial calibration artifact from a captured session
 ```bash
@@ -370,10 +372,13 @@ In `known-angle-capture` mode, the helper writes one replay manifest per prompte
 - `--spatial-channel-map i0,i1,...`: optional channel reordering for spatial processing (maps `geometry_ch -> captured_ch`).
 - `--mic-preset auto|default|uma16|uma16-mirrored|square4`: microphone geometry preset for DoA/beamforming.
 - `--doa-sector full|front`: full-circle or front-hemisphere DoA search.
-- `--doa-room-profile small|default|open`: bundled reflection-tuning presets for tight rooms vs more open spaces.
-- `--doa-lag-mode xcorr|gcc-phat`: pairwise lag backend for spatial DoA.
-- `--doa-band-voting on|off`: enable/disable multi-band GCC-PHAT voting.
-- `--doa-band-count N`: number of GCC-PHAT sub-bands used when band voting is enabled.
+- `--doa-room-profile small|default|open`: bundled reflection-tuning presets for tight rooms vs more open spaces; default is `small`.
+- `--doa-lag-mode xcorr|gcc-phat`: pairwise lag backend for spatial DoA; default is `gcc-phat`.
+- `--doa-band-voting on|off`: enable/disable multi-band GCC-PHAT voting; default is `on`.
+- `--doa-band-count N`: number of GCC-PHAT sub-bands used when band voting is enabled; default is `3`.
+- `--doa-beam-scan on|off`: enable/disable delay-and-sum beam-scan refinement; default is `on`.
+- `--doa-beam-scan-step-deg D`: angular step for beam-scan refinement; default is `5`.
+- To isolate the older non-scan path during debugging, run with `--doa-beam-scan off`; to opt out of the small-room preset, run with `--doa-room-profile default` or `--doa-room-profile open`.
 - `--doa-gcc-min-hz H`, `--doa-gcc-max-hz H`: band-limit GCC-PHAT lag estimation.
 - `--doa-offset-deg D`: rotate DoA before display/output (aligns "forward" with your mount orientation).
 - `--doa-min-rms R`: minimum RMS required before accepting a new DoA update.

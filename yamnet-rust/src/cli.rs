@@ -309,30 +309,33 @@ pub(crate) struct Args {
     pub(crate) doa_sector: DoaSectorArg,
 
     /// Reflection-tuning preset for DoA behavior.
-    #[arg(long, value_enum, default_value_t = DoaRoomProfileArg::Default)]
+    ///
+    /// Defaults to the small-room profile that has been the best UMA-16 live path; use
+    /// `--doa-room-profile default` or `open` to opt out for other rooms.
+    #[arg(long, value_enum, default_value_t = DoaRoomProfileArg::Small)]
     pub(crate) doa_room_profile: DoaRoomProfileArg,
 
     /// Pairwise lag backend used for spatial DoA.
-    #[arg(long, value_enum)]
-    pub(crate) doa_lag_mode: Option<DoaLagModeArg>,
+    #[arg(long, value_enum, default_value_t = DoaLagModeArg::GccPhat)]
+    pub(crate) doa_lag_mode: DoaLagModeArg,
 
     /// Enable or disable per-band DoA voting on top of the primary lag estimator.
-    #[arg(long, value_enum)]
-    pub(crate) doa_band_voting: Option<ToggleArg>,
+    #[arg(long, value_enum, default_value_t = ToggleArg::On)]
+    pub(crate) doa_band_voting: ToggleArg,
 
     /// Number of GCC-PHAT sub-bands used when per-band DoA voting is enabled.
-    #[arg(long)]
-    pub(crate) doa_band_count: Option<usize>,
+    #[arg(long, default_value_t = 3)]
+    pub(crate) doa_band_count: usize,
 
-    /// Enable an opt-in delay-and-sum angular power scan to refine weak TDOA estimates.
+    /// Enable or disable delay-and-sum angular power scan refinement.
     ///
-    /// This is off by default and should be treated as an A/B diagnostic until validated on UMA-16 hardware.
-    #[arg(long, value_enum)]
-    pub(crate) doa_beam_scan: Option<ToggleArg>,
+    /// Defaults on for the DoA-improving path; use `--doa-beam-scan off` to opt out.
+    #[arg(long, value_enum, default_value_t = ToggleArg::On)]
+    pub(crate) doa_beam_scan: ToggleArg,
 
     /// Angular step in degrees for --doa-beam-scan.
-    #[arg(long)]
-    pub(crate) doa_beam_scan_step_deg: Option<f32>,
+    #[arg(long, default_value_t = 5.0)]
+    pub(crate) doa_beam_scan_step_deg: f32,
 
     /// Lower band edge for GCC-PHAT lag estimation in Hz.
     #[arg(long)]

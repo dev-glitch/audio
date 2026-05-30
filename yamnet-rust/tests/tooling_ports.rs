@@ -119,6 +119,10 @@ fn runtime_log_report_flags_threshold_failures() {
             multi_source_rate: 0.75,
             candidate_churn_events: 0,
             candidate_churn_rate: 0.0,
+            primary_swap_events: 0,
+            primary_swap_rate: 0.0,
+            collapse_events: 0,
+            collapse_rate: 0.0,
             source_type_distribution: Default::default(),
         },
         custom_heads: yamnet_rust::runtime_log_report::CustomHeadsSummary {
@@ -187,6 +191,8 @@ fn runtime_log_report_flags_threshold_failures() {
         ReportThresholds {
             require_multi_source_log: true,
             max_observed_sources: Some(1),
+            max_primary_swap_rate: None,
+            max_collapse_rate: None,
             max_silence_custom_head_activations: Some(0),
             max_raw_output_lag_p90_deg: Some(20.0),
             max_hold_streak_p95_frames: Some(3.0),

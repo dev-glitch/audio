@@ -152,6 +152,10 @@ impl DoaSmoother {
         let rad = doa_deg.to_radians();
         self.state_xy = Some((rad.cos(), rad.sin()));
     }
+
+    fn clear(&mut self) {
+        self.state_xy = None;
+    }
 }
 
 pub(crate) struct DoaTracker {
@@ -396,6 +400,7 @@ impl DoaTracker {
                 .max(self.hold_frames.saturating_add(1));
             if self.rejected_frames > max_stale_frames {
                 self.last_output_deg = None;
+                self.smoother.clear();
                 self.rejected_frames = 0;
                 decision.output_deg = None;
                 decision.stale_frames = 0;
@@ -405,6 +410,7 @@ impl DoaTracker {
         }
 
         self.last_output_deg = None;
+        self.smoother.clear();
         self.rejected_frames = 0;
         decision.stale_frames = 0;
         decision.status = DoaDecisionStatus::Suppressed;
@@ -763,6 +769,44 @@ mod tests {
         assert_eq!(last.status, DoaDecisionStatus::Suppressed);
         assert_eq!(last.output_deg, None);
         assert_eq!(last.reason, DoaDecisionReason::NoEstimate);
+    }
+
+    #[test]
+    fn doa_tracker_resets_smoother_after_stale_heading_is_dropped() {
+        let mut tracker = DoaTracker::new(0.70, 1);
+        let accepted = tracker.update(
+            Some(estimate(0.0, 0.0, None, 0.8, 0.0, 0.1, 0.4, 8)),
+            0.1,
+            0.01,
+            0.15,
+            4,
+            0.0,
+        );
+        assert_eq!(accepted.output_deg, Some(0.0));
+
+        let mut last = accepted;
+        for _ in 0..4 {
+            last = tracker.update(None, 0.1, 0.01, 0.15, 4, 0.0);
+        }
+        assert_eq!(last.status, DoaDecisionStatus::Suppressed);
+        assert_eq!(last.output_deg, None);
+
+        let reacquired = tracker.update(
+            Some(estimate(90.0, 90.0, None, 0.8, 0.0, 0.1, 0.4, 8)),
+            0.1,
+            0.01,
+            0.15,
+            4,
+            0.0,
+        );
+        assert_eq!(reacquired.status, DoaDecisionStatus::Accepted);
+        let output = reacquired
+            .output_deg
+            .expect("accepted DoA should be visible");
+        assert!(
+            (output - 90.0).abs() <= 1.0,
+            "fresh heading after stale reset should not be pulled by the old smoother state, got {output}"
+        );
     }
 
     #[test]

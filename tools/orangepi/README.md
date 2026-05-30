@@ -34,8 +34,11 @@ current board state, active warnings, and field-validation notes.
   - attaches the inserted microSD reader to the VM
   - mounts the Orange Pi root filesystem inside Kali
   - writes `/etc/netplan/60-direct-ethernet.yaml` for static `192.168.77.2/24`
+  - installs `direct-link-recover-guard.timer` so a boot that lands on a DHCP/random Ethernet IP is reasserted back to `192.168.77.2/24`
   - optionally writes `/etc/netplan/70-wifi.yaml` for onboard Wi-Fi when `WIFI_ENABLED=1`
   - installs a forced SSH bootstrap service offline so first boot can stay headless even if Armbian’s stock SSH activation is flaky
+- `show_kali_vm_access.sh`
+  - prints the registered Kali VM name/path and a validated `VBoxManage startvm` command without using interactive VM listing
 - `setup_mac_direct_eth.sh`
   - auto-detects the active USB Ethernet adapter when possible
   - adds/removes the `192.168.77.1` alias for an isolated direct link
@@ -151,7 +154,9 @@ The SD card also now preloads common USB Ethernet drivers at boot and logs the r
 
 The currently working board image pins the wired NIC by MAC and names it `uplink0` on boot, so the direct-link survives reboot without depending on the kernel's interface name. The live board config is `/etc/netplan/30-ethernets-static.yaml` with MAC `c0:74:2b:f9:1a:33`, `uplink0`, and `192.168.77.2/24`.
 
-The earlier broad-interface recovery path still exists for field rescue: the direct-link netplan assigns `192.168.77.2/24` to common wired interface names (`e*`, `eth*`, `lan[0-9]*`, and `wan[0-9]*`), and `direct-link-recover.service` can still force `192.168.77.2/24` onto a supported USB NIC driver or the first non-loopback wired interface it sees if netplan misses the adapter name on boot. It writes a persistent transcript to `/var/lib/orangepi-recovery/direct-link-recover.log` and keeps `/tmp/direct-link-recover.log` as a compatibility symlink.
+The earlier broad-interface recovery path still exists for field rescue: the direct-link netplan assigns `192.168.77.2/24` to common wired interface names (`e*`, `eth*`, `lan[0-9]*`, and `wan[0-9]*`), and `direct-link-recover.service` can still reassert `192.168.77.2/24` onto a supported USB NIC driver or the first non-loopback wired interface it sees if netplan misses the adapter name on boot. It writes a persistent transcript to `/var/lib/orangepi-recovery/direct-link-recover.log` and keeps `/tmp/direct-link-recover.log` as a compatibility symlink.
+
+Newly preseeded cards also install `direct-link-recover-guard.timer`, which reruns the same recovery script after boot networking settles and every 45 seconds. The script checks for `192.168.77.2/24` first and does not flush an already-correct interface, so it can repair random/DHCP IP boots without a future agent first discovering the temporary address.
 
 The probe service writes a persistent boot transcript to `/var/lib/orangepi-recovery/usb-ethernet-boot.log` with `uname -a`, `/proc/cmdline`, `systemctl --failed`, `lsusb`, `ip link`, `ip addr`, `ip route`, and matching `dmesg` lines. `/tmp/usb-ethernet-boot.log` remains available as a compatibility symlink.
 
@@ -201,6 +206,16 @@ bash tools/orangepi/validate_orangepi_offline.sh \
   --max-hold-streak-p95-frames 1 \
   --max-settle-p90-frames 2
 ```
+
+For noninteractive replay-artifact runs:
+
+```bash
+bash tools/orangepi/validate_orangepi_offline.sh \
+  --replay-mode required \
+  --captures-pack /path/to/orangepi-captures.tar.gz
+```
+
+Use `--replay-mode auto` for local runs where missing replay artifacts should skip replay explicitly, and `--replay-mode skip` when you only want the fast/unit wall.
 
 For UMA-16 replay scoring, keep the resolved `--spatial-channel-map` from the helper artifact in the loop. The roundtrip script threads it into local scoring automatically after channel-map preflight.
 
@@ -254,7 +269,12 @@ The official Orange Pi Ubuntu `25.02` image boots and reaches the direct link, b
   - `--doa-smooth-alpha 0.70`
   - `--doa-hold-frames 2`
 - These base UMA settings are encoded in `run_uma16_runtime.sh` and `yamnet-orangepi.env`; the launcher probes `yamnet-rust --help` before passing optional newer flags, including multi-source, pipeline, ONNX thread, beam-batch, DoA band-voting, and beam-scan controls.
-- Leave the optional performance/DoA env knobs commented in `yamnet-orangepi.env` until on-device timing and known-angle DoA quality both support promotion.
+- DoA-improving defaults are opt-out in `yamnet-orangepi.env`: `YAMNET_DOA_ROOM_PROFILE=small`, `YAMNET_DOA_LAG_MODE=gcc-phat`, `YAMNET_DOA_BAND_VOTING=on`, `YAMNET_DOA_BAND_COUNT=3`, `YAMNET_DOA_BEAM_SCAN=on`, and `YAMNET_DOA_BEAM_SCAN_STEP_DEG=5`.
+- Use `tools/orangepi/run_on_target_batching_ab.sh --dry-run` from the Mac to preview the default-vs-batch/beam-scan-off matrix; once SSH is available, run the same harness to collect `artifacts/orangepi_on_target_ab/<run_id>/operator_summary.md` without editing service defaults or running RKNN comparison.
+- One-shot opt-out examples for diagnostics:
+  - `YAMNET_DOA_BEAM_SCAN=off tools/orangepi/run_uma16_runtime.sh`
+  - `YAMNET_DOA_ROOM_PROFILE=default tools/orangepi/run_uma16_runtime.sh`
+  - `YAMNET_DOA_BAND_VOTING=off tools/orangepi/run_uma16_runtime.sh`
 - The 2026-04-23 connected board was rebuilt from this worktree and accepts `--multi-source`; `/tmp/yamnet-orangepi-multi-source.jsonl` is present on that deployed service.
 - Recognition diagnostics still write to `/tmp/yamnet-orangepi-recognition.csv` and DoA diagnostics to `/tmp/yamnet-orangepi-doa.csv` on the board.
 

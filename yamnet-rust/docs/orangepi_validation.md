@@ -5,6 +5,10 @@ This checklist is for on-device validation of capture, spatial processing, and b
 Latest successful non-hardware validation artifact before the next board session:
 - `/tmp/yamnet_orangepi_offline_validate_20260422_164518`
 
+Next on-device artifact target:
+- `artifacts/orangepi_validation_matrix/<YYYYMMDD_HHMMSS>/`
+- Include `operator_summary.md`, raw captures, replay scores, runtime logs, `/tmp/yamnet-orangepi-multi-source.jsonl`, live-view transcript, and batching/beam-scan A/B summaries. ONNX-vs-RKNN backend comparison is out of the current requested pass.
+
 ## 0) Offline Speed-Pass (No Hardware Dependency)
 
 Run:
@@ -100,7 +104,7 @@ Verify:
 - transition log prints bucket changes with `status=healthy`
 - `module_order` in `/tmp/max7219_bridge.out` matches configured physical order
 
-## 5) ONNX vs RKNN Compare
+## 5) ONNX vs RKNN Compare (Optional, Not Current Pass)
 
 Use script:
 ```bash
@@ -112,8 +116,29 @@ Verify:
 - RKNN run is functional on target runtime
 - `FFT`/`Inference` timing lines are produced for both backends
 - throughput and drop behavior are acceptable for deployment mode
+- Record the deployment-default recommendation in `operator_summary.md`; do not change backend defaults from host-only data.
+- Skip this section unless backend comparison is explicitly reopened.
 
-## 6) Mode Matrix (Baseline vs Batched vs Pipeline)
+## 6) On-Target Batching + Candidate Default A/B
+
+From the Mac once SSH is available:
+```bash
+tools/orangepi/run_on_target_batching_ab.sh --trial-sec 45
+```
+
+For local preview without a connection:
+```bash
+tools/orangepi/run_on_target_batching_ab.sh --dry-run
+```
+
+Verify:
+- `artifacts/orangepi_on_target_ab/<run_id>/operator_summary.md` exists after pull
+- `current_default`, `batch_off`, `batch_on`, `beam_scan_off`, and `candidate_default` each have recognition CSV, DoA CSV, multi-source JSONL, latency JSONL, stdout/stderr logs, and an exit code
+- `batch_on` does not increase `onnx_failures` and improves or matches p90/p95 timing versus `batch_off`
+- `current_default` / `candidate_default` retain acceptable known-angle p90 error versus `beam_scan_off`
+- quiet-room silence runs still do not reach `custom_head_latched` with default-on beam scan
+
+## 7) Mode Matrix (Host/Local Baseline vs Batched vs Pipeline)
 
 Use script:
 ```bash
@@ -126,3 +151,34 @@ Verify:
 - no sustained increase in `onnx_failures` after batching is enabled
 - `onnx_mono_pipeline` keeps `pipeline_submit_drops=0` and `pipeline_invalid_results=0`
 - logs are captured per mode in the script output directory
+- `rknn_spatial` is skipped unless `--include-rknn` or `RUN_RKNN=1` is supplied
+
+## 8) Multi-Source Live View + Beam-Scan A/B
+
+Run the service/default path and save:
+```bash
+bash tools/orangepi/live_recognition_doa_view.sh --mode text --show-deg --from-beginning
+```
+
+Then run matched fixed-angle passes with:
+- default service settings
+- `YAMNET_DOA_BEAM_SCAN=off`
+
+Verify:
+- `/tmp/yamnet-orangepi-multi-source.jsonl` contains repeatable `src1`/`src2` rows during two-source placement
+- circular p90 error is `<=5 deg` per known target after warmup
+- quiet-room silence runs do not reach `custom_head_latched`
+- default-on beam scan preserves or improves accepted-frame density / p90 error versus the opt-out run
+
+## 9) Direct-Link Recovery Guard
+
+On a newly preseeded card, verify:
+```bash
+ssh -i ~/.ssh/id_ed25519_orangepi orangepi@192.168.77.2 \
+  'systemctl status direct-link-recover-guard.timer --no-pager; ip -br addr; tail -80 /var/lib/orangepi-recovery/direct-link-recover.log'
+```
+
+Verify:
+- `direct-link-recover-guard.timer` is enabled and active
+- the wired interface has `192.168.77.2/24` after cold boot and reboot
+- the recovery log shows `already has` or `reasserted` without repeated link disruption

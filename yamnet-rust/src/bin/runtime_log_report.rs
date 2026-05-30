@@ -25,6 +25,10 @@ struct Args {
     #[arg(long)]
     max_observed_sources: Option<usize>,
     #[arg(long)]
+    max_primary_swap_rate: Option<f64>,
+    #[arg(long)]
+    max_collapse_rate: Option<f64>,
+    #[arg(long)]
     max_silence_custom_head_activations: Option<usize>,
     #[arg(long)]
     max_raw_output_lag_p90_deg: Option<f64>,
@@ -63,6 +67,8 @@ fn main() -> anyhow::Result<()> {
         ReportThresholds {
             require_multi_source_log: args.require_multi_source_log,
             max_observed_sources: args.max_observed_sources,
+            max_primary_swap_rate: args.max_primary_swap_rate,
+            max_collapse_rate: args.max_collapse_rate,
             max_silence_custom_head_activations: args.max_silence_custom_head_activations,
             max_raw_output_lag_p90_deg: args.max_raw_output_lag_p90_deg,
             max_hold_streak_p95_frames: args.max_hold_streak_p95_frames,

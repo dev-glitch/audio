@@ -139,6 +139,48 @@ const FIELDS: &[FieldSpec] = &[
         require_cli: true,
     },
     FieldSpec {
+        key: "doa_room_profile",
+        runtime_default: "small",
+        cli_default: Some("small"),
+        sources: DEFAULT_SOURCES,
+        require_cli: true,
+    },
+    FieldSpec {
+        key: "doa_lag_mode",
+        runtime_default: "gcc-phat",
+        cli_default: Some("gcc-phat"),
+        sources: DEFAULT_SOURCES,
+        require_cli: true,
+    },
+    FieldSpec {
+        key: "doa_band_voting",
+        runtime_default: "on",
+        cli_default: Some("on"),
+        sources: DEFAULT_SOURCES,
+        require_cli: true,
+    },
+    FieldSpec {
+        key: "doa_band_count",
+        runtime_default: "3",
+        cli_default: Some("3"),
+        sources: DEFAULT_SOURCES,
+        require_cli: true,
+    },
+    FieldSpec {
+        key: "doa_beam_scan",
+        runtime_default: "on",
+        cli_default: Some("on"),
+        sources: DEFAULT_SOURCES,
+        require_cli: true,
+    },
+    FieldSpec {
+        key: "doa_beam_scan_step_deg",
+        runtime_default: "5",
+        cli_default: Some("5.0"),
+        sources: DEFAULT_SOURCES,
+        require_cli: true,
+    },
+    FieldSpec {
         key: "multi_source",
         runtime_default: "on",
         cli_default: None,
@@ -409,6 +451,9 @@ fn extract_attr_default(attrs: &str) -> Option<String> {
 fn normalize_cli_default(raw: &str) -> String {
     let value = raw.trim();
     if let Some((_, variant)) = value.split_once("::") {
+        if variant == "GccPhat" {
+            return "gcc-phat".to_string();
+        }
         return variant.replace('_', "-").to_ascii_lowercase();
     }
     if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {

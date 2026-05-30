@@ -358,9 +358,12 @@ for attempt in $(seq 1 30); do
   done
   if [ -n "${ifdev:-}" ]; then
     ip link set "$ifdev" up 2>/dev/null || true
-    ip addr flush dev "$ifdev" 2>/dev/null || true
-    ip addr add 192.168.77.2/24 dev "$ifdev" 2>/dev/null || true
-    echo "configured $ifdev for 192.168.77.2/24"
+    if ip -4 addr show dev "$ifdev" 2>/dev/null | grep -q '192\.168\.77\.2/24'; then
+      echo "$ifdev already has 192.168.77.2/24"
+    else
+      ip addr replace 192.168.77.2/24 dev "$ifdev" 2>/dev/null || true
+      echo "reasserted $ifdev for 192.168.77.2/24"
+    fi
     log_run ip -brief addr show "$ifdev" || true
     log_run ip route || true
     exit 0
@@ -392,6 +395,35 @@ RemainAfterExit=yes
 WantedBy=multi-user.target
 RECOVER_SERVICE
   sudo_run ln -sf /etc/systemd/system/direct-link-recover.service "$MOUNT_ROOT/etc/systemd/system/multi-user.target.wants/direct-link-recover.service"
+
+  cat <<'RECOVER_GUARD_SERVICE' | sudo_run tee "$MOUNT_ROOT/etc/systemd/system/direct-link-recover-guard.service" >/dev/null
+[Unit]
+Description=Re-assert direct-link IP after boot networking settles
+After=network-online.target direct-link-recover.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/direct-link-recover.sh
+StandardOutput=journal+console
+StandardError=journal+console
+RECOVER_GUARD_SERVICE
+
+  cat <<'RECOVER_GUARD_TIMER' | sudo_run tee "$MOUNT_ROOT/etc/systemd/system/direct-link-recover-guard.timer" >/dev/null
+[Unit]
+Description=Periodically enforce Orange Pi direct-link IP
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=45s
+AccuracySec=5s
+Unit=direct-link-recover-guard.service
+
+[Install]
+WantedBy=timers.target
+RECOVER_GUARD_TIMER
+  sudo_run mkdir -p "$MOUNT_ROOT/etc/systemd/system/timers.target.wants"
+  sudo_run ln -sf /etc/systemd/system/direct-link-recover-guard.timer "$MOUNT_ROOT/etc/systemd/system/timers.target.wants/direct-link-recover-guard.timer"
 
   sudo_run mkdir -p "$MOUNT_ROOT/etc/systemd/system-generators"
   cat <<'RECOVERYGEN' | sudo_run tee "$MOUNT_ROOT/etc/systemd/system-generators/99-orangepi-recovery-generator" >/dev/null
@@ -468,7 +500,7 @@ network:
   renderer: networkd
   ethernets:
     ${iface}:
-      dhcp4: true
+      dhcp4: false
       addresses:
         - ${TARGET_PI_IP}
       optional: true

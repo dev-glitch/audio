@@ -35,7 +35,9 @@ use crate::logging::{
     write_multi_source_log_if_enabled, write_recognition_log_if_enabled, DoaLogWriter,
     MultiSourceLogWriter, RecognitionFrameReason, RecognitionFrameStatus, RecognitionLogWriter,
 };
-use crate::runtime::{InferenceRuntimeState, ModelRuntime, YAMNET_CLASS_COUNT};
+use crate::runtime::{
+    build_model_runtime, InferenceRuntimeState, ModelRuntime, YAMNET_CLASS_COUNT,
+};
 use crate::scoring::DoaReplayScorer;
 use clap::Parser;
 use std::fs::{self, File};
@@ -46,8 +48,6 @@ use std::sync::{
     Arc,
 };
 use std::time::{Duration, Instant};
-#[cfg(feature = "rknn")]
-use yamnet_rust::rknn_runtime::RKNNRuntime;
 use yamnet_rust::{
     audio_capture::{AudioCapture, ChannelMode},
     capture_dump::{CaptureRecorder, IncidentCaptureManager, ReplayCapture},
@@ -151,50 +151,7 @@ fn main() -> anyhow::Result<()> {
 
     #[allow(unused_variables)]
     let backend_auto = matches!(args.backend, BackendArg::Auto);
-    let mut model = match args.backend {
-        BackendArg::Onnx => ModelRuntime::Onnx(YamnetModel::new(&args.model, ort_threads)?),
-        BackendArg::Auto => {
-            #[cfg(all(feature = "rknn", target_arch = "aarch64"))]
-            {
-                if std::path::Path::new(&args.rknn_model).exists() {
-                    println!(
-                        "Backend auto-select (aarch64): using RKNN NPU backend — {}",
-                        args.rknn_model
-                    );
-                    ModelRuntime::Rknn(RKNNRuntime::new(&args.rknn_model)?)
-                } else {
-                    println!("Backend auto-select (aarch64): RKNN model not found at '{}', falling back to ONNX", args.rknn_model);
-                    ModelRuntime::Onnx(YamnetModel::new(&args.model, ort_threads)?)
-                }
-            }
-            #[cfg(all(feature = "rknn", not(target_arch = "aarch64")))]
-            {
-                if std::path::Path::new(&args.rknn_model).exists() {
-                    println!("Backend auto-select: using RKNN model {}", args.rknn_model);
-                    ModelRuntime::Rknn(RKNNRuntime::new(&args.rknn_model)?)
-                } else {
-                    ModelRuntime::Onnx(YamnetModel::new(&args.model, ort_threads)?)
-                }
-            }
-            #[cfg(not(feature = "rknn"))]
-            {
-                ModelRuntime::Onnx(YamnetModel::new(&args.model, ort_threads)?)
-            }
-        }
-        BackendArg::Rknn => {
-            #[cfg(feature = "rknn")]
-            {
-                ModelRuntime::Rknn(RKNNRuntime::new(&args.rknn_model)?)
-            }
-            #[cfg(not(feature = "rknn"))]
-            {
-                anyhow::bail!(
-                    "RKNN backend requested, but this binary was built without RKNN support. \
-Rebuild with: cargo build --release --features rknn"
-                );
-            }
-        }
-    };
+    let mut model = build_model_runtime(&args, ort_threads)?;
 
     if args.inspect_model {
         println!("{}", model.describe_io());

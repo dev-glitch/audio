@@ -22,7 +22,11 @@ set -euo pipefail
 #   RUN_SEC=30
 #   LOG_DIR=/tmp/yamnet_mode_bench
 #   PERF_BASELINE_DIR=/tmp/yamnet_mode_bench_baseline/speed_pass
+#   PERF_BASELINE_PACK=/tmp/yamnet_mode_bench_baseline.tar.gz
+#   PERF_BASELINE_PACK_SUBDIR=speed_pass
+#   PERF_BASELINE_MODE=auto   # auto|required|off
 #   RUN_SPEED_PASS=1
+#   RUN_RKNN=0                # set to 1 to include optional RKNN mode
 
 MODEL_ONNX="${MODEL_ONNX:-../yamnet_with_embeddings.onnx}"
 MODEL_RKNN="${MODEL_RKNN:-../yamnet.rknn}"
@@ -40,17 +44,175 @@ SPEED_PASS_SECONDS="${SPEED_PASS_SECONDS:-20}"
 SPEED_PASS_BATCH_SIZE="${SPEED_PASS_BATCH_SIZE:-1}"
 SPEED_PASS_WARMUP_FRAMES="${SPEED_PASS_WARMUP_FRAMES:-12}"
 PERF_BASELINE_DIR="${PERF_BASELINE_DIR:-}"
+PERF_BASELINE_PACK="${PERF_BASELINE_PACK:-}"
+PERF_BASELINE_PACK_SUBDIR="${PERF_BASELINE_PACK_SUBDIR:-}"
+PERF_BASELINE_MODE="${PERF_BASELINE_MODE:-auto}"
 PERF_MAX_REGRESSION_PCT="${PERF_MAX_REGRESSION_PCT:-10.0}"
 PERF_MIN_REGRESSION_MS="${PERF_MIN_REGRESSION_MS:-0.25}"
 PERF_MAX_DEADLINE_MISS_PCT="${PERF_MAX_DEADLINE_MISS_PCT:-0.0}"
+RUN_RKNN="${RUN_RKNN:-0}"
 
 SPEED_PASS_LOG_DIR="${SPEED_PASS_LOG_DIR:-${LOG_DIR}/speed_pass}"
 SPEED_PASS_REPORT_JSON="${SPEED_PASS_REPORT_JSON:-${LOG_DIR}/speed_pass_report.json}"
 SPEED_PASS_REPORT_TEXT="${SPEED_PASS_REPORT_TEXT:-${LOG_DIR}/speed_pass_report.txt}"
 
+baseline_unpack_tmp=""
+baseline_missing_reason=""
+
+cleanup() {
+  if [[ -n "${baseline_unpack_tmp}" && -d "${baseline_unpack_tmp}" ]]; then
+    rm -rf "${baseline_unpack_tmp}"
+  fi
+}
+trap cleanup EXIT
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [options]
+
+Options:
+  --perf-baseline-mode MODE      Baseline gate mode: auto|required|off
+                                 (default: ${PERF_BASELINE_MODE})
+  --perf-baseline-dir DIR        Baseline summary directory for speed_pass_compare
+                                 (default: ${PERF_BASELINE_DIR:-<unset>})
+  --perf-baseline-pack FILE      Optional tar/tar.gz pack containing baseline JSONs
+                                 (default: ${PERF_BASELINE_PACK:-<unset>})
+  --perf-baseline-pack-subdir P  Optional subdir inside baseline pack
+                                 (default: ${PERF_BASELINE_PACK_SUBDIR:-<unset>})
+  --include-rknn                 Include optional RKNN live mode
+  --skip-speed-pass              Skip speed_pass summary and regression compare
+  -h, --help                     Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --perf-baseline-mode)
+      PERF_BASELINE_MODE="$2"
+      shift 2
+      ;;
+    --perf-baseline-dir)
+      PERF_BASELINE_DIR="$2"
+      shift 2
+      ;;
+    --perf-baseline-pack)
+      PERF_BASELINE_PACK="$2"
+      shift 2
+      ;;
+    --perf-baseline-pack-subdir)
+      PERF_BASELINE_PACK_SUBDIR="$2"
+      shift 2
+      ;;
+    --include-rknn)
+      RUN_RKNN=1
+      shift
+      ;;
+    --skip-speed-pass)
+      RUN_SPEED_PASS=0
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+has_top_level_json() {
+  local dir="$1"
+  local first_json
+  first_json="$(find "$dir" -maxdepth 1 -type f -name '*.json' -print -quit 2>/dev/null || true)"
+  [[ -n "$first_json" ]]
+}
+
+resolve_baseline_with_jsons() {
+  local candidate="$1"
+  if has_top_level_json "$candidate"; then
+    baseline_effective_dir="$candidate"
+    return 0
+  fi
+  if [[ -d "$candidate/speed_pass" ]] && has_top_level_json "$candidate/speed_pass"; then
+    baseline_effective_dir="$candidate/speed_pass"
+    return 0
+  fi
+  baseline_missing_reason="no baseline JSON files found in ${candidate} (or ${candidate}/speed_pass)"
+  return 1
+}
+
+resolve_baseline_dir() {
+  local requested_dir="${PERF_BASELINE_DIR}"
+  local requested_pack="${PERF_BASELINE_PACK}"
+  local candidate_dir=""
+
+  if [[ -n "$requested_dir" ]]; then
+    if [[ ! -d "$requested_dir" ]]; then
+      baseline_missing_reason="baseline directory not found: ${requested_dir}"
+      return 1
+    fi
+    candidate_dir="$requested_dir"
+  elif [[ -n "$requested_pack" ]]; then
+    if [[ ! -f "$requested_pack" ]]; then
+      baseline_missing_reason="baseline pack not found: ${requested_pack}"
+      return 1
+    fi
+    baseline_unpack_tmp="$(mktemp -d "${TMPDIR:-/tmp}/yamnet_speed_pass_baseline.XXXXXX")"
+    if ! tar -xf "$requested_pack" -C "$baseline_unpack_tmp"; then
+      baseline_missing_reason="failed to extract baseline pack: ${requested_pack}"
+      return 1
+    fi
+    if [[ -n "${PERF_BASELINE_PACK_SUBDIR}" ]]; then
+      candidate_dir="${baseline_unpack_tmp}/${PERF_BASELINE_PACK_SUBDIR}"
+      if [[ ! -d "$candidate_dir" ]]; then
+        baseline_missing_reason="baseline pack subdir not found: ${PERF_BASELINE_PACK_SUBDIR}"
+        return 1
+      fi
+    else
+      candidate_dir="${baseline_unpack_tmp}"
+    fi
+  else
+    baseline_missing_reason="no baseline directory or baseline pack provided"
+    return 1
+  fi
+
+  resolve_baseline_with_jsons "$candidate_dir"
+}
+
+baseline_mode="$(echo "${PERF_BASELINE_MODE}" | tr '[:upper:]' '[:lower:]')"
+baseline_effective_dir=""
+case "$baseline_mode" in
+  auto|required|off)
+    ;;
+  *)
+    echo "[speed_pass] invalid PERF_BASELINE_MODE=${PERF_BASELINE_MODE} (expected auto|required|off)" >&2
+    exit 2
+    ;;
+esac
+
+if [[ "$RUN_SPEED_PASS" != "0" ]]; then
+  if [[ "$baseline_mode" != "off" ]]; then
+    if resolve_baseline_dir; then
+      echo "[speed_pass] baseline gate enabled (mode=${baseline_mode}, dir=${baseline_effective_dir})"
+    elif [[ "$baseline_mode" == "required" ]]; then
+      echo "[speed_pass] baseline required but unavailable: ${baseline_missing_reason}" >&2
+      exit 2
+    else
+      echo "[speed_pass] baseline unavailable, running summary-only compare: ${baseline_missing_reason}"
+    fi
+  else
+    echo "[speed_pass] baseline gate disabled (mode=off)"
+  fi
+fi
+
 BIN="./target/release/yamnet-rust"
-if [[ ! -x "$BIN" ]]; then
+if [[ "$RUN_RKNN" == "1" ]]; then
   cargo build --release --features rknn
+elif [[ ! -x "$BIN" ]]; then
+  cargo build --release
 fi
 
 mkdir -p "$LOG_DIR"
@@ -117,7 +279,7 @@ run_mode "onnx_mono_pipeline" \
   --beam-batch off \
   --pipeline
 
-if [[ -f "$MODEL_RKNN" ]]; then
+if [[ "$RUN_RKNN" == "1" && -f "$MODEL_RKNN" ]]; then
   run_mode "rknn_spatial" \
     --backend rknn \
     --rknn-model "$MODEL_RKNN" \
@@ -125,8 +287,10 @@ if [[ -f "$MODEL_RKNN" ]]; then
     --num-beams "$NUM_BEAMS" \
     --mic-preset "$MIC_PRESET" \
     --beam-batch off
-else
+elif [[ "$RUN_RKNN" == "1" ]]; then
   echo "[rknn_spatial] skipped (model not found at $MODEL_RKNN)"
+else
+  echo "[rknn_spatial] skipped (disabled; pass --include-rknn or RUN_RKNN=1 to compare RKNN)"
 fi
 
 if [[ "$RUN_SPEED_PASS" != "0" ]]; then
@@ -148,9 +312,10 @@ if [[ "$RUN_SPEED_PASS" != "0" ]]; then
     --min-regression-ms "$PERF_MIN_REGRESSION_MS"
     --max-deadline-miss-pct "$PERF_MAX_DEADLINE_MISS_PCT"
   )
-  if [[ -n "$PERF_BASELINE_DIR" ]]; then
-    compare_args+=(--baseline-dir "$PERF_BASELINE_DIR" --fail-on-regression)
+  if [[ -n "${baseline_effective_dir}" ]]; then
+    compare_args+=(--baseline-dir "${baseline_effective_dir}" --fail-on-regression)
   fi
+
   cargo run --bin speed_pass_compare -- "${compare_args[@]}"
 
   echo "  speed_pass summaries: $SPEED_PASS_LOG_DIR"
