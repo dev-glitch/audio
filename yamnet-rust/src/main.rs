@@ -36,7 +36,7 @@ use crate::logging::{
     MultiSourceLogWriter, RecognitionFrameReason, RecognitionFrameStatus, RecognitionLogWriter,
 };
 use crate::runtime::{
-    build_model_runtime, InferenceRuntimeState, ModelRuntime, YAMNET_CLASS_COUNT,
+    build_model_runtime, initialize_inference_pipelines, InferenceRuntimeState, ModelRuntime,
 };
 use crate::scoring::DoaReplayScorer;
 use clap::Parser;
@@ -48,6 +48,8 @@ use std::sync::{
     Arc,
 };
 use std::time::{Duration, Instant};
+#[cfg(feature = "rknn")]
+use yamnet_rust::inference::YamnetModel;
 use yamnet_rust::{
     audio_capture::{AudioCapture, ChannelMode},
     capture_dump::{CaptureRecorder, IncidentCaptureManager, ReplayCapture},
@@ -55,10 +57,9 @@ use yamnet_rust::{
     custom_head::CustomHead,
     display::Display,
     feature_extraction::FeatureExtractor,
-    inference::{InferenceBackend, YamnetModel},
+    inference::InferenceBackend,
     latency::{LatencyDebug, LatencyRecordInput},
     max7219::{Max7219Config, Max7219Scaffold},
-    pipeline::{Pipeline, SpatialBeamPrediction, SpatialInferencePipeline},
     resampler::Resampler,
     ring_buffer::{compute_rms, AudioRingBuffer, InterleavedRingBuffer},
     spatial::{
@@ -843,245 +844,17 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         }
     }
 
-    let mut beam_batch_enabled = matches!(args.beam_batch, ToggleArg::On);
-    if beam_batch_enabled && !matches!(&model, ModelRuntime::Onnx(_)) {
-        eprintln!("⚠ Beam batching requested but backend is not ONNX; disabling beam batching.");
-        beam_batch_enabled = false;
-    }
-
-    let mut mono_pipeline: Option<Pipeline> = None;
-    let mut spatial_pipeline: Option<SpatialInferencePipeline> = None;
-    if args.pipeline {
-        if !matches!(&model, ModelRuntime::Onnx(_)) {
-            eprintln!("⚠ --pipeline requires ONNX backend; keeping synchronous mode.");
-        } else {
-            let queue_depth = args.pipeline_queue_depth.max(1);
-            match YamnetModel::new(&args.model, ort_threads) {
-                Ok(mut pipeline_model) => {
-                    let mut last_pipeline_error_log = Instant::now() - Duration::from_secs(60);
-                    let pipeline_need_embeddings = need_embeddings;
-                    let pipeline_inference_delay = simulate_inference_delay;
-                    if spatial_enabled {
-                        let spectrogram_len = PATCH_FRAMES * MEL_BANDS;
-                        let mut pipeline_beam_batch_enabled = beam_batch_enabled;
-                        let pipeline = SpatialInferencePipeline::new_with_capacity(
-                            queue_depth,
-                            queue_depth,
-                            move |spec_batch: &[f32],
-                                  batch_size: usize,
-                                  steer_degs: &[Option<f32>],
-                                  out: &mut Vec<SpatialBeamPrediction>| {
-                                out.clear();
-                                let mut batch_disabled = false;
-                                if pipeline_beam_batch_enabled && batch_size > 1 {
-                                    if pipeline_need_embeddings {
-                                        match pipeline_model
-                                            .predict_batch_with_embeddings(spec_batch, batch_size)
-                                        {
-                                            Ok(batch_pred) => {
-                                                for beam_idx in 0..batch_pred.len() {
-                                                    out.push(SpatialBeamPrediction {
-                                                        steer_deg: steer_degs
-                                                            .get(beam_idx)
-                                                            .copied()
-                                                            .flatten(),
-                                                        scores: batch_pred
-                                                            .scores_at(beam_idx)
-                                                            .to_vec(),
-                                                        embeddings: batch_pred
-                                                            .embeddings_at(beam_idx)
-                                                            .map(|emb| emb.to_vec()),
-                                                    });
-                                                }
-                                                yamnet_rust::maybe_simulate_delay(pipeline_inference_delay);
-                                                return batch_disabled;
-                                            }
-                                            Err(err) => {
-                                                if Instant::now()
-                                                    .duration_since(last_pipeline_error_log)
-                                                    >= Duration::from_secs(5)
-                                                {
-                                                    eprintln!(
-                                                        "Spatial pipeline batch inference error: {}",
-                                                        err
-                                                    );
-                                                    last_pipeline_error_log = Instant::now();
-                                                }
-                                                pipeline_beam_batch_enabled = false;
-                                                batch_disabled = true;
-                                            }
-                                        }
-                                    } else {
-                                        match pipeline_model.predict_batch_scores(spec_batch, batch_size)
-                                        {
-                                            Ok(batch_scores) => {
-                                                for (beam_idx, scores) in batch_scores
-                                                    .chunks_exact(YAMNET_CLASS_COUNT)
-                                                    .take(batch_size)
-                                                    .enumerate()
-                                                {
-                                                    out.push(SpatialBeamPrediction {
-                                                        steer_deg: steer_degs
-                                                            .get(beam_idx)
-                                                            .copied()
-                                                            .flatten(),
-                                                        scores: scores.to_vec(),
-                                                        embeddings: None,
-                                                    });
-                                                }
-                                                yamnet_rust::maybe_simulate_delay(pipeline_inference_delay);
-                                                return batch_disabled;
-                                            }
-                                            Err(err) => {
-                                                if Instant::now()
-                                                    .duration_since(last_pipeline_error_log)
-                                                    >= Duration::from_secs(5)
-                                                {
-                                                    eprintln!(
-                                                        "Spatial pipeline batch inference error: {}",
-                                                        err
-                                                    );
-                                                    last_pipeline_error_log = Instant::now();
-                                                }
-                                                pipeline_beam_batch_enabled = false;
-                                                batch_disabled = true;
-                                            }
-                                        }
-                                    }
-                                }
-
-                                for (beam_idx, spec) in spec_batch
-                                    .chunks_exact(spectrogram_len)
-                                    .take(batch_size)
-                                    .enumerate()
-                                {
-                                    if pipeline_need_embeddings {
-                                        match pipeline_model.predict_with_embeddings(spec) {
-                                            Ok(pred) => {
-                                                out.push(SpatialBeamPrediction {
-                                                    steer_deg: steer_degs
-                                                        .get(beam_idx)
-                                                        .copied()
-                                                        .flatten(),
-                                                    scores: pred.scores.to_vec(),
-                                                    embeddings: pred.embeddings.map(|emb| emb.to_vec()),
-                                                });
-                                            }
-                                            Err(err) => {
-                                                if Instant::now()
-                                                    .duration_since(last_pipeline_error_log)
-                                                    >= Duration::from_secs(5)
-                                                {
-                                                    eprintln!(
-                                                        "Spatial pipeline inference error: {}",
-                                                        err
-                                                    );
-                                                    last_pipeline_error_log = Instant::now();
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        match pipeline_model.predict(spec) {
-                                            Ok(scores) => {
-                                                out.push(SpatialBeamPrediction {
-                                                    steer_deg: steer_degs
-                                                        .get(beam_idx)
-                                                        .copied()
-                                                        .flatten(),
-                                                    scores: scores.to_vec(),
-                                                    embeddings: None,
-                                                });
-                                            }
-                                            Err(err) => {
-                                                if Instant::now()
-                                                    .duration_since(last_pipeline_error_log)
-                                                    >= Duration::from_secs(5)
-                                                {
-                                                    eprintln!(
-                                                        "Spatial pipeline inference error: {}",
-                                                        err
-                                                    );
-                                                    last_pipeline_error_log = Instant::now();
-                                                }
-                                            }
-                                        }
-                                    }
-                                    yamnet_rust::maybe_simulate_delay(pipeline_inference_delay);
-                                }
-                                batch_disabled
-                            },
-                        );
-                        println!(
-                            "Pipeline mode: enabled (queue depth {}, backend=onnx, spatial path)",
-                            queue_depth
-                        );
-                        spatial_pipeline = Some(pipeline);
-                    } else {
-                        let pipeline = Pipeline::new_with_capacity(
-                            queue_depth,
-                            queue_depth,
-                            queue_depth,
-                            move |spec: &[f32],
-                                  scores_out: &mut Vec<f32>,
-                                  emb_out: &mut Vec<f32>| {
-                                scores_out.clear();
-                                emb_out.clear();
-                                let mut has_embeddings = false;
-                                if pipeline_need_embeddings {
-                                    match pipeline_model.predict_with_embeddings(spec) {
-                                        Ok(pred) => {
-                                            scores_out.extend_from_slice(pred.scores);
-                                            if let Some(emb) = pred.embeddings {
-                                                emb_out.extend_from_slice(emb);
-                                                has_embeddings = true;
-                                            }
-                                        }
-                                        Err(err) => {
-                                            if Instant::now()
-                                                .duration_since(last_pipeline_error_log)
-                                                >= Duration::from_secs(5)
-                                            {
-                                                eprintln!("Pipeline inference error: {}", err);
-                                                last_pipeline_error_log = Instant::now();
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    match pipeline_model.predict(spec) {
-                                        Ok(scores) => {
-                                            scores_out.extend_from_slice(scores);
-                                        }
-                                        Err(err) => {
-                                            if Instant::now()
-                                                .duration_since(last_pipeline_error_log)
-                                                >= Duration::from_secs(5)
-                                            {
-                                                eprintln!("Pipeline inference error: {}", err);
-                                                last_pipeline_error_log = Instant::now();
-                                            }
-                                        }
-                                    }
-                                }
-                                yamnet_rust::maybe_simulate_delay(pipeline_inference_delay);
-                                has_embeddings
-                            },
-                        );
-                        println!(
-                            "Pipeline mode: enabled (queue depth {}, backend=onnx, mono path)",
-                            queue_depth
-                        );
-                        mono_pipeline = Some(pipeline);
-                    }
-                }
-                Err(err) => {
-                    eprintln!(
-                        "⚠ Failed to initialize pipeline ONNX model; keeping synchronous mode: {}",
-                        err
-                    );
-                }
-            }
-        }
-    }
+    let pipeline_setup = initialize_inference_pipelines(
+        &args,
+        &model,
+        ort_threads,
+        spatial_enabled,
+        need_embeddings,
+        simulate_inference_delay,
+    );
+    let mut beam_batch_enabled = pipeline_setup.beam_batch_enabled;
+    let mono_pipeline = pipeline_setup.mono_pipeline;
+    let spatial_pipeline = pipeline_setup.spatial_pipeline;
     let adaptive_idle_enabled = !spatial_enabled
         && matches!(&model, ModelRuntime::Onnx(_))
         && adaptive_idle_config.hop_multiplier > 1;
