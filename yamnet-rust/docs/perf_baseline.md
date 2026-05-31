@@ -15,7 +15,7 @@ Offline synthetic speed pass (single scenario):
 - Use `--simulate-fft-delay-ms` and `--simulate-inference-delay-ms` to emulate weaker hardware.
 - The JSON summary captures the run metadata, timing percentiles, and miss counters without parsing terminal output.
 - `tools/benchmark_modes.sh` can turn those JSON summaries into a gate when `PERF_BASELINE_DIR` is set.
-- `tools/benchmark_modes.sh --perf-baseline-mode required --perf-baseline-dir <dir>` or `--perf-baseline-pack <tar.gz>` is the noninteractive gate form; missing baselines fail before a summary-only compare can pass by accident.
+- `tools/benchmark_modes.sh --speed-pass-only --perf-baseline-mode required --perf-baseline-dir <dir>` or `--perf-baseline-pack <tar.gz>` is the noninteractive no-mic gate form; missing baselines fail before a summary-only compare can pass by accident.
 - `tools/benchmark_modes.sh` skips RKNN by default; pass `--include-rknn` or `RUN_RKNN=1` only when intentionally running a backend comparison.
 - `speed_pass_compare` emits both a JSON report and a human-readable summary.
 
@@ -37,6 +37,30 @@ Current recommendation:
 - Treat the current `0.48 s` hop budget as comfortable on host hardware; the delay-and-sum inner loop has a host-safe fast path now, but target impact still needs Orange Pi measurement.
 - Use the launcher env knobs for target trials instead of editing the service: `YAMNET_PIPELINE=on`, `YAMNET_ORT_THREADS=1|2|4`, `YAMNET_BEAM_BATCH=on|off`, `YAMNET_DOA_BAND_VOTING=off`, and `YAMNET_DOA_BAND_COUNT=1`.
 - When invoking `spatial_path_bench` from the repo root with `--manifest-path`, pass `--model yamnet_with_embeddings.onnx` explicitly so the model path resolves correctly.
+
+## 2026-05-31 Pinned Local Gate Baseline (MacBook Air M4)
+
+Checked-in baseline directory:
+- `yamnet-rust/perf_baselines/macbook-air-m4-20260531/speed_pass/`
+
+Gate command from `yamnet-rust/`:
+```bash
+LOG_DIR=/tmp/yamnet_perf_gate_check \
+SPEED_PASS_SECONDS=5 \
+SPEED_PASS_WARMUP_FRAMES=2 \
+SPEED_PASS_BATCH_SIZE=3 \
+HOP_SEC=0.48 \
+tools/benchmark_modes.sh \
+  --speed-pass-only \
+  --perf-baseline-mode required \
+  --perf-baseline-dir perf_baselines/macbook-air-m4-20260531/speed_pass
+```
+
+Validation on 2026-05-31:
+- Required baseline mode enabled against the checked-in baseline directory.
+- Live modes were skipped with `RUN_LIVE_MODES=0` via `--speed-pass-only`.
+- `speed_pass_compare --fail-on-regression` reported `speed_pass regression gate OK`.
+- Missing baseline directory check failed fast before running speed-pass work.
 
 ## Baseline Capture Template
 

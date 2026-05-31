@@ -26,6 +26,7 @@ set -euo pipefail
 #   PERF_BASELINE_PACK_SUBDIR=speed_pass
 #   PERF_BASELINE_MODE=auto   # auto|required|off
 #   RUN_SPEED_PASS=1
+#   RUN_LIVE_MODES=1           # set to 0 for offline speed_pass-only gates
 #   RUN_RKNN=0                # set to 1 to include optional RKNN mode
 
 MODEL_ONNX="${MODEL_ONNX:-../yamnet_with_embeddings.onnx}"
@@ -40,6 +41,7 @@ HOP_SEC="${HOP_SEC:-0.48}"
 RUN_SEC="${RUN_SEC:-30}"
 LOG_DIR="${LOG_DIR:-/tmp/yamnet_mode_bench}"
 RUN_SPEED_PASS="${RUN_SPEED_PASS:-1}"
+RUN_LIVE_MODES="${RUN_LIVE_MODES:-1}"
 SPEED_PASS_SECONDS="${SPEED_PASS_SECONDS:-20}"
 SPEED_PASS_BATCH_SIZE="${SPEED_PASS_BATCH_SIZE:-1}"
 SPEED_PASS_WARMUP_FRAMES="${SPEED_PASS_WARMUP_FRAMES:-12}"
@@ -80,6 +82,8 @@ Options:
   --perf-baseline-pack-subdir P  Optional subdir inside baseline pack
                                  (default: ${PERF_BASELINE_PACK_SUBDIR:-<unset>})
   --include-rknn                 Include optional RKNN live mode
+  --speed-pass-only              Run only the offline speed_pass regression gate
+  --skip-live-modes              Skip live yamnet-rust mode trials
   --skip-speed-pass              Skip speed_pass summary and regression compare
   -h, --help                     Show this help
 EOF
@@ -105,6 +109,15 @@ while [[ $# -gt 0 ]]; do
       ;;
     --include-rknn)
       RUN_RKNN=1
+      shift
+      ;;
+    --speed-pass-only)
+      RUN_LIVE_MODES=0
+      RUN_SPEED_PASS=1
+      shift
+      ;;
+    --skip-live-modes)
+      RUN_LIVE_MODES=0
       shift
       ;;
     --skip-speed-pass)
@@ -208,13 +221,6 @@ if [[ "$RUN_SPEED_PASS" != "0" ]]; then
   fi
 fi
 
-BIN="./target/release/yamnet-rust"
-if [[ "$RUN_RKNN" == "1" ]]; then
-  cargo build --release --features rknn
-elif [[ ! -x "$BIN" ]]; then
-  cargo build --release
-fi
-
 mkdir -p "$LOG_DIR"
 mkdir -p "$SPEED_PASS_LOG_DIR"
 rm -f "$SPEED_PASS_LOG_DIR"/*.json
@@ -255,42 +261,53 @@ run_mode() {
   echo
 }
 
-run_mode "onnx_baseline_spatial" \
-  --backend onnx \
-  --model "$MODEL_ONNX" \
-  --spatial-channels "$SPATIAL_CHANNELS" \
-  --num-beams "$NUM_BEAMS" \
-  --mic-preset "$MIC_PRESET" \
-  --beam-batch off
+if [[ "$RUN_LIVE_MODES" != "0" ]]; then
+  BIN="./target/release/yamnet-rust"
+  if [[ "$RUN_RKNN" == "1" ]]; then
+    cargo build --release --features rknn
+  elif [[ ! -x "$BIN" ]]; then
+    cargo build --release
+  fi
 
-run_mode "onnx_batched_spatial" \
-  --backend onnx \
-  --model "$MODEL_ONNX" \
-  --spatial-channels "$SPATIAL_CHANNELS" \
-  --num-beams "$NUM_BEAMS" \
-  --mic-preset "$MIC_PRESET" \
-  --beam-batch on
-
-run_mode "onnx_mono_pipeline" \
-  --backend onnx \
-  --model "$MODEL_ONNX" \
-  --spatial-channels 1 \
-  --num-beams 1 \
-  --beam-batch off \
-  --pipeline
-
-if [[ "$RUN_RKNN" == "1" && -f "$MODEL_RKNN" ]]; then
-  run_mode "rknn_spatial" \
-    --backend rknn \
-    --rknn-model "$MODEL_RKNN" \
+  run_mode "onnx_baseline_spatial" \
+    --backend onnx \
+    --model "$MODEL_ONNX" \
     --spatial-channels "$SPATIAL_CHANNELS" \
     --num-beams "$NUM_BEAMS" \
     --mic-preset "$MIC_PRESET" \
     --beam-batch off
-elif [[ "$RUN_RKNN" == "1" ]]; then
-  echo "[rknn_spatial] skipped (model not found at $MODEL_RKNN)"
+
+  run_mode "onnx_batched_spatial" \
+    --backend onnx \
+    --model "$MODEL_ONNX" \
+    --spatial-channels "$SPATIAL_CHANNELS" \
+    --num-beams "$NUM_BEAMS" \
+    --mic-preset "$MIC_PRESET" \
+    --beam-batch on
+
+  run_mode "onnx_mono_pipeline" \
+    --backend onnx \
+    --model "$MODEL_ONNX" \
+    --spatial-channels 1 \
+    --num-beams 1 \
+    --beam-batch off \
+    --pipeline
+
+  if [[ "$RUN_RKNN" == "1" && -f "$MODEL_RKNN" ]]; then
+    run_mode "rknn_spatial" \
+      --backend rknn \
+      --rknn-model "$MODEL_RKNN" \
+      --spatial-channels "$SPATIAL_CHANNELS" \
+      --num-beams "$NUM_BEAMS" \
+      --mic-preset "$MIC_PRESET" \
+      --beam-batch off
+  elif [[ "$RUN_RKNN" == "1" ]]; then
+    echo "[rknn_spatial] skipped (model not found at $MODEL_RKNN)"
+  else
+    echo "[rknn_spatial] skipped (disabled; pass --include-rknn or RUN_RKNN=1 to compare RKNN)"
+  fi
 else
-  echo "[rknn_spatial] skipped (disabled; pass --include-rknn or RUN_RKNN=1 to compare RKNN)"
+  echo "[live_modes] skipped (RUN_LIVE_MODES=0)"
 fi
 
 if [[ "$RUN_SPEED_PASS" != "0" ]]; then

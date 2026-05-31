@@ -471,7 +471,7 @@ perf report
 Helper scripts:
 - `yamnet-rust/tools/profile_orangepi.sh`: wraps ONNX run with `--profile` and optional `perf stat`/`perf record`.
 - `yamnet-rust/tools/compare_backends.sh`: runs ONNX vs RKNN and prints stage timing summaries (requires RKNN build/runtime on-device).
-- `yamnet-rust/tools/benchmark_modes.sh`: runs baseline/batched/pipeline mode matrix, can emit `speed_pass` JSON artifacts, and can gate against a baseline dir when `PERF_BASELINE_DIR` is set.
+- `yamnet-rust/tools/benchmark_modes.sh`: runs baseline/batched/pipeline mode matrix, can emit `speed_pass` JSON artifacts, and can gate against a baseline dir when `PERF_BASELINE_DIR` is set. For a no-mic local regression gate, run it from `yamnet-rust/` with `--speed-pass-only --perf-baseline-mode required --perf-baseline-dir perf_baselines/macbook-air-m4-20260531/speed_pass`.
 - `yamnet-rust/src/bin/speed_pass_compare.rs`: compares `speed_pass --summary-json` artifacts and emits JSON/text reports suitable for regression gating.
 - `yamnet-rust/tools/doa_fixed_source_check.sh`: runs `uma16` vs `uma16-mirrored` fixed-source captures and recommends a preset/offset from the DoA CSV logs.
 - `yamnet-rust/tools/replay_score_sweep.sh`: sweeps a compact DoA tuning matrix over a replay capture and writes per-run score JSON plus summaries.

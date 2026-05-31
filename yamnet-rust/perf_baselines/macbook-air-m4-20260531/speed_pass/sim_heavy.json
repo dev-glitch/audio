@@ -1,0 +1,41 @@
+{
+  "model": "../yamnet_with_embeddings.onnx",
+  "seconds": 5.0,
+  "hop_sec": 0.48,
+  "batch_size": 3,
+  "ort_threads": 4,
+  "warmup_frames": 2,
+  "simulate_fft_delay_ms": 3.0,
+  "simulate_inference_delay_ms": 12.0,
+  "measured_frames": 11,
+  "total_frames": 13,
+  "scheduled_total_sec": 6.24,
+  "elapsed_wall_sec": 6.2429996,
+  "deadline_misses": 0,
+  "deadline_miss_pct": 0.0,
+  "max_lateness_ms": 0.0,
+  "budget_ms": 480.0,
+  "timings": {
+    "fft": {
+      "mean_ms": 4.620155,
+      "p50_ms": 4.747625,
+      "p95_ms": 4.873833,
+      "p99_ms": 4.873833,
+      "max_ms": 4.873833
+    },
+    "inference": {
+      "mean_ms": 24.891815,
+      "p50_ms": 25.356583,
+      "p95_ms": 26.945292,
+      "p99_ms": 26.945292,
+      "max_ms": 26.945292
+    },
+    "stage": {
+      "mean_ms": 29.511974,
+      "p50_ms": 29.666832,
+      "p95_ms": 31.708792,
+      "p99_ms": 31.708792,
+      "max_ms": 31.708792
+    }
+  }
+}
