@@ -36,7 +36,8 @@ use crate::logging::{
     MultiSourceLogWriter, RecognitionFrameReason, RecognitionFrameStatus, RecognitionLogWriter,
 };
 use crate::runtime::{
-    build_model_runtime, initialize_inference_pipelines, InferenceRuntimeState, ModelRuntime,
+    build_model_runtime, initialize_inference_pipelines, print_startup_summary,
+    InferenceRuntimeState, ModelRuntime, StartupSummary,
 };
 use crate::scoring::DoaReplayScorer;
 use clap::Parser;
@@ -721,45 +722,44 @@ Use a model with embeddings such as yamnet_with_embeddings.onnx."
         }
     }
 
-    println!(
-        "Startup summary: backend={} profile={:?} device='{}' capture={}ch@{}Hz spatial(requested/resolved)={}/{} strict_startup={} input_gain={:.2} queue_cap={} pool_cap={} fallback_threshold={} beam_fusion={:?} beam_batch={:?} pipeline={} detection_profile={} audio_profile={} hop_sec={:.2} smooth_window={} idle_hop_multiplier={} custom_head_threshold_source={:?} custom_head_calibration={:?} doa_sector={} doa_room_profile={} doa_lag_mode={} doa_beam_scan={} doa_min_rms={:.4} doa_min_confidence={:.2e} doa_hold_frames={} doa_min_pairs={} sim_fft_delay_ms={:.2} sim_inference_delay_ms={:.2}",
-        model.backend_name(),
-        runtime_profile,
-        device_name,
-        channels,
+    print_startup_summary(&StartupSummary {
+        backend: model.backend_name().to_string(),
+        runtime_profile: format!("{runtime_profile:?}"),
+        device_name: device_name.clone(),
+        capture_channels: usize::from(channels),
         device_rate,
-        args.spatial_channels,
-        spatial_channels,
+        spatial_requested: args.spatial_channels,
+        spatial_resolved: spatial_channels,
         strict_startup,
         input_gain,
-        capture_queue_capacity,
-        capture_pool_capacity,
-        args.backend_fallback_threshold,
-        args.beam_fusion,
-        args.beam_batch,
-        args.pipeline,
-        args.detection_profile.cli_name(),
-        args.audio_profile.cli_name(),
+        queue_capacity: capture_queue_capacity,
+        pool_capacity: capture_pool_capacity,
+        backend_fallback_threshold: args.backend_fallback_threshold,
+        beam_fusion: format!("{:?}", args.beam_fusion),
+        beam_batch: format!("{:?}", args.beam_batch),
+        pipeline: args.pipeline,
+        detection_profile: args.detection_profile.cli_name(),
+        audio_profile: args.audio_profile.cli_name(),
         hop_sec,
-        detection_tuning.smooth_window,
-        adaptive_idle_config.hop_multiplier,
-        args.custom_head_threshold_source,
-        args.custom_head_calibration,
-        resolved_doa_sector.cli_name(),
-        args.doa_room_profile.cli_name(),
-        resolved_doa_lag_mode.cli_name(),
-        if spatial_doa_config.beam_scan_enabled {
+        smooth_window: detection_tuning.smooth_window,
+        idle_hop_multiplier: adaptive_idle_config.hop_multiplier,
+        custom_head_threshold_source: format!("{:?}", args.custom_head_threshold_source),
+        custom_head_calibration: format!("{:?}", args.custom_head_calibration),
+        doa_sector: resolved_doa_sector.cli_name(),
+        doa_room_profile: args.doa_room_profile.cli_name(),
+        doa_lag_mode: resolved_doa_lag_mode.cli_name(),
+        doa_beam_scan: if spatial_doa_config.beam_scan_enabled {
             "on"
         } else {
             "off"
         },
         doa_min_rms,
-        args.doa_min_confidence,
-        args.doa_hold_frames,
-        doa_min_valid_pairs,
-        args.simulate_fft_delay_ms,
-        args.simulate_inference_delay_ms,
-    );
+        doa_min_confidence: args.doa_min_confidence,
+        doa_hold_frames: args.doa_hold_frames,
+        doa_min_pairs: doa_min_valid_pairs,
+        simulate_fft_delay_ms: args.simulate_fft_delay_ms,
+        simulate_inference_delay_ms: args.simulate_inference_delay_ms,
+    });
     if !startup_fallbacks.is_empty() {
         println!("Startup fallbacks: {}", startup_fallbacks.join(", "));
     }

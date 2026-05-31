@@ -90,6 +90,84 @@ pub(crate) struct PipelineRuntimeSetup {
     pub(crate) beam_batch_enabled: bool,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StartupSummary {
+    pub(crate) backend: String,
+    pub(crate) runtime_profile: String,
+    pub(crate) device_name: String,
+    pub(crate) capture_channels: usize,
+    pub(crate) device_rate: u32,
+    pub(crate) spatial_requested: usize,
+    pub(crate) spatial_resolved: usize,
+    pub(crate) strict_startup: bool,
+    pub(crate) input_gain: f32,
+    pub(crate) queue_capacity: usize,
+    pub(crate) pool_capacity: usize,
+    pub(crate) backend_fallback_threshold: u32,
+    pub(crate) beam_fusion: String,
+    pub(crate) beam_batch: String,
+    pub(crate) pipeline: bool,
+    pub(crate) detection_profile: &'static str,
+    pub(crate) audio_profile: &'static str,
+    pub(crate) hop_sec: f32,
+    pub(crate) smooth_window: usize,
+    pub(crate) idle_hop_multiplier: usize,
+    pub(crate) custom_head_threshold_source: String,
+    pub(crate) custom_head_calibration: String,
+    pub(crate) doa_sector: &'static str,
+    pub(crate) doa_room_profile: &'static str,
+    pub(crate) doa_lag_mode: &'static str,
+    pub(crate) doa_beam_scan: &'static str,
+    pub(crate) doa_min_rms: f32,
+    pub(crate) doa_min_confidence: f32,
+    pub(crate) doa_hold_frames: usize,
+    pub(crate) doa_min_pairs: usize,
+    pub(crate) simulate_fft_delay_ms: f32,
+    pub(crate) simulate_inference_delay_ms: f32,
+}
+
+pub(crate) fn format_startup_summary(summary: &StartupSummary) -> String {
+    format!(
+        "Startup summary: backend={} profile={} device='{}' capture={}ch@{}Hz spatial(requested/resolved)={}/{} strict_startup={} input_gain={:.2} queue_cap={} pool_cap={} fallback_threshold={} beam_fusion={} beam_batch={} pipeline={} detection_profile={} audio_profile={} hop_sec={:.2} smooth_window={} idle_hop_multiplier={} custom_head_threshold_source={} custom_head_calibration={} doa_sector={} doa_room_profile={} doa_lag_mode={} doa_beam_scan={} doa_min_rms={:.4} doa_min_confidence={:.2e} doa_hold_frames={} doa_min_pairs={} sim_fft_delay_ms={:.2} sim_inference_delay_ms={:.2}",
+        summary.backend,
+        summary.runtime_profile,
+        summary.device_name,
+        summary.capture_channels,
+        summary.device_rate,
+        summary.spatial_requested,
+        summary.spatial_resolved,
+        summary.strict_startup,
+        summary.input_gain,
+        summary.queue_capacity,
+        summary.pool_capacity,
+        summary.backend_fallback_threshold,
+        summary.beam_fusion,
+        summary.beam_batch,
+        summary.pipeline,
+        summary.detection_profile,
+        summary.audio_profile,
+        summary.hop_sec,
+        summary.smooth_window,
+        summary.idle_hop_multiplier,
+        summary.custom_head_threshold_source,
+        summary.custom_head_calibration,
+        summary.doa_sector,
+        summary.doa_room_profile,
+        summary.doa_lag_mode,
+        summary.doa_beam_scan,
+        summary.doa_min_rms,
+        summary.doa_min_confidence,
+        summary.doa_hold_frames,
+        summary.doa_min_pairs,
+        summary.simulate_fft_delay_ms,
+        summary.simulate_inference_delay_ms,
+    )
+}
+
+pub(crate) fn print_startup_summary(summary: &StartupSummary) {
+    println!("{}", format_startup_summary(summary));
+}
+
 pub(crate) fn initialize_inference_pipelines(
     args: &Args,
     model: &ModelRuntime,
@@ -543,8 +621,53 @@ impl InferenceRuntimeState {
 mod tests {
     #[cfg(feature = "rknn")]
     use super::InferenceRuntimeState;
+    use super::{format_startup_summary, StartupSummary};
     #[cfg(feature = "rknn")]
     use std::time::Instant;
+
+    #[test]
+    fn startup_summary_format_includes_runtime_and_doa_defaults() {
+        let line = format_startup_summary(&StartupSummary {
+            backend: "onnx".to_string(),
+            runtime_profile: "M4".to_string(),
+            device_name: "test-device".to_string(),
+            capture_channels: 16,
+            device_rate: 48_000,
+            spatial_requested: 16,
+            spatial_resolved: 16,
+            strict_startup: true,
+            input_gain: 1.25,
+            queue_capacity: 8,
+            pool_capacity: 4,
+            backend_fallback_threshold: 3,
+            beam_fusion: "Best".to_string(),
+            beam_batch: "On".to_string(),
+            pipeline: true,
+            detection_profile: "balanced",
+            audio_profile: "default",
+            hop_sec: 0.48,
+            smooth_window: 5,
+            idle_hop_multiplier: 1,
+            custom_head_threshold_source: "Artifact".to_string(),
+            custom_head_calibration: "Artifact".to_string(),
+            doa_sector: "full",
+            doa_room_profile: "small",
+            doa_lag_mode: "gcc-phat",
+            doa_beam_scan: "on",
+            doa_min_rms: 0.001,
+            doa_min_confidence: 1.0e-4,
+            doa_hold_frames: 4,
+            doa_min_pairs: 6,
+            simulate_fft_delay_ms: 0.0,
+            simulate_inference_delay_ms: 0.0,
+        });
+
+        assert!(line.starts_with("Startup summary: backend=onnx profile=M4"));
+        assert!(line.contains("device='test-device' capture=16ch@48000Hz"));
+        assert!(line.contains("beam_batch=On pipeline=true"));
+        assert!(line.contains("doa_room_profile=small doa_lag_mode=gcc-phat"));
+        assert!(line.contains("doa_beam_scan=on"));
+    }
 
     #[cfg(feature = "rknn")]
     #[test]
