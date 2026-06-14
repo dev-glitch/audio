@@ -270,7 +270,7 @@ impl RKNNRuntime {
         if byte_len == 0 {
             anyhow::bail!("RKNN output buffer has zero bytes");
         }
-        if byte_len % std::mem::size_of::<f32>() != 0 {
+        if !byte_len.is_multiple_of(std::mem::size_of::<f32>()) {
             anyhow::bail!("RKNN output byte size {} is not aligned to f32", byte_len);
         }
         let score_len = byte_len / std::mem::size_of::<f32>();

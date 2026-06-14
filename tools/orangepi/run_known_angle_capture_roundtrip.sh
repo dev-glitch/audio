@@ -695,6 +695,7 @@ if [[ "${local_score_enabled}" == "on" ]]; then
     --model "${local_model}"
     --class-map "${local_class_map}"
     --spatial-channel-map "${spatial_map_csv}"
+    --orangepi-defaults
   )
   for extra_arg in "${score_extra_args[@]}"; do
     score_cmd+=(--extra-args "${extra_arg}")
@@ -722,7 +723,7 @@ echo "Local report:   ${local_report_dir}"
 echo
 if [[ "${pull_enabled}" == "on" ]]; then
   echo "Manual local scoring command:"
-  echo "  bash yamnet-rust/tools/score_capture_dir.sh --captures ${local_captures_dir} --out-dir ${local_scores_dir} --model ${local_model} --class-map ${local_class_map} --spatial-channel-map ${spatial_map_csv}"
+  echo "  bash yamnet-rust/tools/score_capture_dir.sh --captures ${local_captures_dir} --out-dir ${local_scores_dir} --model ${local_model} --class-map ${local_class_map} --spatial-channel-map ${spatial_map_csv} --orangepi-defaults"
   echo "Manual aggregate diagnostics:"
   echo "  bash yamnet-rust/tools/replay_score_report.sh --scores ${local_scores_dir} --out-dir ${local_report_dir}"
   echo "Manual runtime-log report:"

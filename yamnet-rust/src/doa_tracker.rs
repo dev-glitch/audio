@@ -73,6 +73,7 @@ pub(crate) enum DoaDecisionReason {
     Accepted,
     AcceptedStrongJump,
     AcceptedOnsetJump,
+    AcceptedConfirmedJump,
     #[default]
     NoEstimate,
     LowRms,
@@ -88,6 +89,7 @@ impl DoaDecisionReason {
             DoaDecisionReason::Accepted => "accepted",
             DoaDecisionReason::AcceptedStrongJump => "accepted_strong_jump",
             DoaDecisionReason::AcceptedOnsetJump => "accepted_onset_jump",
+            DoaDecisionReason::AcceptedConfirmedJump => "accepted_confirmed_jump",
             DoaDecisionReason::NoEstimate => "no_estimate",
             DoaDecisionReason::LowRms => "low_rms",
             DoaDecisionReason::LowConfidence => "low_confidence",
@@ -103,6 +105,7 @@ enum DoaJumpAction {
     AcceptNormal,
     AcceptStrongJump,
     AcceptOnsetJump,
+    AcceptConfirmedJump,
     Delay,
 }
 
@@ -282,6 +285,9 @@ impl DoaTracker {
                 DoaJumpAction::AcceptOnsetJump => {
                     decision.reason = DoaDecisionReason::AcceptedOnsetJump;
                 }
+                DoaJumpAction::AcceptConfirmedJump => {
+                    decision.reason = DoaDecisionReason::AcceptedConfirmedJump;
+                }
             }
 
             self.clear_pending_jump();
@@ -291,7 +297,9 @@ impl DoaTracker {
             // to converge — the primary cause of the -66° sticking bug.
             let is_jump = matches!(
                 decision.reason,
-                DoaDecisionReason::AcceptedStrongJump | DoaDecisionReason::AcceptedOnsetJump
+                DoaDecisionReason::AcceptedStrongJump
+                    | DoaDecisionReason::AcceptedOnsetJump
+                    | DoaDecisionReason::AcceptedConfirmedJump
             );
             let smoothed = if is_jump {
                 self.smoother.reset_to_deg(raw);
@@ -357,7 +365,7 @@ impl DoaTracker {
         if self.pending_jump_streak < self.config.jump_confirm_frames {
             DoaJumpAction::Delay
         } else {
-            DoaJumpAction::AcceptNormal
+            DoaJumpAction::AcceptConfirmedJump
         }
     }
 
@@ -620,7 +628,10 @@ mod tests {
         assert_eq!(confirmed_jump.output_deg, Some(148.0));
         assert_eq!(confirmed_jump.provisional_output_deg, None);
         assert_eq!(confirmed_jump.status, DoaDecisionStatus::Accepted);
-        assert_eq!(confirmed_jump.reason, DoaDecisionReason::Accepted);
+        assert_eq!(
+            confirmed_jump.reason,
+            DoaDecisionReason::AcceptedConfirmedJump
+        );
     }
 
     #[test]
@@ -745,6 +756,57 @@ mod tests {
             (output_b - 45.0).abs() < 2.0,
             "jump output should snap to ~45 with smoother reset, got {}",
             output_b
+        );
+    }
+
+    #[test]
+    fn doa_smoother_resets_on_confirmed_large_jump() {
+        let mut tracker = DoaTracker::with_config(
+            0.92,
+            3,
+            DoaTrackerConfig {
+                jump_guard_deg: 75.0,
+                jump_confirm_frames: 2,
+                onset_rms_ratio: 2.5,
+                onset_quiet_floor: 0.005,
+            },
+        );
+        let accepted = tracker.update(
+            Some(estimate(-60.0, -60.0, None, 0.8, 0.0, 0.1, 0.4, 8)),
+            0.10,
+            0.01,
+            0.15,
+            4,
+            0.0,
+        );
+        assert_eq!(accepted.status, DoaDecisionStatus::Accepted);
+
+        let pending = tracker.update(
+            Some(estimate(45.0, 45.0, None, 0.28, 0.0, 0.1, 0.5, 8)),
+            0.10,
+            0.01,
+            0.15,
+            4,
+            0.0,
+        );
+        assert_eq!(pending.status, DoaDecisionStatus::Held);
+        assert_eq!(pending.reason, DoaDecisionReason::JumpGuardPending);
+
+        let confirmed = tracker.update(
+            Some(estimate(46.0, 46.0, None, 0.28, 0.0, 0.1, 0.5, 8)),
+            0.10,
+            0.01,
+            0.15,
+            4,
+            0.0,
+        );
+        assert_eq!(confirmed.status, DoaDecisionStatus::Accepted);
+        assert_eq!(confirmed.reason, DoaDecisionReason::AcceptedConfirmedJump);
+        let output = confirmed.output_deg.unwrap();
+        assert!(
+            (output - 46.0).abs() < 2.0,
+            "confirmed jump output should snap to ~46 with smoother reset, got {}",
+            output
         );
     }
 

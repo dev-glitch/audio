@@ -23,6 +23,7 @@ Optional:
   --pattern GLOB              Filename glob to select manifests (default: *_manifest.json)
   --report-threshold-arg TOK  Extra runtime_log_report arg token appended to every report run (repeat once per token)
   --extra-args TOKEN          Extra runtime arg token appended to every run (repeat once per token)
+  --orangepi-defaults         Replay with deployed Orange Pi DoA defaults unless explicit --extra-args override them
   --skip-runtime-log-report   Skip per-run runtime_log_report generation
   --skip-build                Reuse the existing release binaries instead of rebuilding
   --help                      Show this message
@@ -48,6 +49,7 @@ extra_args=()
 report_threshold_args=()
 build_enabled="on"
 runtime_log_report_enabled="on"
+orangepi_defaults_enabled="off"
 
 while (($# > 0)); do
   case "$1" in
@@ -86,6 +88,10 @@ while (($# > 0)); do
     --extra-args)
       extra_args+=("${2:-}")
       shift 2
+      ;;
+    --orangepi-defaults)
+      orangepi_defaults_enabled="on"
+      shift
       ;;
     --skip-runtime-log-report)
       runtime_log_report_enabled="off"
@@ -150,6 +156,7 @@ python_args=(
   "${runtime_bin}"
   "${report_bin}"
   "${runtime_log_report_enabled}"
+  "${orangepi_defaults_enabled}"
   "--extra-args-count" "${#extra_args[@]}"
 )
 if ((${#extra_args[@]} > 0)); then
@@ -178,8 +185,9 @@ pattern = sys.argv[7]
 runtime_bin = sys.argv[8]
 report_bin = sys.argv[9]
 runtime_log_report_enabled = sys.argv[10] == "on"
+orangepi_defaults_enabled = sys.argv[11] == "on"
 
-idx = 11
+idx = 12
 if sys.argv[idx] != "--extra-args-count":
     raise SystemExit("expected --extra-args-count marker")
 extra_count = int(sys.argv[idx + 1])
@@ -224,6 +232,37 @@ def safe_float(value):
     if not math.isfinite(result):
         return None
     return result
+
+
+ORANGEPI_REPLAY_DEFAULTS = [
+    ("--mic-preset", "uma16-mirrored"),
+    ("--min-rms", "0.0001"),
+    ("--startup-silence-sec", "0"),
+    ("--startup-silence-rms", "0.0015"),
+    ("--doa-output-frame", "uma16-board"),
+    ("--doa-min-rms", "0.0002"),
+    ("--doa-min-confidence", "0.00002"),
+    ("--doa-smooth-alpha", "0.70"),
+    ("--doa-hold-frames", "2"),
+    ("--doa-sector", "full"),
+    ("--doa-room-profile", "small"),
+    ("--doa-lag-mode", "gcc-phat"),
+    ("--doa-band-voting", "on"),
+    ("--doa-band-count", "3"),
+    ("--doa-beam-scan", "on"),
+    ("--doa-beam-scan-step-deg", "5"),
+]
+
+
+def has_flag(args, flag):
+    return any(arg == flag or arg.startswith(flag + "=") for arg in args)
+
+
+def append_default_args(runtime_cmd, defaults, explicit_args):
+    for flag, value in defaults:
+        if has_flag(runtime_cmd, flag) or has_flag(explicit_args, flag):
+            continue
+        runtime_cmd.extend([flag, value])
 
 
 def read_known_angle(path):
@@ -349,6 +388,8 @@ for manifest in manifests:
     ]
     if spatial_channel_map:
         runtime_cmd.extend(["--spatial-channel-map", spatial_channel_map])
+    if orangepi_defaults_enabled:
+        append_default_args(runtime_cmd, ORANGEPI_REPLAY_DEFAULTS, extra_args)
     runtime_cmd.extend(extra_args)
 
     with runtime_log.open("w", encoding="utf-8") as handle:

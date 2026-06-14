@@ -194,6 +194,7 @@ def main() -> int:
             str(args.model),
             "--class-map",
             str(args.class_map),
+            "--orangepi-defaults",
         ]
         if args.spatial_channel_map.strip():
             cmd += ["--spatial-channel-map", args.spatial_channel_map.strip()]

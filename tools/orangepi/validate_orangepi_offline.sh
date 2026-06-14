@@ -256,6 +256,7 @@ if [[ "${run_replay}" -eq 1 ]]; then
     --captures "${CAPTURES_DIR}" \
     --out-dir "${replay_dir}" \
     --spatial-channel-map "${SPATIAL_CHANNEL_MAP}" \
+    --orangepi-defaults \
     "${report_threshold_args[@]}"
   cargo run --manifest-path "${REPO_ROOT}/yamnet-rust/Cargo.toml" --bin runtime_log_report -- \
     --scores-dir "${replay_dir}" \

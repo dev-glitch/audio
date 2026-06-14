@@ -496,6 +496,7 @@ pub(crate) enum DoaSectorArg {
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub(crate) enum DoaLagModeArg {
+    #[value(name = "xcorr", alias("x-corr"))]
     XCorr,
     GccPhat,
 }
@@ -562,5 +563,20 @@ impl AudioProfileArg {
             AudioProfileArg::Default => "default",
             AudioProfileArg::Noisy => "noisy",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Args, DoaLagModeArg};
+    use clap::Parser;
+
+    #[test]
+    fn doa_lag_mode_accepts_documented_xcorr_spelling() {
+        let args = Args::parse_from(["yamnet-rust", "--doa-lag-mode", "xcorr"]);
+        assert!(matches!(args.doa_lag_mode, DoaLagModeArg::XCorr));
+
+        let args = Args::parse_from(["yamnet-rust", "--doa-lag-mode", "x-corr"]);
+        assert!(matches!(args.doa_lag_mode, DoaLagModeArg::XCorr));
     }
 }

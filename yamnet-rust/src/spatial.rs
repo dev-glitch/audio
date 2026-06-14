@@ -3654,8 +3654,8 @@ mod tests {
     fn delayed_channel_accumulation_matches_linear_sampler() {
         let channel = [0.0f32, 3.0, 7.0, 9.0, 12.0];
         for delay in [-2.25, -0.5, 0.0, 0.25, 1.75, 4.0, 8.5] {
-            let mut got = vec![1.0f32; 8];
-            let mut expected = vec![1.0f32; 8];
+            let mut got = [1.0f32; 8];
+            let mut expected = [1.0f32; 8];
             add_delayed_channel_to_beam(&mut got, &channel, delay);
             for (n, out) in expected.iter_mut().enumerate() {
                 *out += sample_linear(&channel, n as f32 + delay);

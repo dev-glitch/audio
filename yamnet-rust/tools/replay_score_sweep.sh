@@ -28,6 +28,7 @@ Optional:
   --sweep SPEC                   Extra sweep axis in the form flag=value1,value2 (repeatable)
   --report-threshold-arg TOKEN   Extra runtime_log_report arg token appended to every report run (repeat once per token)
   --extra-args TOKEN             Extra runtime arg token appended to every replay run (repeat once per token)
+  --orangepi-defaults            Replay with deployed Orange Pi DoA defaults unless explicit sweep/extra args override them
   --skip-build                   Reuse the existing release binaries instead of rebuilding
   --help                         Show this message
 
@@ -62,6 +63,8 @@ extra_args=()
 report_threshold_args=()
 sweep_specs=()
 build_enabled="on"
+orangepi_defaults_enabled="off"
+min_confidence_values_explicit="off"
 
 while (($# > 0)); do
   case "$1" in
@@ -103,6 +106,7 @@ while (($# > 0)); do
       ;;
     --min-confidence-values)
       min_confidence_csv="${2:-}"
+      min_confidence_values_explicit="on"
       shift 2
       ;;
     --sweep)
@@ -116,6 +120,10 @@ while (($# > 0)); do
     --extra-args)
       extra_args+=("${2:-}")
       shift 2
+      ;;
+    --orangepi-defaults)
+      orangepi_defaults_enabled="on"
+      shift
       ;;
     --skip-build)
       build_enabled="off"
@@ -231,6 +239,8 @@ python_args=(
   "${band_voting_csv}"
   "${min_confidence_csv}"
   "${project_dir}"
+  "${orangepi_defaults_enabled}"
+  "${min_confidence_values_explicit}"
   "--extra-args-count" "${#extra_args[@]}"
 )
 if ((${#extra_args[@]} > 0)); then
@@ -268,8 +278,10 @@ lag_modes_csv = sys.argv[11]
 band_voting_csv = sys.argv[12]
 min_confidence_csv = sys.argv[13]
 project_dir = pathlib.Path(sys.argv[14])
+orangepi_defaults_enabled = sys.argv[15] == "on"
+min_confidence_values_explicit = sys.argv[16] == "on"
 
-idx = 15
+idx = 17
 if sys.argv[idx] != "--extra-args-count":
     raise SystemExit("expected --extra-args-count marker")
 extra_count = int(sys.argv[idx + 1])
@@ -349,6 +361,32 @@ def safe_float(value):
     return result
 
 
+ORANGEPI_REPLAY_DEFAULTS = [
+    ("--mic-preset", "uma16-mirrored"),
+    ("--min-rms", "0.0001"),
+    ("--startup-silence-sec", "0"),
+    ("--startup-silence-rms", "0.0015"),
+    ("--doa-output-frame", "uma16-board"),
+    ("--doa-min-rms", "0.0002"),
+    ("--doa-smooth-alpha", "0.70"),
+    ("--doa-hold-frames", "2"),
+    ("--doa-sector", "full"),
+    ("--doa-beam-scan", "on"),
+    ("--doa-beam-scan-step-deg", "5"),
+]
+
+
+def has_flag(args, flag):
+    return any(arg == flag or arg.startswith(flag + "=") for arg in args)
+
+
+def append_default_args(runtime_cmd, defaults, explicit_args):
+    for flag, value in defaults:
+        if has_flag(runtime_cmd, flag) or has_flag(explicit_args, flag):
+            continue
+        runtime_cmd.extend([flag, value])
+
+
 def metric_or_default(row, key, default):
     value = row.get(key)
     if value is None:
@@ -397,6 +435,8 @@ def ranking_cost(row, mode):
 room_profiles = split_csv(room_profiles_csv)
 lag_modes = split_csv(lag_modes_csv)
 band_voting_values = split_csv(band_voting_csv)
+if orangepi_defaults_enabled and not min_confidence_values_explicit:
+    min_confidence_csv = "0.00002"
 min_confidence_values = split_csv(min_confidence_csv)
 sweeps = [parse_sweep_spec(spec) for spec in sweep_specs]
 
@@ -475,6 +515,8 @@ for run_idx, combo_values in enumerate(
         runtime_cmd.extend(["--spatial-channel-map", spatial_channel_map])
     for flag, _ in extra_axes:
         runtime_cmd.extend([f"--{flag}", combo[flag]])
+    if orangepi_defaults_enabled:
+        append_default_args(runtime_cmd, ORANGEPI_REPLAY_DEFAULTS, extra_args)
     runtime_cmd.extend(extra_args)
 
     run_meta = {
