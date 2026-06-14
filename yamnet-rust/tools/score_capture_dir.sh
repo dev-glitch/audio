@@ -234,23 +234,52 @@ def safe_float(value):
     return result
 
 
+def count_map(value):
+    if not isinstance(value, dict):
+        return {}
+    counts = {}
+    for key, count in value.items():
+        try:
+            counts[str(key)] = int(count)
+        except Exception:
+            continue
+    return counts
+
+
+def dominant_count_key(counts):
+    if not counts:
+        return ""
+    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[0][0]
+
+
+def tsv_value(value):
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, sort_keys=True)
+    return value
+
+
 ORANGEPI_REPLAY_DEFAULTS = [
-    ("--mic-preset", "uma16-mirrored"),
+    ("--mic-preset", "uma16"),
     ("--min-rms", "0.0001"),
     ("--startup-silence-sec", "0"),
     ("--startup-silence-rms", "0.0015"),
     ("--doa-output-frame", "uma16-board"),
+    ("--doa-offset-deg", "-7"),
     ("--doa-min-rms", "0.0002"),
     ("--doa-min-confidence", "0.00002"),
+    ("--doa-min-valid-pairs", "1"),
     ("--doa-smooth-alpha", "0.70"),
     ("--doa-hold-frames", "2"),
     ("--doa-sector", "full"),
     ("--doa-room-profile", "small"),
     ("--doa-lag-mode", "gcc-phat"),
-    ("--doa-band-voting", "on"),
-    ("--doa-band-count", "3"),
-    ("--doa-beam-scan", "on"),
+    ("--doa-band-voting", "off"),
+    ("--doa-band-count", "1"),
+    ("--doa-beam-scan", "off"),
     ("--doa-beam-scan-step-deg", "5"),
+    ("--doa-inlier-threshold-samples", "10"),
+    ("--doa-jump-guard-deg", "15"),
+    ("--doa-jump-confirm-frames", "12"),
 ]
 
 
@@ -262,7 +291,10 @@ def append_default_args(runtime_cmd, defaults, explicit_args):
     for flag, value in defaults:
         if has_flag(runtime_cmd, flag) or has_flag(explicit_args, flag):
             continue
-        runtime_cmd.extend([flag, value])
+        if value.startswith("-"):
+            runtime_cmd.append(f"{flag}={value}")
+        else:
+            runtime_cmd.extend([flag, value])
 
 
 def read_known_angle(path):
@@ -428,6 +460,7 @@ for manifest in manifests:
     score = load_json(score_file)
     report = load_json(report_json) if runtime_log_report_enabled and report_exit_code == 0 else {}
     run_report = report.get("runs", [{}])[0] if isinstance(report.get("runs"), list) and report.get("runs") else {}
+    doa_reason_counts = count_map(nested(run_report, "doa", "reason_counts"))
     rows.append(
         {
             "run_id": run_id,
@@ -458,6 +491,8 @@ for manifest in manifests:
             "held_frames": score.get("held_frames"),
             "stale_frames": score.get("stale_frames"),
             "suppressed_frames": score.get("suppressed_frames"),
+            "dominant_doa_reason": dominant_count_key(doa_reason_counts),
+            "doa_reason_counts": doa_reason_counts,
             "sticky_status_rate": safe_float(nested(run_report, "tuning", "sticky_status_rate")),
             "lagged_output_rate": safe_float(nested(run_report, "tuning", "lagged_output_rate")),
             "raw_output_lag_p90_deg": safe_float(nested(run_report, "tuning", "raw_output_lag_deg", "p90")),
@@ -501,6 +536,8 @@ fieldnames = [
     "held_frames",
     "stale_frames",
     "suppressed_frames",
+    "dominant_doa_reason",
+    "doa_reason_counts",
     "score_file",
     "doa_file",
     "recognition_file",
@@ -515,7 +552,7 @@ with summary_tsv.open("w", encoding="utf-8", newline="") as handle:
     writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter="\t", extrasaction="ignore")
     writer.writeheader()
     for row in rows:
-        writer.writerow(row)
+        writer.writerow({key: tsv_value(value) for key, value in row.items()})
 
 summary_json = out_dir / "summary.json"
 summary_json.write_text(

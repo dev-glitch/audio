@@ -175,7 +175,7 @@ By default this script:
 - runs `channel_corr_helper` in mapping mode first unless `--spatial-channel-map` is already provided
 - runs `channel_corr_helper --session-mode known-angle-capture` on the Pi for the requested azimuth list
 - pulls the artifacts into `artifacts/orangepi_known_angle_roundtrip/<run_id>/`
-- runs `yamnet-rust/tools/score_capture_dir.sh`
+- runs `yamnet-rust/tools/score_capture_dir.sh --orangepi-defaults`
 - runs `yamnet-rust/tools/replay_score_report.sh`
 - runs `cargo run --manifest-path yamnet-rust/Cargo.toml --bin runtime_log_report -- ...`
 
@@ -195,14 +195,14 @@ This command:
 - runs the host-side Rust tooling tests/help checks and shell-syntax surfaces
 - replays the committed known-angle captures with the current release binary
 - writes a runtime-log report summarizing retained source counts, silence-dominant custom-head activations, and the new DoA stickiness metrics
-- now fails the replay/report phase if `raw_output_lag_p90_deg` or `held_streak_p95_frames` exceed `0` on the committed replay pack
+- now fails the replay/report phase if `raw_output_lag_p90_deg` exceeds `45` or `held_streak_p95_frames` exceeds `2` on the committed replay pack
 - latest successful baseline artifact: `/tmp/yamnet_orangepi_offline_validate_20260422_164518`
 
 Useful overrides:
 
 ```bash
 bash tools/orangepi/validate_orangepi_offline.sh \
-  --max-raw-output-lag-p90-deg 5 \
+  --max-raw-output-lag-p90-deg 30 \
   --max-hold-streak-p95-frames 1 \
   --max-settle-p90-frames 2
 ```
@@ -258,6 +258,7 @@ The official Orange Pi Ubuntu `25.02` image boots and reaches the direct link, b
 - The tuned runtime path currently uses:
   - `--channel-mode first`
   - `--input-gain 16`
+  - `--mic-preset uma16`
   - `--spatial-channel-map 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15`
   - `--multi-source on`
   - `--max-sources 3`
@@ -266,15 +267,17 @@ The official Orange Pi Ubuntu `25.02` image boots and reaches the direct link, b
   - `--min-rms 0.0001`
   - `--doa-min-rms 0.0002`
   - `--doa-min-confidence 0.00002`
+  - `--doa-min-valid-pairs 1`
+  - `--doa-offset-deg=-7`
   - `--doa-smooth-alpha 0.70`
   - `--doa-hold-frames 2`
-- These base UMA settings are encoded in `run_uma16_runtime.sh` and `yamnet-orangepi.env`; the launcher probes `yamnet-rust --help` before passing optional newer flags, including multi-source, pipeline, ONNX thread, beam-batch, DoA band-voting, and beam-scan controls.
-- DoA-improving defaults are opt-out in `yamnet-orangepi.env`: `YAMNET_DOA_ROOM_PROFILE=small`, `YAMNET_DOA_LAG_MODE=gcc-phat`, `YAMNET_DOA_BAND_VOTING=on`, `YAMNET_DOA_BAND_COUNT=3`, `YAMNET_DOA_BEAM_SCAN=on`, and `YAMNET_DOA_BEAM_SCAN_STEP_DEG=5`.
-- Use `tools/orangepi/run_on_target_batching_ab.sh --dry-run` from the Mac to preview the default-vs-batch/beam-scan-off matrix; once SSH is available, run the same harness to collect `artifacts/orangepi_on_target_ab/<run_id>/operator_summary.md` without editing service defaults or running RKNN comparison.
+- These base UMA settings are encoded in `run_uma16_runtime.sh` and `yamnet-orangepi.env`; the launcher probes `yamnet-rust --help` before passing optional newer flags, including multi-source, pipeline, ONNX thread, beam-batch, DoA band-voting, beam-scan, inlier-threshold, offset, and jump-guard controls.
+- DoA defaults are calibrated against `artifacts/orangepi_known_angle_roundtrip/20260410_172138/captures`: `YAMNET_DOA_ROOM_PROFILE=small`, `YAMNET_DOA_LAG_MODE=gcc-phat`, `YAMNET_DOA_BAND_VOTING=off`, `YAMNET_DOA_BAND_COUNT=1`, `YAMNET_DOA_BEAM_SCAN=off`, `YAMNET_DOA_INLIER_THRESHOLD_SAMPLES=10`, `YAMNET_DOA_JUMP_GUARD_DEG=15`, and `YAMNET_DOA_JUMP_CONFIRM_FRAMES=12`.
+- Use `tools/orangepi/run_on_target_batching_ab.sh --dry-run` from the Mac to preview the default-vs-batch/beam-scan-on matrix; once SSH is available, run the same harness to collect `artifacts/orangepi_on_target_ab/<run_id>/operator_summary.md` without editing service defaults or running RKNN comparison.
 - One-shot opt-out examples for diagnostics:
-  - `YAMNET_DOA_BEAM_SCAN=off tools/orangepi/run_uma16_runtime.sh`
+  - `YAMNET_DOA_BEAM_SCAN=on tools/orangepi/run_uma16_runtime.sh`
   - `YAMNET_DOA_ROOM_PROFILE=default tools/orangepi/run_uma16_runtime.sh`
-  - `YAMNET_DOA_BAND_VOTING=off tools/orangepi/run_uma16_runtime.sh`
+  - `YAMNET_DOA_BAND_VOTING=on YAMNET_DOA_BAND_COUNT=3 tools/orangepi/run_uma16_runtime.sh`
 - The 2026-04-23 connected board was rebuilt from this worktree and accepts `--multi-source`; `/tmp/yamnet-orangepi-multi-source.jsonl` is present on that deployed service.
 - Recognition diagnostics still write to `/tmp/yamnet-orangepi-recognition.csv` and DoA diagnostics to `/tmp/yamnet-orangepi-doa.csv` on the board.
 

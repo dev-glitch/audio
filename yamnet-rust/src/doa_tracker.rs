@@ -760,6 +760,46 @@ mod tests {
     }
 
     #[test]
+    fn doa_smoother_resets_on_strong_large_jump() {
+        let mut tracker = DoaTracker::with_config(
+            0.92,
+            3,
+            DoaTrackerConfig {
+                jump_guard_deg: 75.0,
+                jump_confirm_frames: 2,
+                onset_rms_ratio: 2.5,
+                onset_quiet_floor: 0.005,
+            },
+        );
+        let accepted = tracker.update(
+            Some(estimate(-60.0, -60.0, None, 0.8, 0.0, 0.1, 0.4, 8)),
+            0.10,
+            0.01,
+            0.15,
+            4,
+            0.0,
+        );
+        assert_eq!(accepted.status, DoaDecisionStatus::Accepted);
+
+        let strong_jump = tracker.update(
+            Some(estimate(45.0, 45.0, None, 0.50, 0.0, 0.1, 0.5, 8)),
+            0.10,
+            0.01,
+            0.15,
+            4,
+            0.0,
+        );
+        assert_eq!(strong_jump.status, DoaDecisionStatus::Accepted);
+        assert_eq!(strong_jump.reason, DoaDecisionReason::AcceptedStrongJump);
+        let output = strong_jump.output_deg.unwrap();
+        assert!(
+            (output - 45.0).abs() < 2.0,
+            "strong jump output should snap to ~45 with smoother reset, got {}",
+            output
+        );
+    }
+
+    #[test]
     fn doa_smoother_resets_on_confirmed_large_jump() {
         let mut tracker = DoaTracker::with_config(
             0.92,

@@ -36,7 +36,7 @@ fn runtime_log_report_tracks_sources_and_silence_custom_heads() -> anyhow::Resul
             "100,0.0005,0.0,0.0,,0.0,0.0,0.200000,0.02,,,,,8,accepted,accepted,,,0,default,gcc-phat,uma16-mirrored,full\n",
             "200,0.0042,60.0,60.0,,62.0,0.0,0.250000,0.31,0.0,,0.1,,8,held,jump_guard_pending,60.0,,0,default,gcc-phat,uma16-mirrored,full\n",
             "300,0.0041,60.0,60.0,,61.0,0.0,0.240000,0.30,0.0,,0.1,,8,held,jump_guard_pending,60.0,,0,default,gcc-phat,uma16-mirrored,full\n",
-            "400,0.0040,60.0,60.0,,60.0,58.0,0.280000,0.33,0.0,,0.1,,8,accepted,accepted,2.0,,0,default,gcc-phat,uma16-mirrored,full\n",
+            "400,0.0040,60.0,60.0,,60.0,58.0,0.280000,0.33,0.0,,0.1,,8,accepted,accepted_confirmed_jump,2.0,,0,default,gcc-phat,uma16-mirrored,full\n",
             "500,0.0038,120.0,120.0,,118.0,58.0,0.180000,0.27,0.0,,0.1,,8,stale,weak_confidence,62.0,,1,default,gcc-phat,uma16-mirrored,full\n"
         ),
     )?;
@@ -68,6 +68,10 @@ fn runtime_log_report_tracks_sources_and_silence_custom_heads() -> anyhow::Resul
     assert_eq!(summary.doa.status_counts.get("accepted"), Some(&2));
     assert_eq!(summary.doa.status_counts.get("held"), Some(&2));
     assert_eq!(summary.doa.status_counts.get("stale"), Some(&1));
+    assert_eq!(
+        summary.doa.reason_counts.get("accepted_confirmed_jump"),
+        Some(&1)
+    );
     assert_eq!(summary.tuning.sticky_status_frames, 3);
     assert_eq!(summary.tuning.lagged_output_frames, 3);
     assert_eq!(summary.tuning.held_streak_frames.samples, 1);

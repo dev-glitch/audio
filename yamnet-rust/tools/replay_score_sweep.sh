@@ -361,18 +361,52 @@ def safe_float(value):
     return result
 
 
+def count_map(value):
+    if not isinstance(value, dict):
+        return {}
+    counts = {}
+    for key, count in value.items():
+        try:
+            counts[str(key)] = int(count)
+        except Exception:
+            continue
+    return counts
+
+
+def dominant_count_key(counts):
+    if not counts:
+        return ""
+    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[0][0]
+
+
+def tsv_value(value):
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, sort_keys=True)
+    return value
+
+
 ORANGEPI_REPLAY_DEFAULTS = [
-    ("--mic-preset", "uma16-mirrored"),
+    ("--mic-preset", "uma16"),
     ("--min-rms", "0.0001"),
     ("--startup-silence-sec", "0"),
     ("--startup-silence-rms", "0.0015"),
     ("--doa-output-frame", "uma16-board"),
+    ("--doa-offset-deg", "-7"),
     ("--doa-min-rms", "0.0002"),
+    ("--doa-min-confidence", "0.00002"),
+    ("--doa-min-valid-pairs", "1"),
     ("--doa-smooth-alpha", "0.70"),
     ("--doa-hold-frames", "2"),
     ("--doa-sector", "full"),
-    ("--doa-beam-scan", "on"),
+    ("--doa-room-profile", "small"),
+    ("--doa-lag-mode", "gcc-phat"),
+    ("--doa-band-voting", "off"),
+    ("--doa-band-count", "1"),
+    ("--doa-beam-scan", "off"),
     ("--doa-beam-scan-step-deg", "5"),
+    ("--doa-inlier-threshold-samples", "10"),
+    ("--doa-jump-guard-deg", "15"),
+    ("--doa-jump-confirm-frames", "12"),
 ]
 
 
@@ -384,7 +418,10 @@ def append_default_args(runtime_cmd, defaults, explicit_args):
     for flag, value in defaults:
         if has_flag(runtime_cmd, flag) or has_flag(explicit_args, flag):
             continue
-        runtime_cmd.extend([flag, value])
+        if value.startswith("-"):
+            runtime_cmd.append(f"{flag}={value}")
+        else:
+            runtime_cmd.extend([flag, value])
 
 
 def metric_or_default(row, key, default):
@@ -574,6 +611,7 @@ for run_idx, combo_values in enumerate(
     score = load_json(score_file)
     report = load_json(report_json) if report_exit_code == 0 else {}
     run_report = report.get("runs", [{}])[0] if isinstance(report.get("runs"), list) and report.get("runs") else {}
+    doa_reason_counts = count_map(nested(run_report, "doa", "reason_counts"))
 
     row = {
         "run_id": run_id,
@@ -599,6 +637,8 @@ for run_idx, combo_values in enumerate(
         "held_frames": score.get("held_frames"),
         "stale_frames": score.get("stale_frames"),
         "suppressed_frames": score.get("suppressed_frames"),
+        "dominant_doa_reason": dominant_count_key(doa_reason_counts),
+        "doa_reason_counts": doa_reason_counts,
         "sticky_status_rate": safe_float(nested(run_report, "tuning", "sticky_status_rate")),
         "lagged_output_rate": safe_float(nested(run_report, "tuning", "lagged_output_rate")),
         "raw_output_lag_mean_deg": safe_float(nested(run_report, "tuning", "raw_output_lag_deg", "mean")),
@@ -656,6 +696,8 @@ fieldnames.extend(
         "held_frames",
         "stale_frames",
         "suppressed_frames",
+        "dominant_doa_reason",
+        "doa_reason_counts",
         "score_file",
         "runtime_log_report_json",
         "runtime_log_report_text",
@@ -671,7 +713,7 @@ with summary_tsv.open("w", encoding="utf-8", newline="") as handle:
         tsv_row = dict(row)
         for flag, _ in extra_axes:
             tsv_row[flag] = row["sweep"].get(flag, "")
-        writer.writerow(tsv_row)
+        writer.writerow({key: tsv_value(value) for key, value in tsv_row.items()})
 
 rankings = {}
 for mode in ("balanced", "settle_speed", "stability", "accuracy"):

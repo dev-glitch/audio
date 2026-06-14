@@ -20,7 +20,7 @@ CUSTOM_HEAD="${YAMNET_CUSTOM_HEAD:-${RUNTIME_DIR}/models/rescue_combined_head.js
 INPUT_DEVICE="${YAMNET_INPUT_DEVICE:-uma}"
 CHANNEL_MODE="${YAMNET_CHANNEL_MODE:-first}"
 INPUT_GAIN="${YAMNET_INPUT_GAIN:-16}"
-MIC_PRESET="${YAMNET_MIC_PRESET:-uma16-mirrored}"
+MIC_PRESET="${YAMNET_MIC_PRESET:-uma16}"
 SPATIAL_CHANNELS="${YAMNET_SPATIAL_CHANNELS:-16}"
 SPATIAL_CHANNEL_MAP="${YAMNET_SPATIAL_CHANNEL_MAP:-0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}"
 NUM_BEAMS="${YAMNET_NUM_BEAMS:-3}"
@@ -30,11 +30,12 @@ STARTUP_SILENCE_RMS="${YAMNET_STARTUP_SILENCE_RMS:-0.0015}"
 MIN_RMS="${YAMNET_MIN_RMS:-0.0001}"
 DOA_MIN_RMS="${YAMNET_DOA_MIN_RMS:-0.0002}"
 DOA_MIN_CONFIDENCE="${YAMNET_DOA_MIN_CONFIDENCE:-0.00002}"
-DOA_MIN_VALID_PAIRS="${YAMNET_DOA_MIN_VALID_PAIRS:-}"
+DOA_MIN_VALID_PAIRS="${YAMNET_DOA_MIN_VALID_PAIRS:-1}"
 DOA_SMOOTH_ALPHA="${YAMNET_DOA_SMOOTH_ALPHA:-0.70}"
 DOA_HOLD_FRAMES="${YAMNET_DOA_HOLD_FRAMES:-2}"
 DOA_SECTOR="${YAMNET_DOA_SECTOR:-full}"
 DOA_OUTPUT_FRAME="${YAMNET_DOA_OUTPUT_FRAME:-uma16-board}"
+DOA_OFFSET_DEG="${YAMNET_DOA_OFFSET_DEG:--7}"
 DOA_ROOM_PROFILE="${YAMNET_DOA_ROOM_PROFILE:-small}"
 MULTI_SOURCE="${YAMNET_MULTI_SOURCE:-on}"
 MAX_SOURCES="${YAMNET_MAX_SOURCES:-3}"
@@ -45,10 +46,13 @@ BEAM_BATCH="${YAMNET_BEAM_BATCH:-}"
 PIPELINE="${YAMNET_PIPELINE:-}"
 PIPELINE_QUEUE_DEPTH="${YAMNET_PIPELINE_QUEUE_DEPTH:-}"
 DOA_LAG_MODE="${YAMNET_DOA_LAG_MODE:-gcc-phat}"
-DOA_BAND_VOTING="${YAMNET_DOA_BAND_VOTING:-on}"
-DOA_BAND_COUNT="${YAMNET_DOA_BAND_COUNT:-3}"
-DOA_BEAM_SCAN="${YAMNET_DOA_BEAM_SCAN:-on}"
+DOA_BAND_VOTING="${YAMNET_DOA_BAND_VOTING:-off}"
+DOA_BAND_COUNT="${YAMNET_DOA_BAND_COUNT:-1}"
+DOA_BEAM_SCAN="${YAMNET_DOA_BEAM_SCAN:-off}"
 DOA_BEAM_SCAN_STEP_DEG="${YAMNET_DOA_BEAM_SCAN_STEP_DEG:-5}"
+DOA_INLIER_THRESHOLD_SAMPLES="${YAMNET_DOA_INLIER_THRESHOLD_SAMPLES:-10}"
+DOA_JUMP_GUARD_DEG="${YAMNET_DOA_JUMP_GUARD_DEG:-15}"
+DOA_JUMP_CONFIRM_FRAMES="${YAMNET_DOA_JUMP_CONFIRM_FRAMES:-12}"
 LATENCY_LOG_FILE="${YAMNET_LATENCY_LOG_FILE:-}"
 RECOGNITION_LOG_FILE="${YAMNET_RECOGNITION_LOG_FILE:-/tmp/yamnet-orangepi-recognition.csv}"
 DOA_LOG_FILE="${YAMNET_DOA_LOG_FILE:-/tmp/yamnet-orangepi-doa.csv}"
@@ -67,7 +71,11 @@ append_supported_value_flag() {
   local value="$2"
   [[ -n "${value}" ]] || return 0
   if runtime_supports_flag "${flag}"; then
-    cmd+=("${flag}" "${value}")
+    if [[ "${value}" == -* ]]; then
+      cmd+=("${flag}=${value}")
+    else
+      cmd+=("${flag}" "${value}")
+    fi
   else
     printf 'Warning: runtime does not support %s; ignoring requested value\n' "${flag}" >&2
   fi
@@ -147,6 +155,10 @@ append_supported_value_flag --doa-band-count "${DOA_BAND_COUNT}"
 append_supported_value_flag --doa-beam-scan "${DOA_BEAM_SCAN}"
 append_supported_value_flag --doa-beam-scan-step-deg "${DOA_BEAM_SCAN_STEP_DEG}"
 append_supported_value_flag --doa-min-valid-pairs "${DOA_MIN_VALID_PAIRS}"
+append_supported_value_flag --doa-offset-deg "${DOA_OFFSET_DEG}"
+append_supported_value_flag --doa-inlier-threshold-samples "${DOA_INLIER_THRESHOLD_SAMPLES}"
+append_supported_value_flag --doa-jump-guard-deg "${DOA_JUMP_GUARD_DEG}"
+append_supported_value_flag --doa-jump-confirm-frames "${DOA_JUMP_CONFIRM_FRAMES}"
 
 if [[ -n "${SPATIAL_CHANNEL_MAP}" ]]; then
   cmd+=(--spatial-channel-map "${SPATIAL_CHANNEL_MAP}")

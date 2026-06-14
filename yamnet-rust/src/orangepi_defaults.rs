@@ -42,7 +42,7 @@ const FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         key: "mic_preset",
-        runtime_default: "uma16-mirrored",
+        runtime_default: "uma16",
         cli_default: None,
         sources: DEFAULT_SOURCES,
         require_cli: true,
@@ -111,6 +111,13 @@ const FIELDS: &[FieldSpec] = &[
         require_cli: true,
     },
     FieldSpec {
+        key: "doa_min_valid_pairs",
+        runtime_default: "1",
+        cli_default: None,
+        sources: DEFAULT_SOURCES,
+        require_cli: true,
+    },
+    FieldSpec {
         key: "doa_smooth_alpha",
         runtime_default: "0.70",
         cli_default: None,
@@ -139,6 +146,13 @@ const FIELDS: &[FieldSpec] = &[
         require_cli: true,
     },
     FieldSpec {
+        key: "doa_offset_deg",
+        runtime_default: "-7",
+        cli_default: Some("0.0"),
+        sources: DEFAULT_SOURCES,
+        require_cli: true,
+    },
+    FieldSpec {
         key: "doa_room_profile",
         runtime_default: "small",
         cli_default: Some("small"),
@@ -154,21 +168,21 @@ const FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         key: "doa_band_voting",
-        runtime_default: "on",
+        runtime_default: "off",
         cli_default: Some("on"),
         sources: DEFAULT_SOURCES,
         require_cli: true,
     },
     FieldSpec {
         key: "doa_band_count",
-        runtime_default: "3",
+        runtime_default: "1",
         cli_default: Some("3"),
         sources: DEFAULT_SOURCES,
         require_cli: true,
     },
     FieldSpec {
         key: "doa_beam_scan",
-        runtime_default: "on",
+        runtime_default: "off",
         cli_default: Some("on"),
         sources: DEFAULT_SOURCES,
         require_cli: true,
@@ -177,6 +191,27 @@ const FIELDS: &[FieldSpec] = &[
         key: "doa_beam_scan_step_deg",
         runtime_default: "5",
         cli_default: Some("5.0"),
+        sources: DEFAULT_SOURCES,
+        require_cli: true,
+    },
+    FieldSpec {
+        key: "doa_inlier_threshold_samples",
+        runtime_default: "10",
+        cli_default: None,
+        sources: DEFAULT_SOURCES,
+        require_cli: true,
+    },
+    FieldSpec {
+        key: "doa_jump_guard_deg",
+        runtime_default: "15",
+        cli_default: None,
+        sources: DEFAULT_SOURCES,
+        require_cli: true,
+    },
+    FieldSpec {
+        key: "doa_jump_confirm_frames",
+        runtime_default: "12",
+        cli_default: None,
         sources: DEFAULT_SOURCES,
         require_cli: true,
     },
@@ -420,6 +455,11 @@ pub fn parse_bootstrap_defaults(text: &str) -> BTreeMap<String, String> {
             continue;
         };
         if parts.is_empty() {
+            continue;
+        }
+        if let Some((flag, value)) = parts[0].split_once('=') {
+            let key = flag.trim_start_matches("--").replace('-', "_");
+            defaults.insert(key, resolve_token(value, &vars_seen));
             continue;
         }
         let key = parts[0].trim_start_matches("--").replace('-', "_");

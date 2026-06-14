@@ -3,11 +3,13 @@ use realfft::{num_complex::Complex32, ComplexToReal, RealFftPlanner, RealToCompl
 use smallvec::SmallVec;
 use std::{env, fs::OpenOptions, io::Write, sync::Arc};
 
-const TDOA_CORR_MAX_SAMPLES: usize = 2048;
+const TDOA_CORR_MAX_SAMPLES: usize = 65_536;
 const TDOA_CORR_STRIDE: usize = 2;
-// 2048-point FFT: max meaningful UMA-16 TDOA is ~21 samples at 48kHz
-// (0.15m / 343 m/s × 48000 Hz ≈ 21), so 2048 provides ~100× headroom.
-const GCC_PHAT_FFT_LEN: usize = TDOA_CORR_MAX_SAMPLES;
+// Keep enough signal context for weak known-angle UMA-16 captures. The max
+// meaningful UMA-16 TDOA is still only ~21 samples at 48kHz, but a short
+// 2048-sample correlation window let reflections dominate the 20260410
+// 0/90/180/270 replay pack.
+const GCC_PHAT_FFT_LEN: usize = TDOA_CORR_MAX_SAMPLES * 2;
 const TDOA_ROBUST_ERR_SCALE_SAMPLES: f32 = 0.85;
 const TDOA_INLIER_ERR_SAMPLES: f32 = 1.25;
 const GCC_PHAT_MIN_FREQ_HZ: f32 = 250.0;
@@ -1004,11 +1006,7 @@ fn estimate_pairwise_lags_into(
         TdoaLagMode::GccPhat => (0.03f32, 5e-4f32),
     };
 
-    let pair_cap = if used_channels >= 8 {
-        40usize
-    } else {
-        usize::MAX
-    };
+    let pair_cap = usize::MAX;
 
     if let Some(filter) = filter_lags {
         for lag in filter {
@@ -1039,12 +1037,7 @@ fn estimate_pairwise_lags_into(
                 continue;
             }
             let quality = pair_quality_raw(lag_res.best_corr, lag_res.peak_margin);
-            let consistency = tdoa_peak_consistency_score(
-                lag_res.best_corr,
-                lag_res.second_corr,
-                lag_res.peak_margin,
-            );
-            let weight = meta.weight * meta.geometry_weight * quality * consistency;
+            let weight = meta.weight * quality;
             if !weight.is_finite() || weight <= 0.0 {
                 continue;
             }
@@ -1084,12 +1077,7 @@ fn estimate_pairwise_lags_into(
                 continue;
             }
             let quality = pair_quality_raw(lag_res.best_corr, lag_res.peak_margin);
-            let consistency = tdoa_peak_consistency_score(
-                lag_res.best_corr,
-                lag_res.second_corr,
-                lag_res.peak_margin,
-            );
-            let weight = meta.weight * meta.geometry_weight * quality * consistency;
+            let weight = meta.weight * quality;
             if !weight.is_finite() || weight <= 0.0 {
                 continue;
             }
@@ -3461,13 +3449,13 @@ mod tests {
         add_delayed_channel_to_beam, build_angle_grid_deg, build_angle_grid_deg_for_sector,
         build_pair_meta_sorted, build_ranked_doa_candidates, build_residual_observed_pairs,
         collect_beam_scan_candidates, default_geometry, estimate_doa_from_lags,
-        estimate_doa_two_stage, estimate_ranked_doa_candidates_from_observed,
-        interpolated_lag_from_neighbors, linear2_geometry, normalize_angle_deg,
-        refresh_estimate_from_candidates, sample_linear, stabilize_estimate_candidates,
-        uma16_geometry, uma16_geometry_mirrored, BeamScanSample, DoaCandidate, DoaEstimate,
-        DoaSector, GccPhatWorkspace, PairLag, RefinedDoaCandidate, SpatialDoaConfig,
-        SpatialFilterScaffold, TdoaLagMode, TrackedDoaCandidate,
-        DOA_TRACK_REPLACED_SOURCE_HOLD_MAX_MISSES,
+        estimate_doa_two_stage, estimate_pairwise_lags_into,
+        estimate_ranked_doa_candidates_from_observed, interpolated_lag_from_neighbors,
+        linear2_geometry, normalize_angle_deg, refresh_estimate_from_candidates, sample_linear,
+        stabilize_estimate_candidates, uma16_geometry, uma16_geometry_mirrored, BeamScanSample,
+        DoaCandidate, DoaEstimate, DoaSector, GccPhatWorkspace, PairLag, RefinedDoaCandidate,
+        SpatialDoaConfig, SpatialFilterScaffold, TdoaLagMode, TrackedDoaCandidate,
+        DOA_TRACK_REPLACED_SOURCE_HOLD_MAX_MISSES, GCC_PHAT_FFT_LEN,
     };
     use smallvec::{smallvec, SmallVec};
 
@@ -3945,10 +3933,12 @@ mod tests {
         let mut ch0 = vec![0.0f32; len];
         let mut ch1 = vec![0.0f32; len];
 
-        add_multitone_burst(&mut ch0, 700, 1.0, sample_rate);
-        add_multitone_burst(&mut ch1, 704, 1.0, sample_rate);
-        add_multitone_burst(&mut ch0, 1500, 0.45, sample_rate);
-        add_multitone_burst(&mut ch1, 1498, 0.45, sample_rate);
+        for base in (700..len.saturating_sub(1800)).step_by(4096) {
+            add_multitone_burst(&mut ch0, base, 1.0, sample_rate);
+            add_multitone_burst(&mut ch1, base + 4, 1.0, sample_rate);
+            add_multitone_burst(&mut ch0, base + 900, 0.35, sample_rate);
+            add_multitone_burst(&mut ch1, base + 898, 0.35, sample_rate);
+        }
 
         for n in 0..len {
             let t = n as f32 / sample_rate as f32;
@@ -4174,6 +4164,51 @@ mod tests {
                 "first pair should have the highest geometry-weighted selection score"
             );
         }
+    }
+
+    #[test]
+    fn uma16_pair_lag_extraction_retains_vertical_pairs() {
+        let sample_rate = 48_000u32;
+        let mic_positions = uma16_geometry();
+        let pair_meta = build_pair_meta_sorted(&mic_positions);
+        let mut channels = vec![vec![0.0f32; 4096]; mic_positions.len()];
+        let center = 2048usize;
+        for (idx, channel) in channels.iter_mut().enumerate() {
+            channel[center + (idx % 7)] = 1.0;
+        }
+        let channel_views: Vec<&[f32]> = channels.iter().map(Vec::as_slice).collect();
+        let mut out = Vec::new();
+        let mut gcc = GccPhatWorkspace::new(GCC_PHAT_FFT_LEN);
+        let config = SpatialDoaConfig {
+            lag_mode: TdoaLagMode::XCorr,
+            ..SpatialDoaConfig::default()
+        };
+        estimate_pairwise_lags_into(
+            &mut out,
+            &channel_views,
+            channel_views.len(),
+            32,
+            sample_rate,
+            &pair_meta,
+            config,
+            &mut gcc,
+            false,
+            None,
+        );
+
+        assert!(
+            out.len() > 40,
+            "expected clean UMA-16 lag extraction to retain more than the old 40-pair cap, got {}",
+            out.len()
+        );
+        assert!(
+            out.iter().any(|lag| {
+                let a = mic_positions[lag.i];
+                let b = mic_positions[lag.j];
+                (a.y_m - b.y_m).abs() > (a.x_m - b.x_m).abs() * 1.5
+            }),
+            "expected retained UMA-16 lag observations to include vertical baselines"
+        );
     }
 
     #[test]

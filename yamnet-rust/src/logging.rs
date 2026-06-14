@@ -418,17 +418,44 @@ mod tests {
                 },
             )
             .expect("log write");
+        writer
+            .write_frame(
+                124,
+                0.300,
+                DoaFrameDecision {
+                    raw_deg: Some(80.0),
+                    geometry_deg: Some(79.0),
+                    secondary_deg: None,
+                    provisional_output_deg: None,
+                    output_deg: Some(80.0),
+                    confidence: 0.28,
+                    beam_score: 0.45,
+                    geometry_pull_deg: Some(1.0),
+                    secondary_gap_deg: None,
+                    best_err: Some(0.2),
+                    second_err: None,
+                    valid_pairs: 8,
+                    status: DoaDecisionStatus::Accepted,
+                    reason: DoaDecisionReason::AcceptedConfirmedJump,
+                    jump_deg: Some(90.0),
+                    rms_ratio: None,
+                    stale_frames: 0,
+                },
+            )
+            .expect("log write");
         drop(writer);
 
         let contents = fs::read_to_string(&path).expect("log file should exist");
         let mut lines = contents.lines();
         let header = lines.next().expect("header line");
         let row = lines.next().expect("data row");
+        let confirmed_row = lines.next().expect("confirmed jump row");
         assert_eq!(
             header,
             "timestamp_ms,rms,raw_doa_deg,geometry_doa_deg,secondary_doa_deg,provisional_doa_deg,smoothed_doa_deg,confidence,beam_score,geometry_pull_deg,secondary_gap_deg,best_err,second_err,valid_pairs,status,reason,jump_deg,rms_ratio,stale_frames,room_profile,lag_mode,preset,sector"
         );
         assert!(row.contains("123,0.250000,15.000000,14.000000,-32.000000,16.000000,12.000000,0.500000,0.330000,1.000000,44.000000,0.100000,0.300000,7,accepted,accepted_onset_jump,38.000000,1.200000,0,small,gcc-phat,uma16,front"));
+        assert!(confirmed_row.contains("124,0.300000,80.000000,79.000000,,,80.000000,0.280000,0.450000,1.000000,,0.200000,,8,accepted,accepted_confirmed_jump,90.000000,,0,small,gcc-phat,uma16,front"));
 
         let _ = fs::remove_file(path);
     }

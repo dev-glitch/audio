@@ -13,7 +13,7 @@ trial_sec="${TRIAL_SEC:-45}"
 settle_sec="${SETTLE_SEC:-3}"
 beam_scan_step_deg="${BEAM_SCAN_STEP_DEG:-5}"
 pipeline_queue_depth="${PIPELINE_QUEUE_DEPTH:-2}"
-variants_csv="${VARIANTS:-current_default,batch_off,batch_on,beam_scan_off,candidate_default}"
+variants_csv="${VARIANTS:-current_default,batch_off,batch_on,beam_scan_on,candidate_default}"
 run_id="${RUN_ID:-$(date +%Y%m%d_%H%M%S)}"
 remote_work_root="${REMOTE_WORK_ROOT:-/tmp/yamnet-on-target-ab}"
 local_work_root="${LOCAL_WORK_ROOT:-${repo_root}/artifacts/orangepi_on_target_ab}"
@@ -25,8 +25,8 @@ usage() {
   cat <<USAGE
 Usage: $(basename "$0") [options]
 
-Runs an Orange Pi live-runtime A/B matrix for beam batching and the candidate
-beam-scan default. The script is host-side: it SSHes to the board, runs the
+Runs an Orange Pi live-runtime A/B matrix for beam batching and calibrated
+DoA default comparisons. The script is host-side: it SSHes to the board, runs the
 repo-local tools/orangepi/run_uma16_runtime.sh with per-trial environment
 overrides, pulls artifacts back, and writes an operator summary.
 
@@ -51,11 +51,11 @@ Options:
   -h, --help               Show this help
 
 Built-in variants:
-  current_default          No overrides; uses default-on DoA features
+  current_default          No overrides; uses calibrated DoA defaults
   batch_off                Force YAMNET_BEAM_BATCH=off
   batch_on                 Force YAMNET_BEAM_BATCH=on
-  beam_scan_off            Force YAMNET_DOA_BEAM_SCAN=off
-  candidate_default        Force all default-on DoA features on plus beam batching on
+  beam_scan_on             Force YAMNET_DOA_BEAM_SCAN=on
+  candidate_default        Force legacy beam-scan/band-voting comparison plus beam batching on
   pipeline_batch_on        Force beam batching and runtime pipeline on
 
 Environment defaults can also be supplied with the matching uppercase names:
@@ -181,8 +181,9 @@ variant_env() {
     batch_on)
       printf '%s\n' "YAMNET_BEAM_BATCH=on"
       ;;
-    beam_scan_off)
-      printf '%s\n' "YAMNET_DOA_BEAM_SCAN=off"
+    beam_scan_on)
+      printf '%s\n' "YAMNET_DOA_BEAM_SCAN=on"
+      printf '%s\n' "YAMNET_DOA_BEAM_SCAN_STEP_DEG=${beam_scan_step_deg}"
       ;;
     candidate_default)
       printf '%s\n' "YAMNET_BEAM_BATCH=on"

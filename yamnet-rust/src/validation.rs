@@ -351,7 +351,7 @@ mod orangepi_defaults_tests {
                 "launcher input gain",
             ),
             (
-                "MIC_PRESET=\"${YAMNET_MIC_PRESET:-uma16-mirrored}\"",
+                "MIC_PRESET=\"${YAMNET_MIC_PRESET:-uma16}\"",
                 "launcher mic preset",
             ),
             (
@@ -378,6 +378,14 @@ mod orangepi_defaults_tests {
                 "launcher doa min confidence",
             ),
             (
+                "DOA_MIN_VALID_PAIRS=\"${YAMNET_DOA_MIN_VALID_PAIRS:-1}\"",
+                "launcher doa min valid pairs",
+            ),
+            (
+                "DOA_OFFSET_DEG=\"${YAMNET_DOA_OFFSET_DEG:--7}\"",
+                "launcher doa offset",
+            ),
+            (
                 "DOA_SMOOTH_ALPHA=\"${YAMNET_DOA_SMOOTH_ALPHA:-0.70}\"",
                 "launcher doa smooth alpha",
             ),
@@ -401,7 +409,7 @@ mod orangepi_defaults_tests {
             ("YAMNET_INPUT_DEVICE=uma", "env input device"),
             ("YAMNET_CHANNEL_MODE=first", "env channel mode"),
             ("YAMNET_INPUT_GAIN=16", "env input gain"),
-            ("YAMNET_MIC_PRESET=uma16-mirrored", "env mic preset"),
+            ("YAMNET_MIC_PRESET=uma16", "env mic preset"),
             ("YAMNET_SPATIAL_CHANNELS=16", "env spatial channels"),
             ("YAMNET_NUM_BEAMS=3", "env num beams"),
             ("YAMNET_HOP_SEC=0.48", "env hop sec"),
@@ -416,6 +424,8 @@ mod orangepi_defaults_tests {
                 "YAMNET_DOA_MIN_CONFIDENCE=0.00002",
                 "env doa min confidence",
             ),
+            ("YAMNET_DOA_MIN_VALID_PAIRS=1", "env doa min valid pairs"),
+            ("YAMNET_DOA_OFFSET_DEG=-7", "env doa offset"),
             ("YAMNET_DOA_SMOOTH_ALPHA=0.70", "env doa smooth alpha"),
             ("YAMNET_DOA_HOLD_FRAMES=2", "env doa hold frames"),
             (
@@ -440,8 +450,16 @@ mod orangepi_defaults_tests {
             ("--hop-sec", "cli hop sec flag"),
             ("--doa-min-rms", "cli doa min rms flag"),
             ("--doa-min-confidence", "cli doa min confidence flag"),
+            ("--doa-min-valid-pairs", "cli doa min valid pairs flag"),
+            ("--doa-offset-deg", "cli doa offset flag"),
             ("--doa-smooth-alpha", "cli doa smooth alpha flag"),
             ("--doa-hold-frames", "cli doa hold frames flag"),
+            (
+                "--doa-inlier-threshold-samples",
+                "cli doa inlier threshold flag",
+            ),
+            ("--doa-jump-guard-deg", "cli doa jump guard flag"),
+            ("--doa-jump-confirm-frames", "cli doa jump confirm flag"),
         ] {
             assert!(help.contains(needle), "{label} missing from CLI help");
         }

@@ -128,7 +128,36 @@ def mean(values: list[float]) -> float | None:
     return sum(values) / len(values) if values else None
 
 
-def score_config(summary_json: Path) -> dict[str, float | int | None]:
+def add_counts(target: dict[str, int], value: object) -> None:
+    if not isinstance(value, dict):
+        return
+    for key, count in value.items():
+        try:
+            target[str(key)] = target.get(str(key), 0) + int(count)
+        except Exception:
+            continue
+
+
+def dominant_count_key(counts: dict[str, int]) -> str:
+    if not counts:
+        return ""
+    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[0][0]
+
+
+def sum_int(rows: list[dict[str, object]], key: str) -> int | None:
+    total = 0
+    seen = False
+    for row in rows:
+        value = row.get(key)
+        try:
+            total += int(value)
+            seen = True
+        except Exception:
+            continue
+    return total if seen else None
+
+
+def score_config(summary_json: Path) -> dict[str, object]:
     data = json.loads(summary_json.read_text(encoding="utf-8"))
     captures = data.get("captures", [])
     ok_rows = [row for row in captures if row.get("status") == "ok"]
@@ -140,6 +169,9 @@ def score_config(summary_json: Path) -> dict[str, float | int | None]:
     ]
     lag = [float(row["raw_output_lag_p90_deg"]) for row in ok_rows if row.get("raw_output_lag_p90_deg") is not None]
     held = [float(row["held_streak_p95_frames"]) for row in ok_rows if row.get("held_streak_p95_frames") is not None]
+    reason_counts: dict[str, int] = {}
+    for row in ok_rows:
+        add_counts(reason_counts, row.get("doa_reason_counts"))
     return {
         "runs_total": len(captures),
         "runs_ok": len(ok_rows),
@@ -147,10 +179,16 @@ def score_config(summary_json: Path) -> dict[str, float | int | None]:
         "speech_weighted_mean_abs_error_deg": mean(speech_mae),
         "raw_output_lag_p90_deg": mean(lag),
         "held_streak_p95_frames": mean(held),
+        "accepted_frames": sum_int(ok_rows, "accepted_frames"),
+        "held_frames": sum_int(ok_rows, "held_frames"),
+        "stale_frames": sum_int(ok_rows, "stale_frames"),
+        "suppressed_frames": sum_int(ok_rows, "suppressed_frames"),
+        "dominant_doa_reason": dominant_count_key(reason_counts),
+        "doa_reason_counts": reason_counts,
     }
 
 
-def objective(row: dict[str, float | int | None]) -> float:
+def objective(row: dict[str, object]) -> float:
     mae = row.get("mean_abs_error_deg")
     speech = row.get("speech_weighted_mean_abs_error_deg")
     lag = row.get("raw_output_lag_p90_deg")
@@ -240,12 +278,12 @@ def main() -> int:
         f"- Captures: `{args.captures}`",
         f"- Output: `{out_dir}`",
         "",
-        "| rank | config | objective | mean_abs_error_deg | speech_weighted_mean_abs_error_deg | lag_p90 | held_p95 | ok/total |",
-        "|---|---|---:|---:|---:|---:|---:|---:|",
+        "| rank | config | objective | mean_abs_error_deg | speech_weighted_mean_abs_error_deg | lag_p90 | held_p95 | accepted/held/stale/suppressed | dominant_reason | ok/total |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---|---:|",
     ]
     for i, row in enumerate(ranked, start=1):
         lines.append(
-            "| {} | {} | {:.3f} | {} | {} | {} | {} | {}/{} |".format(
+            "| {} | {} | {:.3f} | {} | {} | {} | {} | {}/{}/{}/{} | {} | {}/{} |".format(
                 i,
                 row.get("config", ""),
                 float(row.get("objective", math.inf)),
@@ -259,6 +297,11 @@ def main() -> int:
                 f"{row.get('held_streak_p95_frames'):.3f}"
                 if isinstance(row.get("held_streak_p95_frames"), float)
                 else "-",
+                row.get("accepted_frames", "-"),
+                row.get("held_frames", "-"),
+                row.get("stale_frames", "-"),
+                row.get("suppressed_frames", "-"),
+                row.get("dominant_doa_reason", ""),
                 row.get("runs_ok", "-"),
                 row.get("runs_total", "-"),
             )
