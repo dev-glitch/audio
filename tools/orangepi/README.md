@@ -110,14 +110,49 @@ current board state, active warnings, and field-validation notes.
 3. `./tools/orangepi/setup_mac_direct_eth.sh`
 4. Insert the card into the Orange Pi, connect Ethernet, power the board, and wait 1-2 minutes.
 5. `IMAGE_PATH=/tmp/armbian-opi5pro/orangepi5pro_armbian_vendor_minimal.img ./tools/orangepi/build_cross_linux_arm64.sh`
-6. `cargo run --manifest-path yamnet-rust/Cargo.toml --bin orangepi_preflight -- --mode runtime`
-7. `bash tools/orangepi/validate_orangepi_offline.sh --skip-replay`
+6. `cargo run --manifest-path yamnet-rust/Cargo.toml --bin orangepi_preflight -- --mode deploy-bundle`
+7. `bash tools/orangepi/validate_orangepi_offline.sh --replay-mode required`
 8. `./tools/orangepi/deploy_direct_link_bundle.sh`
 9. `./tools/orangepi/install_runtime_service.sh`
 10. `./tools/orangepi/verify_orangepi_runtime.sh`
-11. Run the live UMA-16 command over SSH after the board is reachable at `192.168.77.2`.
+11. `bash tools/orangepi/live_recognition_doa_view.sh --mode text --show-deg`
 
 This workflow keeps the Mac on its normal Wi-Fi path and uses the USB Ethernet adapter only for the local `192.168.77.0/24` link.
+
+## Current Calibrated DoA Promotion
+
+The promoted Orange Pi DoA path is the checked-in default path, not an ignored tuner artifact. The current defaults use non-mirrored `uma16` geometry, identity UMA channel order, `--doa-output-frame uma16-board`, `--doa-offset-deg=-7`, full-frame/all-pair GCC-PHAT TDOA, band voting off, beam scan off, inlier threshold `10`, min valid pairs `1`, jump guard `15`, and jump confirm frames `12`.
+
+Before pushing to the Pi, run the full non-hardware gate:
+
+```bash
+bash tools/orangepi/validate_orangepi_offline.sh --replay-mode required
+```
+
+The 2026-06-14 calibration run over `artifacts/orangepi_known_angle_roundtrip/20260410_172138/captures` scored:
+
+- average MAE: `2.6832 deg`
+- max MAE: `4.6801 deg`
+- per-angle MAE: `0=3.5003`, `90=1.7506`, `180=0.8016`, `270=4.6801`
+
+To push the current build to the board over the direct link:
+
+```bash
+./tools/orangepi/setup_mac_direct_eth.sh
+ssh -i ~/.ssh/id_ed25519_orangepi orangepi@192.168.77.2 'hostname; ip -br addr; ip route'
+IMAGE_PATH=/tmp/armbian-opi5pro/orangepi5pro_armbian_vendor_minimal.img ./tools/orangepi/build_cross_linux_arm64.sh
+cargo run --manifest-path yamnet-rust/Cargo.toml --bin orangepi_preflight -- --mode deploy-bundle
+./tools/orangepi/deploy_direct_link_bundle.sh
+./tools/orangepi/install_runtime_service.sh
+./tools/orangepi/verify_orangepi_runtime.sh
+bash tools/orangepi/live_recognition_doa_view.sh --mode text --show-deg
+```
+
+After deploy, run a fresh fixed-angle capture before changing defaults again:
+
+```bash
+bash tools/orangepi/run_known_angle_capture_roundtrip.sh --angles 0,90,180,270
+```
 
 ## Rescue Wi-Fi Bring-Up
 
