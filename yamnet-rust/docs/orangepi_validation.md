@@ -98,8 +98,6 @@ cargo run --release --bin max7219_bridge_permute -- \
   --physical-order TL,BL,TR,BR \
   --health-file /tmp/max7219_health.txt
 ```
-The legacy `python3 tools/max7219_bridge_permute.py ...` entrypoint still forwards to the same Rust implementation.
-
 Verify:
 - transition log prints bucket changes with `status=healthy`
 - `module_order` in `/tmp/max7219_bridge.out` matches configured physical order

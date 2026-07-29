@@ -43,6 +43,10 @@ ti-nspire-transfer/work/
 # Local Orange Pi recovery captures kept as operator evidence, not repo state
 artifacts/orangepi_recovery_*/
 
+# Field captures/logs may contain voices or machine-specific data
+artifacts/**
+!artifacts/README.md
+
 # Board-local closed-loop DoA tuner output
 tools/orangepi/doa_tuned_best.env
 tools/orangepi/doa_tuned_best_report.md

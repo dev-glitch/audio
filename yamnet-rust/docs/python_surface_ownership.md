@@ -16,7 +16,7 @@ This repo is Rust-owned for runtime, replay scoring, live reporting, and Orange 
 ## Rust-Owned Or Wrapped
 
 - Runtime inference, capture, DoA, custom-head loading, live view, runtime-log reporting, backend comparison primitives, and perf regression comparison stay in Rust.
-- `tools/merge_custom_heads.py` and `tools/max7219_bridge_permute.py` are compatibility wrappers only; the implementations are Rust CLIs.
+- `tools/merge_custom_heads.py` is a compatibility wrapper; its implementation is a Rust CLI.
 - New runtime-adjacent reporting or validation logic should land in Rust first, then expose shell/Python wrappers only when operator ergonomics require them.
 
 ## Revisit Criteria

@@ -36,10 +36,6 @@ smallvec = "1.13"
 regex = "1.11"
 shell-words = "1.1"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-linux-embedded-hal = "0.4"
-max7219 = "0.5"
-
 [profile.release]
 opt-level = 3
 lto = "fat"

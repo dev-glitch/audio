@@ -16,8 +16,7 @@ These scripts capture the machine-specific defaults discovered on this Mac while
 - service logs:
   - `ssh -i ~/.ssh/id_ed25519_orangepi orangepi@192.168.77.2 'sudo journalctl -u yamnet-orangepi.service -f'`
 
-Use this file for the stable bring-up/deploy procedure. Use `HANDOFF.md` for the
-current board state, active warnings, and field-validation notes.
+Use this file for the stable bring-up and deployment procedure.
 
 ## Scripts
 
@@ -100,9 +99,6 @@ current board state, active warnings, and field-validation notes.
   - builds the runtime
   - writes the board-side fallback netplan
   - validates the UMA-16 runtime path
-- `HANDOFF.md`
-  - current board state, image decision, Mac networking constraints, and next-step commands
-
 ## Recommended Isolated Direct-Link Sequence
 
 1. `./tools/orangepi/prepare_armbian_vendor_minimal_image.sh`
@@ -126,10 +122,10 @@ The promoted Orange Pi DoA path is the checked-in default path, not an ignored t
 Before pushing to the Pi, run the full non-hardware gate:
 
 ```bash
-bash tools/orangepi/validate_orangepi_offline.sh --replay-mode required
+bash tools/orangepi/validate_orangepi_offline.sh --replay-mode auto
 ```
 
-The 2026-06-14 calibration run over `artifacts/orangepi_known_angle_roundtrip/20260410_172138/captures` scored:
+The private June 2026 known-angle capture set scored:
 
 - average MAE: `2.6832 deg`
 - max MAE: `4.6801 deg`
@@ -161,7 +157,7 @@ If the Orange Pi Ethernet port is unusable, prepare the image for first-boot Wi-
 ```bash
 WIFI_ENABLED=1 \
 WIFI_SSID=OrangePi-Rescue \
-WIFI_KEY=REMOVED \
+WIFI_KEY='replace-with-a-strong-password' \
 WIFI_COUNTRY_CODE=US \
 ./tools/orangepi/prepare_armbian_vendor_minimal_image.sh
 ```
@@ -171,7 +167,7 @@ This makes the board join a hotspot or router with matching credentials on first
 ```bash
 WIFI_ENABLED=1 \
 WIFI_SSID=OrangePi-Rescue \
-WIFI_KEY=REMOVED \
+WIFI_KEY='replace-with-a-strong-password' \
 WIFI_COUNTRY_CODE=US \
 ./tools/orangepi/preseed_sd_via_kali.sh
 ```
@@ -209,7 +205,7 @@ By default this script:
 - reuses the stored Orange Pi SSH login
 - runs `channel_corr_helper` in mapping mode first unless `--spatial-channel-map` is already provided
 - runs `channel_corr_helper --session-mode known-angle-capture` on the Pi for the requested azimuth list
-- pulls the artifacts into `artifacts/orangepi_known_angle_roundtrip/<run_id>/`
+- pulls private artifacts into `artifacts/orangepi_known_angle_roundtrip/<run_id>/`
 - runs `yamnet-rust/tools/score_capture_dir.sh --orangepi-defaults`
 - runs `yamnet-rust/tools/replay_score_report.sh`
 - runs `cargo run --manifest-path yamnet-rust/Cargo.toml --bin runtime_log_report -- ...`
@@ -307,7 +303,7 @@ The official Orange Pi Ubuntu `25.02` image boots and reaches the direct link, b
   - `--doa-smooth-alpha 0.70`
   - `--doa-hold-frames 2`
 - These base UMA settings are encoded in `run_uma16_runtime.sh` and `yamnet-orangepi.env`; the launcher probes `yamnet-rust --help` before passing optional newer flags, including multi-source, pipeline, ONNX thread, beam-batch, DoA band-voting, beam-scan, inlier-threshold, offset, and jump-guard controls.
-- DoA defaults are calibrated against `artifacts/orangepi_known_angle_roundtrip/20260410_172138/captures`: `YAMNET_DOA_ROOM_PROFILE=small`, `YAMNET_DOA_LAG_MODE=gcc-phat`, `YAMNET_DOA_BAND_VOTING=off`, `YAMNET_DOA_BAND_COUNT=1`, `YAMNET_DOA_BEAM_SCAN=off`, `YAMNET_DOA_INLIER_THRESHOLD_SAMPLES=10`, `YAMNET_DOA_JUMP_GUARD_DEG=15`, and `YAMNET_DOA_JUMP_CONFIRM_FRAMES=12`.
+- DoA defaults are calibrated against a private known-angle capture set: `YAMNET_DOA_ROOM_PROFILE=small`, `YAMNET_DOA_LAG_MODE=gcc-phat`, `YAMNET_DOA_BAND_VOTING=off`, `YAMNET_DOA_BAND_COUNT=1`, `YAMNET_DOA_BEAM_SCAN=off`, `YAMNET_DOA_INLIER_THRESHOLD_SAMPLES=10`, `YAMNET_DOA_JUMP_GUARD_DEG=15`, and `YAMNET_DOA_JUMP_CONFIRM_FRAMES=12`.
 - Use `tools/orangepi/run_on_target_batching_ab.sh --dry-run` from the Mac to preview the default-vs-batch/beam-scan-on matrix; once SSH is available, run the same harness to collect `artifacts/orangepi_on_target_ab/<run_id>/operator_summary.md` without editing service defaults or running RKNN comparison.
 - One-shot opt-out examples for diagnostics:
   - `YAMNET_DOA_BEAM_SCAN=on tools/orangepi/run_uma16_runtime.sh`
