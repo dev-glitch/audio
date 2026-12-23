@@ -41,8 +41,7 @@ it is not presented as certified life-safety equipment.
 
 ## Recognition
 
-- **New York State Winner**, [Samsung Solve for
-  Tomorrow](https://www.samsung.com/us/solvefortomorrow/)
+- **Regional Semifinalist (New York)**, [Samsung Solve for Tomorrow](https://www.samsung.com/us/solvefortomorrow/)
 - **Winner**, U.S. Department of Education CTE Momentum [**Your AI Horizons
   Challenge**](https://youraihorizons.ctemomentum.com/winners/)
 
