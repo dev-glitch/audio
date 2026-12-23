@@ -60,7 +60,7 @@ additional work by GPT-5.2 Codex.
 
 ## Team
 
-- **Dev Bhatia — Technical Lead & Product Originator:** conceived the project,
+- **Dev Bhatia — Project Lead & Product Originator:** conceived the project,
   set its technical direction, and orchestrated the agent-driven
   implementation.
 - **Prathik Gullapalli — Project Lead & Business Strategy:** led business
